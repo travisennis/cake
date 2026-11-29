@@ -22,7 +22,7 @@ This repository does not write, keep, or run tests. Do not create test files, te
 Verify a change by building and linting:
 
 - `cargo check --all-targets`
-- `just check` (format check, complexity gate, strict Clippy, and the import, dependency-direction, module-size, and glossary lints)
+- `just check` (format check, complexity gate, strict Clippy, and the layer, module-size, glossary, and comment lints)
 - `just build` for a release build when behavior changed
 - `just docs-check` for Markdown changes
 
