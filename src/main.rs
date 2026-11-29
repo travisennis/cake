@@ -1670,6 +1670,7 @@ impl CodingAssistant {
     async fn execute_agent_turn(
         client: &mut Agent,
         hook_runner: Option<&Arc<HookRunner>>,
+        lifecycle: &mut InvocationLifecycle,
         output: CliOutputSink,
         session_start_source: HookSource,
         content: &str,
@@ -1677,7 +1678,14 @@ impl CodingAssistant {
     ) -> anyhow::Result<TurnResult> {
         let start = Instant::now();
 
-        Self::prepare_agent_turn(client, hook_runner, &session_start_source, content).await?;
+        Self::prepare_agent_turn(
+            client,
+            hook_runner,
+            lifecycle,
+            &session_start_source,
+            content,
+        )
+        .await?;
 
         let max_follow_ups = if follow_ups_allowed {
             Self::MAX_STOP_FOLLOW_UPS
@@ -1694,8 +1702,7 @@ impl CodingAssistant {
                 break result;
             };
 
-            let outcome =
-                Self::run_stop_hook(hook_runner, text, follow_ups_run, max_follow_ups).await;
+            let outcome = run_stop_hook(hook_runner, text, follow_ups_run, max_follow_ups).await;
             let Some(follow_up_context) =
                 Self::stop_follow_up_context(&outcome, follow_ups_run, max_follow_ups)
             else {
@@ -1720,12 +1727,65 @@ impl CodingAssistant {
 
         let duration_ms = start.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
 
-        Self::handle_agent_turn_result(client, hook_runner, &result, duration_ms).await?;
-
         Ok(TurnResult {
             result,
             duration_ms,
             intermediate,
+        })
+    }
+
+    /// Race one turn and its finalization against the first interrupt.
+    ///
+    /// Finalization stays inside the select so an interrupt that lands during
+    /// a hook dispatch drops that future, kills the hook subprocess, and
+    /// resumes the same lifecycle with an `Interrupted` outcome. A completed
+    /// finalization returns the turn for rendering; every terminal error is
+    /// already recorded, so the caller only propagates it.
+    async fn run_turn_and_finalize(
+        client: &mut Agent,
+        hook_runner: Option<&Arc<HookRunner>>,
+        lifecycle: &mut InvocationLifecycle,
+        output: CliOutputSink,
+        session_start_source: HookSource,
+        content: &str,
+        follow_ups_allowed: bool,
+    ) -> anyhow::Result<TurnResult> {
+        let mut interrupts = InterruptListeners::install();
+        let turn_start = Instant::now();
+
+        let finalized: Option<anyhow::Result<TurnResult>> = tokio::select! {
+            biased;
+            result = async {
+                let outcome = match Self::execute_agent_turn(
+                    client,
+                    hook_runner,
+                    lifecycle,
+                    output,
+                    session_start_source,
+                    content,
+                    follow_ups_allowed,
+                )
+                .await
+                {
+                    Ok(turn) => InvocationOutcome::Turn(turn),
+                    Err(error) => InvocationOutcome::SetupFailure {
+                        error,
+                        duration_ms: elapsed_ms(turn_start),
+                    },
+                };
+                lifecycle.finish(client, hook_runner, outcome).await
+            } => Some(result),
+            () = interrupts.wait() => None,
+        };
+
+        let Some(finalized) = finalized else {
+            return Self::handle_interrupt(lifecycle, client, hook_runner, turn_start).await;
+        };
+
+        Self::restore_post_turn_signal_state();
+
+        finalized.inspect_err(|error| {
+            program_status::report(State::Error, Some(&sink_safe_error_text(error)));
         })
     }
 
@@ -1756,199 +1816,27 @@ impl CodingAssistant {
     /// prompt-submit hooks, the output-schema and prompt-context records, the
     /// task-start record, and history repair.
     ///
-    /// A setup failure dispatches a best-effort `SessionEnd` with `Error`
-    /// before returning the original error, so a reporter that saw `working`
-    /// still gets a cleanup boundary. Extracted from `execute_agent_turn` so
-    /// the turn itself stays under the complexity ceiling.
+    /// The lifecycle opens the task boundary itself so a setup failure before
+    /// `task_start` leaves it closed for the finalizer.
     async fn prepare_agent_turn(
         client: &mut Agent,
         hook_runner: Option<&Arc<HookRunner>>,
+        lifecycle: &mut InvocationLifecycle,
         session_start_source: &HookSource,
         content: &str,
     ) -> anyhow::Result<()> {
-        let setup: anyhow::Result<()> = async {
-            let stable_developer_count = client.emit_stable_prompt_context_records()?;
-            if let Some(runner) = hook_runner {
-                let contexts = runner.session_start(session_start_source, content).await?;
-                client.append_developer_context(contexts);
-                let contexts = runner.user_prompt_submit(content).await?;
-                client.append_developer_context(contexts);
-            }
-            client.append_output_schema_context();
-            client.emit_prompt_context_records_after(stable_developer_count)?;
-            client.emit_task_start_record()?;
-            client.emit_history_repair_records()?;
-            Ok(())
+        let stable_developer_count = client.emit_stable_prompt_context_records()?;
+        if let Some(runner) = hook_runner {
+            let contexts = runner.session_start(session_start_source, content).await?;
+            client.append_developer_context(contexts);
+            let contexts = runner.user_prompt_submit(content).await?;
+            client.append_developer_context(contexts);
         }
-        .await;
-
-        if let Err(error) = setup {
-            Self::run_session_end_hook(hook_runner, SessionEndReason::Error).await;
-            return Err(error);
-        }
+        client.append_output_schema_context();
+        client.emit_prompt_context_records_after(stable_developer_count)?;
+        lifecycle.start_task(client)?;
+        client.emit_history_repair_records()?;
         Ok(())
-    }
-
-    /// Handle the result of the last `client.send()`: invoke error hooks and
-    /// emit the task completion record. `Stop` already ran for the turn in
-    /// `execute_agent_turn`, so success only closes the invocation. Extracted
-    /// for focused unit-testing without requiring a real API call.
-    async fn handle_agent_turn_result(
-        client: &mut Agent,
-        hook_runner: Option<&Arc<HookRunner>>,
-        result: &Result<String, anyhow::Error>,
-        duration_ms: u64,
-    ) -> anyhow::Result<()> {
-        match result {
-            Ok(response_text) => {
-                Self::emit_successful_agent_turn(client, hook_runner, response_text, duration_ms)
-                    .await?;
-            },
-            Err(error) => {
-                if let Some(cutoff) = error.downcast_ref::<CutOffError>() {
-                    Self::emit_cut_off_agent_turn(client, hook_runner, cutoff, duration_ms).await?;
-                } else {
-                    Self::emit_failed_agent_turn(client, hook_runner, error, duration_ms).await?;
-                }
-            },
-        }
-        Ok(())
-    }
-
-    /// Close a successful invocation after `Stop` has already run for its
-    /// final turn.
-    async fn emit_successful_agent_turn(
-        client: &mut Agent,
-        hook_runner: Option<&Arc<HookRunner>>,
-        response_text: &str,
-        duration_ms: u64,
-    ) -> anyhow::Result<()> {
-        Self::run_session_end_hook(hook_runner, SessionEndReason::Success).await;
-        client.emit_task_complete_record(
-            TaskOutcome::Success {
-                result: Some(response_text.to_string()),
-            },
-            duration_ms,
-        )
-    }
-
-    async fn emit_failed_agent_turn(
-        client: &mut Agent,
-        hook_runner: Option<&Arc<HookRunner>>,
-        error: &anyhow::Error,
-        duration_ms: u64,
-    ) -> anyhow::Result<()> {
-        Self::run_error_hook(hook_runner, error).await;
-        Self::run_session_end_hook(hook_runner, SessionEndReason::Error).await;
-        Self::append_task_completion(client, Self::task_outcome_for_error(error), duration_ms);
-        Ok(())
-    }
-
-    async fn emit_cut_off_agent_turn(
-        client: &mut Agent,
-        hook_runner: Option<&Arc<HookRunner>>,
-        cutoff: &CutOffError,
-        duration_ms: u64,
-    ) -> anyhow::Result<()> {
-        Self::run_stop_hook(hook_runner, &cutoff.detail, 0, 0).await;
-        Self::run_session_end_hook(hook_runner, SessionEndReason::Error).await;
-        Self::append_task_completion(
-            client,
-            TaskOutcome::CutOff {
-                detail: cutoff.detail.clone(),
-            },
-            duration_ms,
-        );
-        Ok(())
-    }
-
-    /// Append a completion record without masking the failure it describes.
-    fn append_task_completion(client: &mut Agent, outcome: TaskOutcome, duration_ms: u64) {
-        if let Err(emit_error) = client.emit_task_complete_record(outcome, duration_ms) {
-            tracing::warn!(
-                target: "cake",
-                error = %emit_error,
-                "Failed to append task completion record"
-            );
-        }
-    }
-
-    async fn run_stop_hook(
-        hook_runner: Option<&Arc<HookRunner>>,
-        response_text: &str,
-        follow_up_index: u32,
-        max_follow_ups: u32,
-    ) -> StopHookOutcome {
-        let Some(runner) = hook_runner else {
-            return StopHookOutcome::default();
-        };
-        match runner
-            .stop(response_text, follow_up_index, max_follow_ups)
-            .await
-        {
-            Ok(outcome) => {
-                if let Some(context) = outcome.context.as_ref() {
-                    tracing::info!(
-                        target: "cake::hooks",
-                        additional_context = %context,
-                        follow_up = outcome.follow_up,
-                        "Stop hook returned additional context"
-                    );
-                }
-                outcome
-            },
-            Err(error) => {
-                tracing::warn!(target: "cake::hooks", error = %error, "Stop hook failed (best-effort)");
-                StopHookOutcome::default()
-            },
-        }
-    }
-
-    async fn run_error_hook(hook_runner: Option<&Arc<HookRunner>>, error: &anyhow::Error) {
-        let Some(runner) = hook_runner else {
-            return;
-        };
-        if let Err(hook_error) = runner.error_occurred(&sink_safe_error_text(error)).await {
-            tracing::warn!(target: "cake::hooks", error = %hook_error, "error_occurred hook failed (best-effort)");
-        }
-    }
-
-    async fn run_session_end_hook(hook_runner: Option<&Arc<HookRunner>>, reason: SessionEndReason) {
-        let Some(runner) = hook_runner else {
-            return;
-        };
-        if let Err(error) = runner.session_end(reason).await {
-            tracing::warn!(
-                target: "cake::hooks",
-                reason = reason.as_str(),
-                error = %error,
-                "SessionEnd hook failed (best-effort)"
-            );
-        }
-    }
-
-    fn task_outcome_for_error(error: &anyhow::Error) -> TaskOutcome {
-        if let Some(cutoff) = error.downcast_ref::<CutOffError>() {
-            return TaskOutcome::CutOff {
-                detail: cutoff.detail.clone(),
-            };
-        }
-        if let Some(limit_exceeded) = error.downcast_ref::<LimitExceededError>() {
-            return TaskOutcome::LimitExceeded {
-                limit: limit_exceeded.limit.clone(),
-                detail: limit_exceeded.detail.clone(),
-                result: limit_exceeded.result.clone(),
-            };
-        }
-        if is_output_schema_exhaustion(error) {
-            TaskOutcome::ErrorOutputSchema {
-                error: format!("{error:#}"),
-            }
-        } else {
-            TaskOutcome::ErrorDuringExecution {
-                error: format!("{error:#}"),
-            }
-        }
     }
 
     /// Report the turn's result as the run's final terminal state.
@@ -1966,6 +1854,391 @@ impl CodingAssistant {
             },
         }
     }
+}
+
+/// Run the `Stop` hooks for one completed turn.
+async fn run_stop_hook(
+    hook_runner: Option<&Arc<HookRunner>>,
+    response_text: &str,
+    follow_up_index: u32,
+    max_follow_ups: u32,
+) -> StopHookOutcome {
+    let Some(runner) = hook_runner else {
+        return StopHookOutcome::default();
+    };
+    match runner
+        .stop(response_text, follow_up_index, max_follow_ups)
+        .await
+    {
+        Ok(outcome) => {
+            if let Some(context) = outcome.context.as_ref() {
+                tracing::info!(
+                    target: "cake::hooks",
+                    additional_context = %context,
+                    follow_up = outcome.follow_up,
+                    "Stop hook returned additional context"
+                );
+            }
+            outcome
+        },
+        Err(error) => {
+            tracing::warn!(target: "cake::hooks", error = %error, "Stop hook failed (best-effort)");
+            StopHookOutcome::default()
+        },
+    }
+}
+
+async fn run_error_hook(hook_runner: Option<&Arc<HookRunner>>, error: &anyhow::Error) {
+    let Some(runner) = hook_runner else {
+        return;
+    };
+    if let Err(hook_error) = runner.error_occurred(&sink_safe_error_text(error)).await {
+        tracing::warn!(target: "cake::hooks", error = %hook_error, "error_occurred hook failed (best-effort)");
+    }
+}
+
+fn task_outcome_for_error(error: &anyhow::Error) -> TaskOutcome {
+    if let Some(cutoff) = error.downcast_ref::<CutOffError>() {
+        return TaskOutcome::CutOff {
+            detail: cutoff.detail.clone(),
+        };
+    }
+    if let Some(limit_exceeded) = error.downcast_ref::<LimitExceededError>() {
+        return TaskOutcome::LimitExceeded {
+            limit: limit_exceeded.limit.clone(),
+            detail: limit_exceeded.detail.clone(),
+            result: limit_exceeded.result.clone(),
+        };
+    }
+    if is_output_schema_exhaustion(error) {
+        TaskOutcome::ErrorOutputSchema {
+            error: format!("{error:#}"),
+        }
+    } else {
+        TaskOutcome::ErrorDuringExecution {
+            error: format!("{error:#}"),
+        }
+    }
+}
+
+/// The terminal class selected for one root agent invocation.
+enum InvocationOutcome {
+    Turn(TurnResult),
+    SetupFailure {
+        error: anyhow::Error,
+        duration_ms: u64,
+    },
+    Interrupted {
+        duration_ms: u64,
+    },
+}
+
+/// How far one invocation has advanced through its task lifecycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LifecyclePhase {
+    Setup,
+    Running,
+    Finalizing(FinalOutcome),
+    Complete,
+}
+
+/// The terminal outcome selected by finalization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FinalOutcome {
+    Turn,
+    SetupFailure,
+    Interrupted,
+}
+
+/// Whether the one `SessionEnd` dispatch has started and finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionEndPhase {
+    NotRun,
+    Running,
+    Completed,
+}
+
+/// Whether a one-shot lifecycle record has been written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Checkpoint {
+    Pending,
+    Done,
+}
+
+/// One-shot owner of an invocation's task boundary.
+///
+/// The lifecycle opens `task_start`, closes it with one terminal
+/// `task_complete`, dispatches `SessionEnd` at most once after a completed
+/// dispatch, writes the telemetry summary, and records the render step. All
+/// terminal paths go through [`Self::finish`], so a new return path cannot
+/// omit the task pair or the summary without leaving the lifecycle
+/// incomplete; [`Drop`] reports that case.
+struct InvocationLifecycle {
+    phase: LifecyclePhase,
+    task_started: bool,
+    session_end: SessionEndPhase,
+    task_complete: Checkpoint,
+    summary: Checkpoint,
+    render: Checkpoint,
+}
+
+impl InvocationLifecycle {
+    const fn new() -> Self {
+        Self {
+            phase: LifecyclePhase::Setup,
+            task_started: false,
+            session_end: SessionEndPhase::NotRun,
+            task_complete: Checkpoint::Pending,
+            summary: Checkpoint::Pending,
+            render: Checkpoint::Pending,
+        }
+    }
+
+    /// Open the task boundary.
+    ///
+    /// The record is the transition: a failed append leaves the lifecycle in
+    /// `Setup`, so finalization does not emit a `task_complete` without its
+    /// `task_start`.
+    fn start_task(&mut self, client: &mut Agent) -> anyhow::Result<()> {
+        if self.phase != LifecyclePhase::Setup {
+            anyhow::bail!("task_start requested outside invocation setup");
+        }
+        client.emit_task_start_record()?;
+        self.task_started = true;
+        self.phase = LifecyclePhase::Running;
+        Ok(())
+    }
+
+    /// Drive an invocation to its terminal records and return the turn for
+    /// rendering, or the error that ends the process.
+    ///
+    /// The `SessionEnd` dispatch is the only await after the send result. An
+    /// interrupt that wins that await drops this future and leaves
+    /// [`SessionEndPhase::Running`], so re-entering with `Interrupted` retries
+    /// the killed dispatch and then closes the task as interrupted. A
+    /// completed dispatch is never repeated.
+    async fn finish(
+        &mut self,
+        client: &mut Agent,
+        hook_runner: Option<&Arc<HookRunner>>,
+        outcome: InvocationOutcome,
+    ) -> anyhow::Result<TurnResult> {
+        if self.phase == LifecyclePhase::Complete {
+            anyhow::bail!("invocation lifecycle already complete");
+        }
+        let terminal = match &outcome {
+            InvocationOutcome::Turn(_) => FinalOutcome::Turn,
+            InvocationOutcome::SetupFailure { .. } => FinalOutcome::SetupFailure,
+            InvocationOutcome::Interrupted { .. } => FinalOutcome::Interrupted,
+        };
+        self.phase = LifecyclePhase::Finalizing(terminal);
+        match outcome {
+            InvocationOutcome::Turn(turn) => self.finish_turn(client, hook_runner, turn).await,
+            InvocationOutcome::SetupFailure { error, duration_ms } => {
+                self.finish_setup_failure(client, hook_runner, error, duration_ms)
+                    .await
+            },
+            InvocationOutcome::Interrupted { duration_ms } => {
+                self.finish_interrupted(client, hook_runner, duration_ms)
+                    .await
+            },
+        }
+    }
+
+    async fn finish_turn(
+        &mut self,
+        client: &mut Agent,
+        hook_runner: Option<&Arc<HookRunner>>,
+        turn: TurnResult,
+    ) -> anyhow::Result<TurnResult> {
+        if !self.task_started {
+            let error = anyhow::anyhow!("agent turn completed before task_start");
+            return self
+                .finish_setup_failure(client, hook_runner, error, turn.duration_ms)
+                .await;
+        }
+        match &turn.result {
+            Ok(response_text) => {
+                self.dispatch_session_end(hook_runner, SessionEndReason::Success)
+                    .await;
+                let outcome = TaskOutcome::Success {
+                    result: Some(response_text.clone()),
+                };
+                if let Err(error) = self.commit_task_complete(client, outcome, turn.duration_ms) {
+                    self.commit_summary(client, true, turn.duration_ms, None);
+                    self.skip_render();
+                    return Err(error);
+                }
+                self.commit_summary(client, true, turn.duration_ms, None);
+            },
+            Err(error) => {
+                if let Some(cutoff) = error.downcast_ref::<CutOffError>() {
+                    run_stop_hook(hook_runner, &cutoff.detail, 0, 0).await;
+                } else {
+                    run_error_hook(hook_runner, error).await;
+                }
+                self.dispatch_session_end(hook_runner, SessionEndReason::Error)
+                    .await;
+                self.commit_task_complete_best_effort(
+                    client,
+                    task_outcome_for_error(error),
+                    turn.duration_ms,
+                );
+                self.commit_summary(
+                    client,
+                    false,
+                    turn.duration_ms,
+                    Some(sink_safe_error_text(error)),
+                );
+            },
+        }
+        Ok(turn)
+    }
+
+    async fn finish_setup_failure(
+        &mut self,
+        client: &mut Agent,
+        hook_runner: Option<&Arc<HookRunner>>,
+        error: anyhow::Error,
+        duration_ms: u64,
+    ) -> anyhow::Result<TurnResult> {
+        self.dispatch_session_end(hook_runner, SessionEndReason::Error)
+            .await;
+        if self.task_started {
+            self.commit_task_complete_best_effort(
+                client,
+                task_outcome_for_error(&error),
+                duration_ms,
+            );
+            self.commit_summary(
+                client,
+                false,
+                duration_ms,
+                Some(sink_safe_error_text(&error)),
+            );
+        }
+        self.skip_render();
+        Err(error)
+    }
+
+    async fn finish_interrupted(
+        &mut self,
+        client: &mut Agent,
+        hook_runner: Option<&Arc<HookRunner>>,
+        duration_ms: u64,
+    ) -> anyhow::Result<TurnResult> {
+        self.dispatch_session_end(hook_runner, SessionEndReason::Interrupted)
+            .await;
+        self.commit_task_complete_best_effort(client, TaskOutcome::Interrupted, duration_ms);
+        self.commit_summary(
+            client,
+            false,
+            duration_ms,
+            Some("Interrupted by user".to_string()),
+        );
+        self.skip_render();
+        Err(Interrupted.into())
+    }
+
+    /// Dispatch `SessionEnd` unless a previous dispatch completed.
+    ///
+    /// `Running` is intentionally retryable: a future dropped at the await
+    /// killed the hook subprocess, and only a successful return proves the
+    /// dispatch completed.
+    async fn dispatch_session_end(
+        &mut self,
+        hook_runner: Option<&Arc<HookRunner>>,
+        reason: SessionEndReason,
+    ) {
+        if self.session_end == SessionEndPhase::Completed {
+            return;
+        }
+        let Some(runner) = hook_runner else {
+            self.session_end = SessionEndPhase::Completed;
+            return;
+        };
+        self.session_end = SessionEndPhase::Running;
+        if let Err(error) = runner.session_end(reason).await {
+            tracing::warn!(
+                target: "cake::hooks",
+                reason = reason.as_str(),
+                error = %error,
+                "SessionEnd hook failed (best-effort)"
+            );
+        }
+        self.session_end = SessionEndPhase::Completed;
+    }
+
+    fn commit_task_complete(
+        &mut self,
+        client: &mut Agent,
+        outcome: TaskOutcome,
+        duration_ms: u64,
+    ) -> anyhow::Result<()> {
+        if self.task_complete == Checkpoint::Done {
+            return Ok(());
+        }
+        client.emit_task_complete_record(outcome, duration_ms)?;
+        self.task_complete = Checkpoint::Done;
+        Ok(())
+    }
+
+    /// Append a completion record without masking the failure it describes.
+    fn commit_task_complete_best_effort(
+        &mut self,
+        client: &mut Agent,
+        outcome: TaskOutcome,
+        duration_ms: u64,
+    ) {
+        if let Err(error) = self.commit_task_complete(client, outcome, duration_ms) {
+            tracing::warn!(
+                target: "cake",
+                error = %error,
+                "Failed to append task completion record"
+            );
+        }
+    }
+
+    fn commit_summary(
+        &mut self,
+        client: &mut Agent,
+        success: bool,
+        duration_ms: u64,
+        error: Option<String>,
+    ) {
+        if self.summary == Checkpoint::Done {
+            return;
+        }
+        client.emit_session_summary_telemetry(success, duration_ms, error);
+        self.summary = Checkpoint::Done;
+    }
+
+    const fn skip_render(&mut self) {
+        self.render = Checkpoint::Done;
+        self.phase = LifecyclePhase::Complete;
+    }
+
+    const fn render_complete(&mut self) {
+        self.render = Checkpoint::Done;
+        self.phase = LifecyclePhase::Complete;
+    }
+}
+
+impl Drop for InvocationLifecycle {
+    fn drop(&mut self) {
+        if self.phase != LifecyclePhase::Complete {
+            tracing::error!(
+                target: "cake",
+                phase = ?self.phase,
+                task_started = self.task_started,
+                "Invocation lifecycle dropped before finalization"
+            );
+        }
+    }
+}
+
+fn elapsed_ms(start: Instant) -> u64 {
+    start.elapsed().as_millis().try_into().unwrap_or(u64::MAX)
 }
 
 fn is_output_schema_exhaustion(error: &anyhow::Error) -> bool {
@@ -2704,49 +2977,23 @@ impl CodingAssistant {
         )?;
         let output = this.output_sink();
         let mut client = output.attach_callbacks(client);
+        let mut lifecycle = InvocationLifecycle::new();
 
         Self::clear_request_capture(data_dir, &context.run_mode, session.id);
 
         program_status::report(State::Working, None);
 
-        let mut interrupts = InterruptListeners::install();
+        let turn = Self::run_turn_and_finalize(
+            &mut client,
+            hook_runner.as_ref(),
+            &mut lifecycle,
+            output,
+            session_start_source,
+            &prepared.content,
+            prepared.output_schema.is_none(),
+        )
+        .await?;
 
-        let turn_start = Instant::now();
-
-        let turn: Option<TurnResult> = tokio::select! {
-            biased;
-            result = async {
-                Self::execute_agent_turn(
-                    &mut client,
-                    hook_runner.as_ref(),
-                    output,
-                    session_start_source,
-                    &prepared.content,
-                    prepared.output_schema.is_none(),
-                )
-                .await
-            } => Some(match result {
-                Ok(t) => t,
-                Err(e) => {
-                    Self::restore_post_turn_signal_state();
-                    program_status::report(State::Error, Some(&sink_safe_error_text(&e)));
-                    return Err(e);
-                },
-            }),
-            () = interrupts.wait() => None,
-        };
-
-        let Some(turn) = turn else {
-            return Self::handle_interrupt(&mut client, hook_runner.as_ref(), turn_start).await;
-        };
-
-        Self::restore_post_turn_signal_state();
-
-        client.emit_session_summary_telemetry(
-            turn.result.is_ok(),
-            turn.duration_ms,
-            turn.result.as_ref().err().map(sink_safe_error_text),
-        );
         Self::write_request_capture(
             data_dir,
             &session,
@@ -2759,16 +3006,16 @@ impl CodingAssistant {
             this.profile.clone(),
         );
         Self::report_turn_outcome(&turn.result);
-        output.render_turn(
+        let rendered = output.render_turn(
             turn,
             &client,
             &prepared.current_dir,
             data_dir,
             &session,
             context.run_mode.persists_session(),
-        )?;
-
-        Ok(())
+        );
+        lifecycle.render_complete();
+        rendered
     }
 
     fn clear_request_capture(data_dir: &DataDir, run_mode: &RunMode, session_id: uuid::Uuid) {
@@ -2867,15 +3114,17 @@ impl CodingAssistant {
 
     /// Handle a user interrupt (Ctrl-C or SIGTERM) during an agent turn.
     ///
-    /// Reports `idle`, emits a `TaskComplete` record with an `Interrupted`
-    /// outcome, writes the telemetry summary, and returns an `Interrupted`
-    /// error that `main()` maps to exit code 130. Worktree cleanup is handled
-    /// by [`WorktreeGuard`]'s `Drop`.
+    /// Reports `idle`, resumes the invocation lifecycle with an `Interrupted`
+    /// outcome, and returns an `Interrupted` error that `main()` maps to exit
+    /// code 130. Resuming rather than starting over lets an interrupt that
+    /// lands during `SessionEnd` retry the killed dispatch. Worktree cleanup
+    /// is handled by [`WorktreeGuard`]'s `Drop`.
     async fn handle_interrupt(
+        lifecycle: &mut InvocationLifecycle,
         client: &mut Agent,
         hook_runner: Option<&Arc<HookRunner>>,
         turn_start: Instant,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<TurnResult> {
         let _second_interrupt = tokio::spawn(async {
             InterruptListeners::install().wait().await;
             std::process::exit(exit_code::code::INTERRUPTED.into());
@@ -2883,28 +3132,21 @@ impl CodingAssistant {
 
         program_status::report(State::Idle, Some("Interrupted by user"));
 
-        let elapsed: u64 = turn_start
-            .elapsed()
-            .as_millis()
-            .try_into()
-            .unwrap_or(u64::MAX);
-
-        Self::run_session_end_hook(hook_runner, SessionEndReason::Interrupted).await;
-
-        if let Err(e) = client.emit_task_complete_record(TaskOutcome::Interrupted, elapsed) {
-            tracing::warn!(
-                target: "cake",
-                "Failed to emit interrupted TaskComplete record: {e}"
-            );
+        match lifecycle
+            .finish(
+                client,
+                hook_runner,
+                InvocationOutcome::Interrupted {
+                    duration_ms: elapsed_ms(turn_start),
+                },
+            )
+            .await
+        {
+            Err(error) => Err(error),
+            Ok(_) => Err(anyhow::anyhow!(
+                "interrupted invocation produced a turn result"
+            )),
         }
-
-        client.emit_session_summary_telemetry(
-            false,
-            elapsed,
-            Some("Interrupted by user".to_string()),
-        );
-
-        Err(Interrupted.into())
     }
 }
 
