@@ -3,9 +3,10 @@
 
 The checker parses every Rust source file, ignores comments and string/char
 literals, and records each `crate::<top>` reference as a source-to-target edge.
-It also rejects relative `use super::` and `use self::` imports. The matrix in
-`ci/layer-edges.json` is a ratchet: a new edge, a removed edge, or a forbidden
-direction fails until the matrix is changed deliberately.
+It rejects relative `use super::` and `use self::` imports, including grouped
+imports, and relative paths that resolve across a top-level module boundary.
+The matrix in `ci/layer-edges.json` is a ratchet: a new edge, a removed edge, or
+a forbidden direction fails until the matrix is changed deliberately.
 
 Known exceptions are explicit: `types` may import only `types`, and `cli` may be
 imported only by `cli` itself or `exit_code` (the process-boundary classifier).
@@ -32,7 +33,11 @@ DEFAULT_SRC = ROOT / "src"
 DEFAULT_MATRIX = ROOT / "ci" / "layer-edges.json"
 MATRIX_SCHEMA = 1
 
-RELATIVE_USE = re.compile(r"\buse\s+(super|self)\s*::")
+RELATIVE_PATH = re.compile(r"\b(?:super|self)\s*::")
+RELATIVE_CHAIN = re.compile(
+    r"\b(?:super|self)\b(?:\s*::\s*(?:super|self)\b)*\s*::\s*([A-Za-z_][A-Za-z0-9_]*)"
+)
+USE_KEYWORD = re.compile(r"\buse\b")
 CRATE_PATH = re.compile(r"\bcrate\s*::\s*([A-Za-z_][A-Za-z0-9_]*)")
 UNSUPPORTED_CRATE_PATH = re.compile(r"\bcrate\s*::\s*(?:\{|\*)")
 CLI_IMPORTERS = {"cli", "exit_code"}
@@ -158,22 +163,49 @@ def source_module(path: Path, src_dir: Path) -> str | None:
     return relative.parts[0] if len(relative.parts) > 1 else relative.stem
 
 
+def module_path(path: Path, src_dir: Path) -> list[str] | None:
+    """Return the module components of `path`, or None for `main.rs`."""
+    relative = path.relative_to(src_dir)
+    if relative.parts == ("main.rs",):
+        return None
+    parts = list(relative.parts)
+    parts[-1] = parts[-1].removesuffix(".rs")
+    if parts[-1] == "mod":
+        parts.pop()
+    return parts
+
+
+def use_spans(masked: str) -> list[tuple[int, int]]:
+    """Return the character span of each `use` item."""
+    spans = []
+    for match in USE_KEYWORD.finditer(masked):
+        end = masked.find(";", match.end())
+        spans.append((match.start(), len(masked) if end < 0 else end))
+    return spans
+
+
+def inside_spans(position: int, spans: list[tuple[int, int]]) -> bool:
+    """Whether `position` falls inside any of `spans`."""
+    return any(start <= position <= end for start, end in spans)
+
+
 def scan_source(
     src_dir: Path,
     modules: set[str],
 ) -> tuple[
     dict[tuple[str, str], list[tuple[str, int]]],
-    list[tuple[str, int]],
+    list[tuple[str, int, str]],
     list[tuple[str, int]],
 ]:
-    """Return edges, relative-import violations, and unsupported crate paths."""
+    """Return edges, relative-path violations, and unsupported crate paths."""
     edges: dict[tuple[str, str], list[tuple[str, int]]] = {}
-    relative_uses: list[tuple[str, int]] = []
+    relative_violations: list[tuple[str, int, str]] = []
     unsupported_paths: list[tuple[str, int]] = []
 
     for path in sorted(src_dir.rglob("*.rs")):
         source = source_module(path, src_dir)
-        if source is None:
+        module = module_path(path, src_dir)
+        if source is None or module is None:
             continue
         try:
             relative = path.relative_to(ROOT).as_posix()
@@ -181,10 +213,33 @@ def scan_source(
             relative = path.as_posix()
         text = path.read_text(encoding="utf-8")
         masked = mask_noise(text)
+        imports = use_spans(masked)
 
-        for match in RELATIVE_USE.finditer(masked):
+        for start, end in imports:
+            for match in RELATIVE_PATH.finditer(masked, start, end):
+                line = masked.count("\n", 0, match.start()) + 1
+                relative_violations.append(
+                    (relative, line, "relative module import; use a crate:: path")
+                )
+
+        for match in RELATIVE_CHAIN.finditer(masked):
+            if inside_spans(match.start(), imports):
+                continue
+            target = match.group(1)
+            if target not in modules or target == source:
+                continue
+            prefix = masked[match.start() : match.start(1)]
+            if len(re.findall(r"\bsuper\b", prefix)) != len(module):
+                continue
             line = masked.count("\n", 0, match.start()) + 1
-            relative_uses.append((relative, line))
+            relative_violations.append(
+                (
+                    relative,
+                    line,
+                    f"relative path crosses to top-level module '{target}'; "
+                    f"use crate::{target}",
+                )
+            )
 
         for match in UNSUPPORTED_CRATE_PATH.finditer(masked):
             line = masked.count("\n", 0, match.start()) + 1
@@ -197,7 +252,7 @@ def scan_source(
             line = masked.count("\n", 0, match.start()) + 1
             edges.setdefault((source, target), []).append((relative, line))
 
-    return edges, relative_uses, unsupported_paths
+    return edges, relative_violations, unsupported_paths
 
 
 def load_matrix(path: Path, modules: set[str]) -> set[tuple[str, str]]:
@@ -298,12 +353,12 @@ def main() -> int:
         print(f"ERROR: source directory not found: {args.src}", file=sys.stderr)
         return 1
 
-    edges, relative_uses, unsupported_paths = scan_source(args.src, modules)
+    edges, relative_violations, unsupported_paths = scan_source(args.src, modules)
 
-    if relative_uses:
-        print("ERROR: relative module imports are banned; use crate:: paths.", file=sys.stderr)
-        for path, line in relative_uses:
-            print(f"  {path}:{line}: use super::/self::", file=sys.stderr)
+    if relative_violations:
+        print("ERROR: relative path gate failed:", file=sys.stderr)
+        for path, line, message in relative_violations:
+            print(f"  {path}:{line}: {message}", file=sys.stderr)
         return 1
 
     if unsupported_paths:

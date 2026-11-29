@@ -61,7 +61,7 @@ Persisted sessions are append-only, versioned JSONL logs plus an optional adjace
 
 ## Invariants
 
-- Production imports use absolute `crate::` paths, and top-level module dependencies follow the declared matrix in `ci/layer-edges.json`; `just lint-layers` rejects relative module imports and new or stale edges.
+- Production imports use absolute `crate::` paths, and relative paths may not cross a top-level module boundary. Top-level module dependencies follow the declared matrix in `ci/layer-edges.json`; `just lint-layers` rejects relative module imports, cross-module relative paths, and new or stale edges.
 - Production code does not use `unwrap` or `expect`; verified by clippy.
 - Conversation state has one typed internal representation.
 - Within one invocation, conversation growth is tail-only: each provider request's message sequence is an exact prefix-extension of the previous request's. A committed context checkpoint is the one sanctioned exception: the next request starts a new projection from the prompt prefix, marked summary, retained tail, and current invocation context, and every later request extends that projection exactly; provider prompt caches depend on it. Compaction lifecycle records are audit metadata: they never enter model context or change the projection.

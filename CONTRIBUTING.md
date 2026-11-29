@@ -89,7 +89,7 @@ If an applicable check cannot run, report the exact reason and the narrower chec
 - Delete dead code. Do not hide it behind `#[allow]`.
 - Use `#[expect(..., reason = "...")]` only for intentional, explained lint exceptions.
 - Keep imports at module scope unless conditional compilation makes that impossible.
-- Use absolute `crate::` imports in production code; `just lint-layers` rejects relative module imports and enforces the declared top-level edge matrix in `ci/layer-edges.json`.
+- Use absolute `crate::` imports in production code, and do not let a relative path cross a top-level module boundary; `just lint-layers` rejects relative module imports, cross-module relative paths, and enforces the declared top-level edge matrix in `ci/layer-edges.json`.
 - Do not add ordinary comments to Rust production sources. Put the rationale in the commit message, pull request body, or existing authority document for the surface; do not create an ADR or other new durable record. `just lint-comments` enforces the ban against `ci/comment-baseline.json`. Doc comments and `// SAFETY:` blocks are exempt because clap and clippy consume them. Lower the ratchet after a cleanup rather than raising it.
 - Preserve public behavior during refactors unless the task explicitly changes it.
 - Spawn `git` through `config::git::command`. Git exports `GIT_DIR` and its siblings into hooks and everything they spawn, so a command that inherits them operates on the exporting repository rather than the directory it was given.
