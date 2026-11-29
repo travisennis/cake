@@ -2121,6 +2121,11 @@ impl InvocationLifecycle {
         Err(error)
     }
 
+    /// Close an interrupted invocation.
+    ///
+    /// The task pair is written only when `task_start` was committed. An
+    /// interrupt during setup leaves the session with a telemetry summary and
+    /// no task records, matching a pre-`task_start` setup failure.
     async fn finish_interrupted(
         &mut self,
         client: &mut Agent,
@@ -2129,7 +2134,9 @@ impl InvocationLifecycle {
     ) -> anyhow::Result<TurnResult> {
         self.dispatch_session_end(hook_runner, SessionEndReason::Interrupted)
             .await;
-        self.commit_task_complete_best_effort(client, TaskOutcome::Interrupted, duration_ms);
+        if self.task_started {
+            self.commit_task_complete_best_effort(client, TaskOutcome::Interrupted, duration_ms);
+        }
         self.commit_summary(
             client,
             false,
