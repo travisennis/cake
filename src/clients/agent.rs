@@ -360,6 +360,15 @@ pub struct Agent {
     native_constraint_enabled: bool,
 }
 
+/// Outcome of opening a task boundary.
+///
+/// `recorded` is true when a sink accepted the `task_start`, even if the
+/// stream sink then failed. `result` carries the error that should end setup.
+pub struct TaskStartEmit {
+    pub recorded: bool,
+    pub result: anyhow::Result<()>,
+}
+
 impl Agent {
     /// Creates a new agent with the given configuration and initial prompt messages.
     ///
@@ -1581,7 +1590,11 @@ impl Agent {
     }
 
     /// Emit the task start record.
-    pub fn emit_task_start_record(&mut self) -> anyhow::Result<()> {
+    ///
+    /// The status keeps a successful durable append distinct from the stream
+    /// result, so the lifecycle still closes a task whose start reached the
+    /// session file before stdout failed.
+    pub(crate) fn emit_task_start_record(&mut self) -> TaskStartEmit {
         let prompt_prefix = self.prompt_prefix_data();
         let record = StreamRecord::TaskStart(TaskStartData {
             session_id: self.session_id.to_string(),
@@ -1592,7 +1605,8 @@ impl Agent {
             prompt_prefix,
         });
 
-        self.stream_record(record)
+        let (recorded, result) = self.observer.stream_record_with_status(record);
+        TaskStartEmit { recorded, result }
     }
 
     fn prompt_prefix_data(&self) -> Option<Box<PromptPrefixData>> {

@@ -1996,16 +1996,21 @@ impl InvocationLifecycle {
 
     /// Open the task boundary.
     ///
-    /// The record is the transition: a failed append leaves the lifecycle in
-    /// `Setup`, so finalization does not emit a `task_complete` without its
-    /// `task_start`.
+    /// The task opens once the start record reaches a sink, or when no sink is
+    /// configured. A stream failure after a successful append still opens it,
+    /// so finalization closes the durable task despite the output error. A
+    /// failed append leaves the lifecycle in `Setup`, so finalization does not
+    /// emit a `task_complete` without its `task_start`.
     fn start_task(&mut self, client: &mut Agent) -> anyhow::Result<()> {
         if self.phase != LifecyclePhase::Setup {
             anyhow::bail!("task_start requested outside invocation setup");
         }
-        client.emit_task_start_record()?;
-        self.task_started = true;
-        self.phase = LifecyclePhase::Running;
+        let emit = client.emit_task_start_record();
+        if emit.recorded {
+            self.task_started = true;
+            self.phase = LifecyclePhase::Running;
+        }
+        emit.result?;
         Ok(())
     }
 
