@@ -75,6 +75,7 @@ Keep a change within 800 changed lines unless it is mechanical, and within 500 w
 Additional checks:
 
 - Dependency changes: `just check-deps`; [Dependency and supply chain posture](docs/dependencies.md) is the authority for pin ownership and update review.
+- Report or diagnostic output changes: capture the same command before and after under one `CAKE_DATA_DIR`, and normalize only volatile paths, IDs, and timestamps; temporary paths change table widths.
 - Documentation-only changes: `just docs-check`, plus `git diff --check`.
 - Label changes: `just labels-check-file` (file validation), `just labels-check` (repo drift vs `.github/labels.yml`), `just labels` (apply), `just labels-prune` (delete unlisted labels).
 - Instruction changes (AGENTS.md, `.agents/skills/`, guardrails, runbooks): no size cap applies; [Agent-facing instructions](docs/guardrails/agent-instructions.md) is the authority for what an added instruction must justify.
