@@ -4,10 +4,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
-use tokio::process::Child;
 use tokio::sync::{Notify, oneshot};
 
-use crate::config::toolbox::ToolboxProcessGuard;
+use crate::supervisor::{GroupGuard, REAP_TIMEOUT, SupervisedChild};
 
 const EXITED_SESSIONS_PER_LIVE_SLOT: usize = 4;
 const CAPTURE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -129,7 +128,7 @@ struct Session {
 struct ProcessControl {
     abort: tokio::task::AbortHandle,
     kill: Option<oneshot::Sender<()>>,
-    shutdown_guard: ToolboxProcessGuard,
+    shutdown_guard: GroupGuard,
 }
 
 impl Drop for Session {
@@ -225,12 +224,11 @@ impl SessionRegistry {
     pub fn attach_process(
         &self,
         id: &str,
-        child: Child,
+        child: SupervisedChild,
         sandbox_guard: Option<super::sandbox::SandboxGuard>,
         hard_wall: Duration,
     ) -> Result<(), String> {
-        let child_pid = child.id();
-        let guard = ToolboxProcessGuard::new(child_pid);
+        let group = child.group();
         let (kill, kill_rx) = oneshot::channel();
         let mut inner = self
             .0
@@ -249,21 +247,12 @@ impl SessionRegistry {
         let registry = Arc::downgrade(&self.0);
         let id_owned = id.to_owned();
         let worker = tokio::spawn(async move {
-            run_process(
-                child,
-                guard,
-                sandbox_guard,
-                registry,
-                id_owned,
-                deadline,
-                kill_rx,
-            )
-            .await;
+            run_process(child, sandbox_guard, registry, id_owned, deadline, kill_rx).await;
         });
         session.process = Some(ProcessControl {
             abort: worker.abort_handle(),
             kill: Some(kill),
-            shutdown_guard: ToolboxProcessGuard::new(child_pid),
+            shutdown_guard: GroupGuard::new(group),
         });
         drop(inner);
         Ok(())
@@ -489,16 +478,15 @@ impl SessionRegistry {
 }
 
 async fn run_process(
-    mut child: Child,
-    guard: ToolboxProcessGuard,
+    mut child: SupervisedChild,
     sandbox_guard: Option<super::sandbox::SandboxGuard>,
     registry: std::sync::Weak<Mutex<RegistryInner>>,
     id: String,
     deadline: Instant,
     mut kill: oneshot::Receiver<()>,
 ) {
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    let stdout = child.take_stdout();
+    let stderr = child.take_stderr();
     let mut capture = tokio::spawn(capture_output(stdout, stderr, registry.clone(), id.clone()));
     let mut capture_finished = false;
     let deadline = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
@@ -513,20 +501,16 @@ async fn run_process(
                 break (result.ok().and_then(|status| status.code()).unwrap_or(-1), None);
             },
             _ = &mut kill => {
-                super::bash::terminate_process_group_gracefully(
-                    &mut child, super::bash::TERMINATE_GRACE_PERIOD,
-                ).await;
+                child.terminate(super::bash::TERMINATE_GRACE_PERIOD, REAP_TIMEOUT).await;
                 break (-1, Some("killed"));
             },
             () = &mut deadline => {
-                super::bash::terminate_process_group_gracefully(
-                    &mut child, super::bash::TERMINATE_GRACE_PERIOD,
-                ).await;
+                child.terminate(super::bash::TERMINATE_GRACE_PERIOD, REAP_TIMEOUT).await;
                 break (-1, Some("hard wall clock reached"));
             },
         }
     };
-    drop(guard);
+    child.kill_now();
     if !capture_finished {
         drop(tokio::time::timeout(CAPTURE_DRAIN_TIMEOUT, &mut capture).await);
         capture.abort();

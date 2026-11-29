@@ -3,8 +3,8 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Instant;
-use tokio::process::{Child, Command};
-use tokio::time::{Duration, timeout};
+use tokio::process::Command;
+use tokio::time::Duration;
 use tracing::debug;
 
 use crate::clients::tool_output::TOOL_OUTPUT_PREVIEW_BYTES;
@@ -15,6 +15,7 @@ use crate::gates::composer::{
 use crate::gates::context::repo_state_digest;
 use crate::gates::protocol::{BashInput, CheckSession, GateDecision};
 use crate::session_telemetry::{CompensationEventTelemetry, CompensationKind};
+use crate::supervisor::SupervisedChild;
 use crate::time_format::format_seconds_tenths;
 
 /// Maximum number of null bytes or control characters (excluding common whitespace)
@@ -49,14 +50,6 @@ const BASH_TIMEOUT_MAX_SECS: u64 = 60;
 /// that total termination time stays bounded by the configured timeout plus
 /// this grace.
 pub(super) const TERMINATE_GRACE_PERIOD: Duration = Duration::from_secs(3);
-
-/// Bound for reaping the direct child after the forceful `SIGKILL`.
-///
-/// `SIGKILL` cannot be blocked, but a child parked in uninterruptible I/O (a
-/// stuck NFS mount, a wedged block device) is not reaped until that I/O
-/// returns, so the reap is bounded and a timed-out Bash call cannot outlive
-/// its timeout. The armed `ToolboxProcessGuard` still delivers the kill.
-const TERMINATE_REAP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Arguments for bash execution, including the sandbox policy
 struct BashExecutionArgs {
@@ -813,49 +806,6 @@ fn command_starts_with_search(command: &str) -> bool {
     matches!(command_name, "rg" | "ripgrep" | "grep" | "egrep" | "fgrep")
 }
 
-/// Send `signal` to every process in the process group `pgid` (Unix).
-///
-/// The child is spawned with `process_group(0)`, so its process group ID
-/// equals its PID and a negative PID targets the whole group. The group id is
-/// passed in rather than read from the child because [`Child::id`] returns
-/// `None` once the child has been reaped, and the group must still be
-/// signalled after the direct child is gone.
-#[cfg(unix)]
-fn signal_process_group(pgid: Option<u32>, signal: libc::c_int) {
-    if let Some(pid) = pgid {
-        // SAFETY: the PID was read from `Child::id()` while the child was
-        // alive, and its process group ID equals its PID because
-        // `process_group(0)` is set before spawning. A negative PID in
-        // `kill(2)` targets every process in that group.
-        unsafe {
-            libc::kill(-(pid as libc::pid_t), signal);
-        }
-    }
-}
-
-/// Terminate the child's process group cooperatively, then forcefully.
-///
-/// `SIGTERM` is sent to the whole group so a well-behaved child can run its
-/// cleanup handler. After waiting up to `grace` for the direct child to exit,
-/// `SIGKILL` is sent to the same group --- reaching any descendant that
-/// ignored the cooperative signal, including when the direct child itself
-/// exited during the grace window --- and the child is reaped under
-/// [`TERMINATE_REAP_TIMEOUT`]. Both phases are bounded.
-#[cfg(unix)]
-pub(super) async fn terminate_process_group_gracefully(child: &mut Child, grace: Duration) {
-    let pgid = child.id();
-    signal_process_group(pgid, libc::SIGTERM);
-    drop(timeout(grace, child.wait()).await);
-    signal_process_group(pgid, libc::SIGKILL);
-    drop(timeout(TERMINATE_REAP_TIMEOUT, child.wait()).await);
-}
-
-#[cfg(not(unix))]
-pub(super) async fn terminate_process_group_gracefully(child: &mut Child, _grace: Duration) {
-    drop(child.start_kill());
-    drop(timeout(TERMINATE_REAP_TIMEOUT, child.wait()).await);
-}
-
 /// Execute a bash command, attributing gate decisions to the originating tool
 /// call when `call_id` is present.
 pub(super) async fn execute_bash_for_call(
@@ -911,8 +861,7 @@ fn prepare_bash_command(
         .current_dir(cwd)
         .env("AI_AGENT", "cake")
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
 
     let sandbox_guard = if use_sandbox {
         if let Some(strategy) = super::sandbox::detect_platform()
@@ -1110,17 +1059,11 @@ async fn start_session(
     let preflight = bash_gate_preflight(context, args, cwd, call_id).await?;
     let events = &preflight.compensation_events;
     let PreparedBashCommand {
-        mut command,
+        command,
         sandbox_applied,
         _sandbox_guard: sandbox_guard,
     } = prepare_bash_command(args, cwd, sandbox_config, events)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.as_std_mut().process_group(0);
-    }
-    let child = command
-        .spawn()
+    let child = SupervisedChild::spawn(command)
         .map_err(|e| gate_tool_error(events.clone(), format!("Failed to spawn command: {e}")))?;
     reservation
         .registry

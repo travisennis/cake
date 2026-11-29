@@ -7,7 +7,6 @@ use anyhow::Context;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
@@ -15,6 +14,10 @@ use tokio::time::timeout;
 use crate::concurrency::MAX_CONCURRENT_AGENT_OPERATIONS;
 use crate::config::hooks::{HookCommand, HookEvent, HookSource, LoadedHooks};
 use crate::config::settings::DEFAULT_HOOK_OUTPUT_LIMIT;
+use crate::supervisor::{
+    CapturedStream, CapturedStreams, Overflow, SupervisedChild, read_streams_capped,
+    write_stdin_detached,
+};
 use crate::types::{HookEventData, StreamRecord};
 
 #[derive(Clone)]
@@ -810,66 +813,6 @@ fn apply_parsed_status(
     Ok(())
 }
 
-/// RAII guard that kills the entire hook process tree on drop, unless
-/// [`defuse`](#method.defuse) has been called.
-///
-/// On Unix the guard sends [`libc::SIGKILL`] to the hook's process group (if a PID
-/// was recorded).  On other platforms it is a no-op — the underlying
-/// `kill_on_drop(true)` on the `Command` still terminates the immediate child
-/// on drop.
-#[cfg(unix)]
-struct HookProcessGuard {
-    pid: Option<u32>,
-}
-
-#[cfg(unix)]
-impl HookProcessGuard {
-    const fn new(pid: Option<u32>) -> Self {
-        Self { pid }
-    }
-
-    /// Prevent the guard from killing the process group on drop.
-    const fn defuse(&mut self) {
-        self.pid = None;
-    }
-}
-
-#[cfg(unix)]
-impl Drop for HookProcessGuard {
-    fn drop(&mut self) {
-        if let Some(pid) = self.pid {
-            #[expect(
-                unsafe_code,
-                reason = "libc::kill requires unsafe; see SAFETY comment below"
-            )]
-            // SAFETY: pid was obtained from `Child::id()` at a point when the
-            // child was still alive, and the child's process group ID equals
-            // its PID because `shell_command` calls `process_group(0)` on
-            // Unix.  A negative PID in `kill(2)` targets every process in the
-            // group |pid|, which is exactly what we need to reach any
-            // descendent pipelines, background jobs, etc.  The cast from u32
-            // to i32 is safe because PIDs fit in i32 on all supported Unix
-            // targets.
-            unsafe {
-                ::libc::kill(-(pid as ::libc::pid_t), ::libc::SIGKILL);
-            }
-        }
-    }
-}
-
-/// No-op guard for non-Unix platforms.
-#[cfg(not(unix))]
-struct HookProcessGuard;
-
-#[cfg(not(unix))]
-impl HookProcessGuard {
-    fn new(_pid: Option<u32>) -> Self {
-        Self
-    }
-
-    fn defuse(&mut self) {}
-}
-
 #[expect(
     clippy::too_many_lines,
     reason = "hook command execution has many branches for error handling"
@@ -898,7 +841,7 @@ async fn run_command_hook(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    let mut child = match process.spawn() {
+    let mut child = match SupervisedChild::spawn(process) {
         Ok(child) => child,
         Err(error) => {
             return InvocationOutcome {
@@ -912,62 +855,51 @@ async fn run_command_hook(
         },
     };
 
-    let child_id = child.id();
-    #[expect(
-        clippy::used_underscore_binding,
-        reason = "_guard prefix suppresses unused-variable warning on timeout path"
-    )]
-    let mut _guard = HookProcessGuard::new(child_id);
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let input = serde_json::to_vec(&payload).unwrap_or_default();
-        tokio::spawn(async move {
-            _ = stdin.write_all(&input).await;
-            _ = stdin.shutdown().await;
-        });
-    }
+    write_stdin_detached(
+        child.take_stdin(),
+        serde_json::to_vec(&payload).unwrap_or_default(),
+    );
 
     let timeout_result = timeout(
         command.timeout,
         wait_for_hook_output(&mut child, output_limit),
     )
     .await;
-    let (stdout_captured, stdout_total, stderr_captured, stderr_total, status) =
-        match timeout_result {
-            Ok(Ok(output)) => {
-                _guard.defuse();
-                output
-            },
-            Ok(Err(error)) => {
-                _guard.defuse();
-                return InvocationOutcome {
-                    command,
-                    exit_code: None,
-                    duration: start.elapsed(),
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    status: InvocationStatus::Failed(format!(
-                        "failed to wait for hook command: {error}"
-                    )),
-                };
-            },
-            Err(_) => {
-                let timeout_secs = command.timeout.as_secs();
-                return InvocationOutcome {
-                    command,
-                    exit_code: None,
-                    duration: start.elapsed(),
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    status: InvocationStatus::Failed(format!(
-                        "hook command timed out after {timeout_secs}s"
-                    )),
-                };
-            },
-        };
+    let (captured, status) = match timeout_result {
+        Ok(Ok(output)) => {
+            child.defuse();
+            output
+        },
+        Ok(Err(error)) => {
+            child.defuse();
+            return InvocationOutcome {
+                command,
+                exit_code: None,
+                duration: start.elapsed(),
+                stdout: String::new(),
+                stderr: String::new(),
+                status: InvocationStatus::Failed(format!(
+                    "failed to wait for hook command: {error}"
+                )),
+            };
+        },
+        Err(_) => {
+            let timeout_secs = command.timeout.as_secs();
+            return InvocationOutcome {
+                command,
+                exit_code: None,
+                duration: start.elapsed(),
+                stdout: String::new(),
+                stderr: String::new(),
+                status: InvocationStatus::Failed(format!(
+                    "hook command timed out after {timeout_secs}s"
+                )),
+            };
+        },
+    };
 
-    let stdout = capped_text(&stdout_captured, stdout_total, output_limit);
-    let stderr = capped_text(&stderr_captured, stderr_total, output_limit);
+    let stdout = capped_text(&captured.stdout, output_limit);
+    let stderr = capped_text(&captured.stderr, output_limit);
     let exit_code = status.code();
 
     if exit_code == Some(2) {
@@ -1051,18 +983,13 @@ fn shell_command(command: &str) -> Command {
     {
         let mut cmd = Command::new("cmd");
         cmd.arg("/C").arg(command);
-        cmd.kill_on_drop(true);
         cmd
     }
 
     #[cfg(not(windows))]
     {
-        use std::os::unix::process::CommandExt;
-
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(command);
-        cmd.kill_on_drop(true);
-        cmd.as_std_mut().process_group(0);
         cmd
     }
 }
@@ -1162,76 +1089,36 @@ fn duration_ms(duration: Duration) -> u64 {
 }
 
 /// Read both hook streams with bounded buffers while the hook runs, then wait
-/// for it to exit. Each stream buffers at most `output_limit` bytes and only
-/// counts the overflow, so a noisy hook cannot exhaust memory while the
+/// for it to exit. Each stream buffers at most `output_limit` bytes while the
+/// reader counts the overflow, so a noisy hook cannot exhaust memory and the
 /// reported `(truncated, N more bytes)` total stays accurate. Returns the
-/// captured prefix and total bytes for each stream, plus the exit status.
+/// captured streams plus the exit status.
 async fn wait_for_hook_output(
-    child: &mut tokio::process::Child,
+    child: &mut SupervisedChild,
     output_limit: Option<usize>,
-) -> std::io::Result<(Vec<u8>, usize, Vec<u8>, usize, std::process::ExitStatus)> {
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let (stdout_result, stderr_result) = tokio::join!(
-        read_capped(stdout, output_limit),
-        read_capped(stderr, output_limit),
-    );
-    let (stdout_captured, stdout_total) = stdout_result?;
-    let (stderr_captured, stderr_total) = stderr_result?;
+) -> std::io::Result<(CapturedStreams, std::process::ExitStatus)> {
+    let captured = read_streams_capped(
+        child.take_stdout(),
+        child.take_stderr(),
+        output_limit,
+        output_limit,
+        Overflow::Drain,
+    )
+    .await?;
     let status = child.wait().await?;
-    Ok((
-        stdout_captured,
-        stdout_total,
-        stderr_captured,
-        stderr_total,
-        status,
-    ))
+    Ok((captured, status))
 }
 
-/// Read `stream` to EOF, buffering at most `output_limit` bytes and counting
-/// the overflow, so a noisy hook cannot exhaust memory while the reported
-/// `(truncated, N more bytes)` total stays accurate. Returns the captured
-/// prefix and the total bytes read.
-async fn read_capped<R>(
-    stream: Option<R>,
-    output_limit: Option<usize>,
-) -> std::io::Result<(Vec<u8>, usize)>
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    let Some(mut stream) = stream else {
-        return Ok((Vec::new(), 0));
-    };
-    let mut captured = Vec::new();
-    let mut total = 0usize;
-    let mut tmp = vec![0u8; 8192];
-    loop {
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            break;
-        }
-        total += n;
-        let keep = match output_limit {
-            Some(cap) if captured.len() < cap => n.min(cap - captured.len()),
-            Some(_) => 0,
-            None => n,
-        };
-        captured.extend_from_slice(&tmp[..keep]);
-    }
-    Ok((captured, total))
-}
-
-fn capped_text(captured: &[u8], total: usize, output_limit: Option<usize>) -> String {
+fn capped_text(captured: &CapturedStream, output_limit: Option<usize>) -> String {
     let Some(output_limit) = output_limit else {
-        return String::from_utf8_lossy(captured).to_string();
+        return String::from_utf8_lossy(&captured.bytes).to_string();
     };
-    if total <= output_limit {
-        return String::from_utf8_lossy(captured).to_string();
+    if !captured.capped {
+        return String::from_utf8_lossy(&captured.bytes).to_string();
     }
-    let omitted = total - output_limit;
-    let keep = output_limit.min(captured.len());
+    let omitted = captured.total.saturating_sub(output_limit);
     format!(
         "{}... (truncated, {omitted} more bytes)",
-        String::from_utf8_lossy(&captured[..keep])
+        String::from_utf8_lossy(&captured.bytes)
     )
 }

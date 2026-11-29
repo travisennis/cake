@@ -436,10 +436,7 @@ impl SandboxStrategy for MacOsSandbox {
             }
         }
 
-        command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         tracing::debug!("Sandboxed command configured with deny-default profile");
 

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin};
+use tokio::process::ChildStdin;
 use tokio::time::timeout;
 
 use crate::gates::composer::GateFailure;
@@ -22,6 +22,7 @@ use crate::gates::protocol::{
     ReadyFrame, ShutdownFrame, bound_chars, bound_error_message, json_byte_len,
     sanitize_control_text,
 };
+use crate::supervisor::{GroupSignal, SupervisedChild};
 
 /// Environment variables every gate receives, before its declared allowlist.
 const BASE_ENV: [&str; 9] = [
@@ -41,15 +42,6 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
 /// Deadline for the forceful phase after a cooperative signal.
 const KILL_WAIT: Duration = Duration::from_secs(1);
-
-#[cfg(unix)]
-const SIGTERM: libc::c_int = libc::SIGTERM;
-#[cfg(unix)]
-const SIGKILL: libc::c_int = libc::SIGKILL;
-#[cfg(not(unix))]
-const SIGTERM: i32 = 0;
-#[cfg(not(unix))]
-const SIGKILL: i32 = 0;
 
 /// How to launch one gate executable.
 #[derive(Debug, Clone)]
@@ -124,10 +116,9 @@ impl GateCheckFailure {
 }
 
 struct GateChild {
-    child: Child,
+    child: SupervisedChild,
     stdin: ChildStdin,
     stdout: BufReader<tokio::process::ChildStdout>,
-    pgid: Option<u32>,
 }
 
 /// One gate process, its cached `describe`, and its breaker state.
@@ -176,15 +167,14 @@ impl GateProcess {
         }
         let mut command = self.base_command("describe");
         command.stdin(Stdio::null());
-        let mut child = command.spawn().map_err(|error| {
+        let mut child = SupervisedChild::spawn(command).map_err(|error| {
             GateFailure::config(format!(
                 "failed to spawn '{} describe': {error}",
                 self.spec.program.display()
             ))
         })?;
-        let pgid = child.id();
-        let Some(stdout) = child.stdout.take() else {
-            terminate_process_group(&mut child, pgid).await;
+        let Some(stdout) = child.take_stdout() else {
+            child.terminate(KILL_WAIT, KILL_WAIT).await;
             return Err(GateFailure::config("describe stdout was not piped"));
         };
         let mut stdout = BufReader::new(stdout);
@@ -203,16 +193,16 @@ impl GateProcess {
         };
         match timeout(deadline, read).await {
             Ok(Ok(describe)) => {
-                terminate_process_group(&mut child, pgid).await;
+                child.terminate(KILL_WAIT, KILL_WAIT).await;
                 self.describe = Some(describe.clone());
                 Ok(describe)
             },
             Ok(Err(failure)) => {
-                terminate_process_group(&mut child, pgid).await;
+                child.terminate(KILL_WAIT, KILL_WAIT).await;
                 Err(failure)
             },
             Err(_) => {
-                terminate_process_group(&mut child, pgid).await;
+                child.terminate(KILL_WAIT, KILL_WAIT).await;
                 Err(GateFailure::timeout(format!(
                     "'describe' exceeded {}ms",
                     deadline.as_millis()
@@ -230,15 +220,14 @@ impl GateProcess {
         self.init = Some(init.clone());
         let mut command = self.base_command("serve");
         command.stdin(Stdio::piped());
-        let mut child = command.spawn().map_err(|error| {
+        let mut child = SupervisedChild::spawn(command).map_err(|error| {
             GateFailure::config(format!(
                 "failed to spawn '{} serve': {error}",
                 self.spec.program.display()
             ))
         })?;
-        let pgid = child.id();
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            terminate_process_group(&mut child, pgid).await;
+        let (Some(stdin), Some(stdout)) = (child.take_stdin(), child.take_stdout()) else {
+            child.terminate(KILL_WAIT, KILL_WAIT).await;
             return Err(GateFailure::config("serve stdio was not piped"));
         };
         let mut stdin = stdin;
@@ -254,16 +243,15 @@ impl GateProcess {
                     child,
                     stdin,
                     stdout,
-                    pgid,
                 });
                 Ok(ready)
             },
             Ok(Err(failure)) => {
-                terminate_process_group(&mut child, pgid).await;
+                child.terminate(KILL_WAIT, KILL_WAIT).await;
                 Err(failure)
             },
             Err(_) => {
-                terminate_process_group(&mut child, pgid).await;
+                child.terminate(KILL_WAIT, KILL_WAIT).await;
                 Err(GateFailure::timeout(format!(
                     "'init' exceeded {}ms",
                     deadline.as_millis()
@@ -333,15 +321,17 @@ impl GateProcess {
             .await,
         );
         drop(gate_child.stdin);
+        let group = gate_child.child.group();
         let direct_exited = timeout(SHUTDOWN_WAIT, gate_child.child.wait())
             .await
             .is_ok();
-        signal_process_group(gate_child.pgid, SIGTERM);
+        group.signal(GroupSignal::Terminate);
         if !direct_exited {
             drop(timeout(KILL_WAIT, gate_child.child.wait()).await);
         }
-        signal_process_group(gate_child.pgid, SIGKILL);
+        group.signal(GroupSignal::Kill);
         drop(timeout(KILL_WAIT, gate_child.child.wait()).await);
+        gate_child.child.kill_now();
     }
 
     fn base_command(&self, subcommand: &str) -> tokio::process::Command {
@@ -362,13 +352,7 @@ impl GateProcess {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt as _;
-            command.as_std_mut().process_group(0);
-        }
+            .stderr(Stdio::null());
         command
     }
 
@@ -383,9 +367,7 @@ impl GateProcess {
 
     fn kill_child_now(&mut self) {
         if let Some(mut gate_child) = self.child.take() {
-            signal_process_group(gate_child.pgid, SIGKILL);
-            drop(gate_child.child.start_kill());
-            gate_child.pgid = None;
+            gate_child.child.kill_now();
         }
     }
 }
@@ -661,28 +643,6 @@ async fn read_frame_line<R: AsyncBufRead + Unpin>(
         }
     }
 }
-
-async fn terminate_process_group(child: &mut Child, pgid: Option<u32>) {
-    signal_process_group(pgid, SIGTERM);
-    drop(timeout(KILL_WAIT, child.wait()).await);
-    signal_process_group(pgid, SIGKILL);
-    drop(timeout(KILL_WAIT, child.wait()).await);
-}
-
-#[cfg(unix)]
-fn signal_process_group(pgid: Option<u32>, signal: libc::c_int) {
-    if let Some(pid) = pgid {
-        // SAFETY: the child was spawned with `process_group(0)`, so its process
-        // group id equals the pid captured while it was alive. A negative pid
-        // in kill(2) targets that whole group.
-        unsafe {
-            libc::kill(-(pid as libc::pid_t), signal);
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn signal_process_group(_pgid: Option<u32>, _signal: i32) {}
 
 /// A gate backed by a `serve` child. Startup is explicit because `describe`
 /// and `init` are async and must fail the pipeline before any check runs.

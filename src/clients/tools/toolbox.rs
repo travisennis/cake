@@ -12,7 +12,6 @@
 use std::process::Stdio;
 use std::sync::Arc;
 
-use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::time::{Duration, timeout};
 use tracing::warn;
@@ -20,9 +19,9 @@ use tracing::warn;
 use crate::clients::tool_output::producer_preview;
 use crate::clients::tools::{Tool, ToolEntry, ToolError, ToolResult, repair_json_args};
 use crate::config::blob_store::TOOL_OUTPUT_PRODUCER_LIMIT_BYTES;
-use crate::config::toolbox::{
-    BoundedStreams, ToolboxFormat, ToolboxProcessGuard, ToolboxTool, place_in_own_process_group,
-    read_streams_bounded, validate_text_argument_name,
+use crate::config::toolbox::{ToolboxFormat, ToolboxTool, validate_text_argument_name};
+use crate::supervisor::{
+    CapturedStreams, Overflow, SupervisedChild, read_streams_capped, write_stdin_detached,
 };
 
 /// Cap on output returned to the model, matching the shared Bash, `BashSession`,
@@ -81,11 +80,9 @@ async fn execute_toolbox_tool(
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    place_in_own_process_group(&mut command);
+        .stderr(Stdio::piped());
 
-    let mut child = command.spawn().map_err(|e| {
+    let mut child = SupervisedChild::spawn(command).map_err(|e| {
         format!(
             "Failed to run toolbox tool '{}' ({}): {e}",
             tool.registered_name,
@@ -93,9 +90,7 @@ async fn execute_toolbox_tool(
         )
     })?;
 
-    let mut guard = ToolboxProcessGuard::new(child.id());
-
-    feed_toolbox_stdin(&mut child, stdin_payload);
+    write_stdin_detached(child.take_stdin(), stdin_payload.into_bytes());
     let (streams, status) = capture_toolbox_process(
         &mut child,
         &tool.registered_name,
@@ -103,38 +98,31 @@ async fn execute_toolbox_tool(
     )
     .await?;
 
-    guard.defuse_if_completed(status.is_some());
+    child.defuse_if_completed(status.is_some());
 
     finish_toolbox_result(&tool.registered_name, &streams, status)
 }
 
-/// Feed arguments from a detached task so a tool that never reads stdin
-/// cannot block the call. Write errors are ignored because exit status is
-/// authoritative and the enclosing process timeout bounds the writer.
-fn feed_toolbox_stdin(child: &mut tokio::process::Child, stdin_payload: String) {
-    if let Some(mut stdin) = child.stdin.take() {
-        tokio::spawn(async move {
-            _ = stdin.write_all(stdin_payload.as_bytes()).await;
-            _ = stdin.shutdown().await;
-        });
-    }
-}
-
 /// Read both streams and reap the process under one timeout envelope.
 async fn capture_toolbox_process(
-    child: &mut tokio::process::Child,
+    child: &mut SupervisedChild,
     tool_name: &str,
     timeout_duration: Duration,
-) -> Result<(BoundedStreams, Option<std::process::ExitStatus>), String> {
-    let mut stdout = child.stdout.take().ok_or("Failed to capture stdout")?;
-    let mut stderr = child.stderr.take().ok_or("Failed to capture stderr")?;
+) -> Result<(CapturedStreams, Option<std::process::ExitStatus>), String> {
+    let stdout = child.take_stdout().ok_or("Failed to capture stdout")?;
+    let stderr = child.take_stderr().ok_or("Failed to capture stderr")?;
     timeout(timeout_duration, async {
-        let streams =
-            read_streams_bounded(&mut stdout, &mut stderr, MAX_OUTPUT_BYTES, MAX_STDERR_BYTES)
-                .await?;
-        let status = if streams.stdout_capped {
-            _ = child.kill().await;
-            _ = child.wait().await;
+        let streams = read_streams_capped(
+            Some(stdout),
+            Some(stderr),
+            Some(MAX_OUTPUT_BYTES),
+            Some(MAX_STDERR_BYTES),
+            Overflow::Stop,
+        )
+        .await
+        .map_err(|e| format!("Failed to read toolbox tool output: {e}"))?;
+        let status = if streams.stdout.capped {
+            _ = child.kill_and_wait().await;
             None
         } else {
             Some(
@@ -157,10 +145,10 @@ async fn capture_toolbox_process(
 
 fn finish_toolbox_result(
     tool_name: &str,
-    streams: &BoundedStreams,
+    streams: &CapturedStreams,
     status: Option<std::process::ExitStatus>,
 ) -> Result<ToolResult, ToolError> {
-    let stderr = String::from_utf8_lossy(&streams.stderr);
+    let stderr = String::from_utf8_lossy(&streams.stderr.bytes);
     if !stderr.trim().is_empty() {
         warn!(
             target: "cake",
@@ -174,7 +162,7 @@ fn finish_toolbox_result(
         && !status.success()
     {
         let detail = if stderr.trim().is_empty() {
-            String::from_utf8_lossy(&streams.stdout)
+            String::from_utf8_lossy(&streams.stdout.bytes)
         } else {
             stderr
         };
@@ -188,12 +176,12 @@ fn finish_toolbox_result(
     crate::clients::tools::push_output_truncation_event_if(
         &mut compensation_events,
         tool_name,
-        streams.stdout_capped,
+        streams.stdout.capped,
     );
 
     Ok(ToolResult {
         output: producer_preview(
-            String::from_utf8_lossy(&streams.stdout).into_owned(),
+            String::from_utf8_lossy(&streams.stdout.bytes).into_owned(),
             MAX_OUTPUT_BYTES,
             tool_name,
             || {
