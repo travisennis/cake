@@ -552,11 +552,16 @@ struct SessionAssembly<'a> {
 }
 
 impl SessionAssembly<'_> {
-    fn base_agent(&self) -> Agent {
-        Agent::new(self.resolved.clone(), &self.initial_messages)
+    fn base_agent(&self, restored_session_id: Option<uuid::Uuid>) -> Agent {
+        let agent = Agent::new(self.resolved.clone(), &self.initial_messages)
             .with_task_id(self.inputs.task_id)
             .with_model_config_name(self.model_config_name.clone())
-            .with_tool_context(Arc::clone(self.inputs.tool_context))
+            .with_tool_context(Arc::clone(self.inputs.tool_context));
+        let agent = match restored_session_id {
+            Some(id) => agent.with_session_id(id),
+            None => agent,
+        };
+        agent
             .with_toolbox_tools(self.inputs.toolbox_tools.to_vec())
             .with_mcp_servers(self.inputs.mcp_servers.to_vec())
             .with_lazy_mcp_servers(self.inputs.lazy_mcp.cloned())
@@ -566,7 +571,11 @@ impl SessionAssembly<'_> {
     }
 
     fn assemble(self, origin: RunOrigin<'_>) -> anyhow::Result<RunSession> {
-        let mut agent = self.base_agent();
+        let restored_session_id = match &origin {
+            RunOrigin::Restored { restored, .. } => Some(restored.id),
+            RunOrigin::New { .. } | RunOrigin::Forked { .. } => None,
+        };
+        let mut agent = self.base_agent(restored_session_id);
         let seed = match origin {
             RunOrigin::New { persistence } => {
                 let id = agent.session_id();
@@ -590,7 +599,6 @@ impl SessionAssembly<'_> {
                 let stored_prompt_prefix = restored.stored_prompt_prefix();
                 let id = restored.id;
                 agent = agent
-                    .with_session_id(id)
                     .with_active_mcp_tools(restored.activated_mcp_tools())
                     .with_context_seed(restored.context_seed())
                     .map_err(|error| anyhow::anyhow!("Cannot restore session {id}: {error:#}"))?
