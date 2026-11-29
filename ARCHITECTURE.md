@@ -15,7 +15,7 @@ Agent loop -----> API backend -----> OpenAI-compatible provider
  +-----> tool registry
  |
  +-----> Read / ReadImage / Edit / Write path validation
- +-----> Bash LLM-judge preflight and OS sandbox
+ +-----> Bash external policy gate and OS sandbox
  +-----> toolbox executables (trusted extensions)
  +-----> MCP servers (trusted stdio extensions)
  |
@@ -50,10 +50,10 @@ Built-in Edit, Write, Read, and ReadImage calls targeting the same canonical pat
 
 ### Host and model-generated commands
 
-`PathGrants` is the single owner of resolved filesystem grants. It projects one view for the OS sandbox and one for the in-process file tools: `Read` and `ReadImage` accept read-write and read-only grants, `Edit` and `Write` accept only read-write grants, and a credential denylist wins over both. The OS projection lets Bash write built-in toolchain caches; the in-process projection keeps those paths read-only and excludes OS-only paths. Bash observes supported literal script references through in-process Read grants, then applies an LLM-judge command-safety preflight and an operating-system filesystem sandbox: Seatbelt on macOS and Landlock on Linux. Every non-empty command is judged before spawn; the judge is default-on and fail-closed with no deterministic rule floor, and it replaced the compiled `bash_safety` guard. Hooks, toolbox executables, and MCP servers are trusted control-plane extensions outside that sandbox. [Security](docs/security.md) defines the guarantees and
-limitations.
+`PathGrants` is the single owner of resolved filesystem grants. It projects one view for the OS sandbox and one for the in-process file tools: `Read` and `ReadImage` accept read-write and read-only grants, `Edit` and `Write` accept only read-write grants, and a credential denylist wins over both. The OS projection lets Bash write built-in toolchain caches; the in-process projection keeps those paths read-only and excludes OS-only paths. Bash observes supported literal script references through in-process Read grants, then passes the command through the configured external command-policy gate and runs it under an operating-system filesystem sandbox: Seatbelt on macOS and Landlock on Linux. Every non-empty command passes through the gate pipeline before spawn unless an explicit bypass is recorded; Cake contains no in-process judge, rubric, provider client, or TypeSafe client. Without a recorded bypass, the no-gate rule is fail-closed: when no usable enforce gate is available, Bash and
+BashSession are removed rather than run ungated. Neither a gate approval nor a recorded bypass removes the OS sandbox, which remains the filesystem boundary. Hooks, toolbox executables, and MCP servers are trusted control-plane extensions outside that sandbox. [Security](docs/security.md) defines the guarantees and limitations.
 
-An opt-in TypeSafe evaluator observes the same command context under its own bounded deadline. Its probability or failure never blocks a command, and the default-off path makes no TypeSafe request. Under `mode = "shadow"` the observation changes nothing. Under `mode = "cascade"` a clean observation at or above a cutoff compiled into the binary approves the command without a judge call, and every other outcome --- including every failure class --- falls back to the judge, so no TypeSafe outcome can approve on a failure, skip the sandbox, or skip the emergency bypass.
+TypeSafe is not a Cake evaluation stage. When no explicit gate list is selected, a present legacy `[tools.bash.judge]` table configures the implicit `safety` gate: its `typesafe` subtable is translated into that gate's configuration, and `TYPESAFE_AI_API_KEY` is added to the gate's environment. Cake sends no TypeSafe request and stores no TypeSafe probability, usage, or failure metadata. The external gate owns any shadow or cascade behavior; Cake enforces only the composed gate decision, so no TypeSafe outcome reaches Cake as authorization.
 
 ### Persistence and integrations
 
