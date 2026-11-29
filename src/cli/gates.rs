@@ -79,7 +79,6 @@ fn load_settings(
         &cwd,
         options.profile,
         options.no_gate,
-        &crate::config::config_dir(),
         options.project_config_mode,
     )
     .map_err(|error| {

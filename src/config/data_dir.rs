@@ -602,23 +602,6 @@ fn open_session_file(path: &Path) -> Result<File, SessionHeaderError> {
 /// applies `0700` to an existing directory; it is used for the sessions
 /// directory and deliberately not for a user-configured data root.
 fn ensure_dir(path: &Path, kind: &'static str, tighten_existing: bool) -> Result<(), DataDirError> {
-    ensure_dir_with(
-        path,
-        kind,
-        tighten_existing,
-        crate::config::owner_only::tighten_dir_owner_only,
-    )
-}
-
-/// The shared body of [`ensure_dir`], with the mode setter split out so the
-/// failure path is testable without requiring a directory owned by another
-/// user.
-fn ensure_dir_with(
-    path: &Path,
-    kind: &'static str,
-    tighten_existing: bool,
-    set_mode: impl FnOnce(&Path) -> std::io::Result<()>,
-) -> Result<(), DataDirError> {
     let checked = path.components().collect::<PathBuf>();
     match fs::symlink_metadata(&checked) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(DataDirError::Symlinked {
@@ -631,11 +614,13 @@ fn ensure_dir_with(
         }),
         Ok(_) => {
             if tighten_existing {
-                set_mode(&checked).map_err(|source| DataDirError::TightenFailed {
-                    kind,
-                    path: path.to_path_buf(),
-                    mode: crate::config::owner_only::OWNER_ONLY_DIR_MODE,
-                    source,
+                crate::config::owner_only::tighten_dir_owner_only(&checked).map_err(|source| {
+                    DataDirError::TightenFailed {
+                        kind,
+                        path: path.to_path_buf(),
+                        mode: crate::config::owner_only::OWNER_ONLY_DIR_MODE,
+                        source,
+                    }
                 })?;
             }
             Ok(())

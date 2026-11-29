@@ -949,7 +949,6 @@ impl CodingAssistant {
             current_dir,
             self.profile.as_deref(),
             self.no_gate,
-            &crate::config::config_dir(),
             mode,
         )?)
     }
@@ -2061,14 +2060,10 @@ fn restored_extension_origin_trusted(
     if mode.one_run() && same_canonical_path(origin, invocation_dir) {
         return true;
     }
-    ProjectConfigSnapshot::load(
-        origin,
-        &crate::config::config_dir(),
-        ProjectConfigMode::Inspect,
-    )
-    .ok()
-    .and_then(|snapshot| snapshot.evaluate_manifest().ok())
-    .is_some_and(|report| report.state == TrustState::Trusted)
+    ProjectConfigSnapshot::load(origin, ProjectConfigMode::Inspect)
+        .ok()
+        .and_then(|snapshot| snapshot.evaluate_manifest().ok())
+        .is_some_and(|report| report.state == TrustState::Trusted)
 }
 
 /// Every project root whose `.cake/` tree contains `path`.

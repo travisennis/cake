@@ -1783,7 +1783,6 @@ pub enum SettingsError {
 ///     Path::new("/project"),
 ///     None,
 ///     false,
-///     &crate::config::config_dir(),
 ///     ProjectConfigMode::Enforce,
 /// )?;
 /// if let Some(model) = load.settings.models.get("zen") {
@@ -1927,12 +1926,12 @@ impl SettingsLoader {
         project_dir: &Path,
         profile: Option<&str>,
         no_gate: bool,
-        config_dir: &Path,
         mode: ProjectConfigMode,
     ) -> Result<SettingsLoad, ConfigLoadError> {
+        let config_dir = crate::config::config_dir();
         let mut acc = SettingsAccumulator::default();
-        Self::merge_global_source(&mut acc, config_dir)?;
-        let snapshot = ProjectConfigSnapshot::load(project_dir, config_dir, mode)?;
+        Self::merge_global_source(&mut acc, &config_dir)?;
+        let snapshot = ProjectConfigSnapshot::load(project_dir, mode)?;
         let trust = snapshot.evaluate()?;
         Self::merge_project_source(&mut acc, &snapshot, mode, &trust)?;
         let settings = Self::finish_loaded(acc, profile, no_gate)?;

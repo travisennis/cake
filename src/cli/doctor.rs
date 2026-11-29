@@ -316,7 +316,6 @@ fn load_settings_for_doctor(
         current_dir,
         options.profile,
         options.no_gate,
-        &crate::config::config_dir(),
         options.project_config_mode,
     )
     .map_err(|error| {

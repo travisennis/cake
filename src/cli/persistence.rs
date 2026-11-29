@@ -37,7 +37,6 @@ pub fn execute_persistence_plan(
                 seed_records: &seed_records,
                 blob_source,
             },
-            Session::append_records,
         )?,
         SessionPersistencePlan::Append => {
             let file = data_dir.open_session_for_append(session.id)?;
@@ -125,7 +124,6 @@ fn create_seeded_session_file(
     data_dir: &DataDir,
     session: &Session,
     request: SeedRequest<'_>,
-    append_seed_records: impl FnOnce(&mut File, &[SessionRecord]) -> anyhow::Result<()>,
 ) -> anyhow::Result<File> {
     let SeedRequest {
         tools,
@@ -188,7 +186,7 @@ fn create_seeded_session_file(
         },
     };
 
-    if let Err(error) = append_seed_records(&mut file, seed_records) {
+    if let Err(error) = Session::append_records(&mut file, seed_records) {
         let error = error.context(format!("Failed to seed new session {}", session.id));
         drop(file);
         return Err(attach_cleanup_errors(

@@ -83,7 +83,6 @@ async fn run_bash_check_command(
         &current_dir,
         options.profile,
         options.no_gate,
-        &crate::config::config_dir(),
         options.project_config_mode,
     )?;
     let loaded = load.settings;
