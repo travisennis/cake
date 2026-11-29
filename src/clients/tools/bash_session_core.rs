@@ -117,26 +117,93 @@ struct Session {
     started: Instant,
     journal: Journal,
     stderr: VecDeque<u8>,
-    exited: Option<(Instant, i32)>,
-    termination: Option<&'static str>,
-    final_read: Option<JournalRead>,
     notify: Arc<Notify>,
-    process: Option<ProcessControl>,
+    phase: SessionPhase,
 }
 
 #[derive(Debug)]
-struct ProcessControl {
+enum SessionPhase {
+    Reserved,
+    Running(RunningSession),
+    Exited(ExitedSession),
+}
+
+#[derive(Debug)]
+struct RunningSession {
     abort: tokio::task::AbortHandle,
-    kill: Option<oneshot::Sender<()>>,
+    kill: KillRequest,
     shutdown_guard: GroupGuard,
+}
+
+#[derive(Debug)]
+enum KillRequest {
+    Armed(oneshot::Sender<()>),
+    Requested,
+}
+
+impl KillRequest {
+    fn request(&mut self) {
+        if let Self::Armed(kill) = std::mem::replace(self, Self::Requested) {
+            kill.send(()).unwrap_or(());
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ExitedSession {
+    at: Instant,
+    code: i32,
+    termination: Option<&'static str>,
+    final_read: Option<JournalRead>,
+}
+
+impl Session {
+    const fn is_live(&self) -> bool {
+        !self.is_exited()
+    }
+
+    const fn is_exited(&self) -> bool {
+        matches!(&self.phase, SessionPhase::Exited(_))
+    }
+
+    const fn exit_code(&self) -> Option<i32> {
+        match &self.phase {
+            SessionPhase::Exited(exited) => Some(exited.code),
+            SessionPhase::Reserved | SessionPhase::Running(_) => None,
+        }
+    }
+
+    const fn finished_at(&self) -> Option<Instant> {
+        match &self.phase {
+            SessionPhase::Exited(exited) => Some(exited.at),
+            SessionPhase::Reserved | SessionPhase::Running(_) => None,
+        }
+    }
+
+    fn mark_exited(
+        &mut self,
+        exit_code: i32,
+        termination: Option<&'static str>,
+        now: Instant,
+    ) -> bool {
+        let SessionPhase::Running(running) = &mut self.phase else {
+            return false;
+        };
+        running.shutdown_guard.defuse();
+        self.phase = SessionPhase::Exited(ExitedSession {
+            at: now,
+            code: exit_code,
+            termination,
+            final_read: None,
+        });
+        true
+    }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if self.exited.is_none()
-            && let Some(process) = &self.process
-        {
-            process.abort.abort();
+        if let SessionPhase::Running(running) = &self.phase {
+            running.abort.abort();
         }
     }
 }
@@ -207,11 +274,8 @@ impl SessionRegistry {
                 started: now,
                 journal: Journal::new(output_max_bytes),
                 stderr: VecDeque::new(),
-                exited: None,
-                termination: None,
-                final_read: None,
                 notify: Arc::new(Notify::new()),
-                process: None,
+                phase: SessionPhase::Reserved,
             },
         );
         drop(inner);
@@ -238,7 +302,7 @@ impl SessionRegistry {
             .sessions
             .get_mut(id)
             .ok_or_else(|| format!("Bash reservation {id} disappeared"))?;
-        if session.process.is_some() || session.exited.is_some() {
+        if !matches!(&session.phase, SessionPhase::Reserved) {
             return Err(format!(
                 "Bash session {id} is already attached or completed"
             ));
@@ -249,9 +313,9 @@ impl SessionRegistry {
         let worker = tokio::spawn(async move {
             run_process(child, sandbox_guard, registry, id_owned, deadline, kill_rx).await;
         });
-        session.process = Some(ProcessControl {
+        session.phase = SessionPhase::Running(RunningSession {
             abort: worker.abort_handle(),
-            kill: Some(kill),
+            kill: KillRequest::Armed(kill),
             shutdown_guard: GroupGuard::new(group),
         });
         drop(inner);
@@ -275,15 +339,18 @@ impl SessionRegistry {
             .sessions
             .get_mut(id)
             .ok_or_else(|| format!("Unknown Bash session {id}"))?;
-        if let Some(kill) = session
-            .process
-            .as_mut()
-            .and_then(|process| process.kill.take())
-        {
-            kill.send(()).unwrap_or(());
+        match &mut session.phase {
+            SessionPhase::Running(running) => {
+                running.kill.request();
+                drop(inner);
+                Ok(())
+            },
+            SessionPhase::Exited(_) => {
+                drop(inner);
+                Ok(())
+            },
+            SessionPhase::Reserved => Err(format!("Bash session {id} has not started")),
         }
-        drop(inner);
-        Ok(())
     }
 
     pub async fn read_wait(&self, id: &str, wait: Duration) -> Result<SessionRead, String> {
@@ -325,7 +392,7 @@ impl SessionRegistry {
                     .sessions
                     .get(id)
                     .ok_or_else(|| format!("Unknown Bash session {id}"))?;
-                let done = session.exited.is_some();
+                let done = session.is_exited();
                 let notify = session.notify.clone();
                 drop(inner);
                 if done {
@@ -351,7 +418,7 @@ impl SessionRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .sessions
             .get(id)
-            .map(|session| session.exited.is_some())
+            .map(Session::is_exited)
             .ok_or_else(|| format!("Unknown Bash session {id}"))
     }
 
@@ -361,7 +428,7 @@ impl SessionRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(session) = inner.sessions.get_mut(id)
-            && session.exited.is_none()
+            && session.is_live()
         {
             session.journal.append(chunk);
             if is_stderr {
@@ -388,14 +455,8 @@ impl SessionRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(session) = inner.sessions.get_mut(id)
-            && session.exited.is_none()
+            && session.mark_exited(exit_code, termination, now)
         {
-            session.exited = Some((now, exit_code));
-            session.termination = termination;
-            if let Some(process) = &mut session.process {
-                process.shutdown_guard.defuse();
-            }
-            session.process = None;
             session.notify.notify_waiters();
             inner.prune(now);
         }
@@ -426,22 +487,28 @@ impl SessionRegistry {
                 active.join(", ")
             ));
         };
-        let output = if session.exited.is_some() {
-            session
-                .final_read
-                .get_or_insert_with(|| session.journal.take(true))
-                .clone()
-        } else {
-            session.journal.take(false)
+        let (output, exit_code, elapsed, termination) = match &mut session.phase {
+            SessionPhase::Exited(exited) => {
+                let output = exited
+                    .final_read
+                    .get_or_insert_with(|| session.journal.take(true))
+                    .clone();
+                (
+                    output,
+                    Some(exited.code),
+                    exited.at.duration_since(session.started),
+                    exited.termination,
+                )
+            },
+            SessionPhase::Reserved | SessionPhase::Running(_) => (
+                session.journal.take(false),
+                None,
+                now.duration_since(session.started),
+                None,
+            ),
         };
-        let exit_code = session.exited.map(|(_, code)| code);
         let stderr = String::from_utf8_lossy(&session.stderr.iter().copied().collect::<Vec<_>>())
             .into_owned();
-        let elapsed = session
-            .exited
-            .map_or(now, |(finished, _)| finished)
-            .duration_since(session.started);
-        let termination = session.termination;
         drop(inner);
         Ok(SessionRead {
             output,
@@ -465,10 +532,10 @@ impl SessionRegistry {
                 id: id.clone(),
                 command: session.command.clone(),
                 elapsed: session
-                    .exited
-                    .map_or(now, |(finished, _)| finished)
+                    .finished_at()
+                    .unwrap_or(now)
                     .duration_since(session.started),
-                exit_code: session.exited.map(|(_, code)| code),
+                exit_code: session.exit_code(),
             })
             .collect();
         drop(inner);
@@ -565,7 +632,7 @@ impl RegistryInner {
     fn active_ids(&self) -> Vec<String> {
         self.sessions
             .iter()
-            .filter(|(_, session)| session.exited.is_none())
+            .filter(|(_, session)| session.is_live())
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -573,13 +640,15 @@ impl RegistryInner {
     fn prune(&mut self, now: Instant) {
         self.sessions.retain(|_, session| {
             session
-                .exited
-                .is_none_or(|(finished, _)| now.duration_since(finished) < self.exited_ttl)
+                .finished_at()
+                .is_none_or(|finished| now.duration_since(finished) < self.exited_ttl)
         });
         let mut exited: Vec<_> = self
             .sessions
             .iter()
-            .filter_map(|(id, session)| session.exited.map(|(finished, _)| (id.clone(), finished)))
+            .filter_map(|(id, session)| {
+                session.finished_at().map(|finished| (id.clone(), finished))
+            })
             .collect();
         let excess = exited
             .len()

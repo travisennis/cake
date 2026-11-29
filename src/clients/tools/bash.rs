@@ -962,12 +962,25 @@ fn sandbox_denial_detail(denials: &[String]) -> String {
 struct SessionReservation {
     registry: super::bash_session_core::SessionRegistry,
     id: String,
-    keep: bool,
+    state: ReservationState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReservationState {
+    Pending,
+    Committed,
+}
+
+impl SessionReservation {
+    fn commit(mut self) -> String {
+        self.state = ReservationState::Committed;
+        self.id.clone()
+    }
 }
 
 impl Drop for SessionReservation {
     fn drop(&mut self) {
-        if !self.keep {
+        if self.state == ReservationState::Pending {
             self.registry.discard(&self.id);
         }
     }
@@ -996,10 +1009,10 @@ async fn execute_bash_with_args(
     let id = registry
         .start(args.command.clone(), Instant::now())
         .map_err(super::ToolError::new)?;
-    let mut reservation = SessionReservation {
+    let reservation = SessionReservation {
         registry,
         id,
-        keep: false,
+        state: ReservationState::Pending,
     };
     let (preflight, sandbox_applied) =
         start_session(context, &args, &cwd, sandbox_config, call_id, &reservation).await?;
@@ -1007,9 +1020,9 @@ async fn execute_bash_with_args(
     let note = stripped_background
         .then_some("[Trailing & was removed before safety review and execution.]");
     if read.exit_code.is_none() || args.background {
-        reservation.keep = true;
+        let id = reservation.commit();
         return Ok(format_yielded(
-            &reservation.id,
+            &id,
             &read,
             preflight,
             context.limits.bash_output_cap(),
