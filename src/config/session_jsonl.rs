@@ -285,33 +285,53 @@ pub enum JsonlWriteError {
 }
 
 /// Bytes inspected per backward window when locating a final record boundary.
-const TAIL_WINDOW_BYTES: u64 = 64 * 1024;
+const TAIL_WINDOW_BYTES: u64 = 8 * 1024;
 
-/// Read the bytes after the last newline of a JSONL file.
+/// Locate the start of the bytes after the last newline of a JSONL file.
 ///
 /// Returns `None` when the file is empty or already ends at a record boundary.
-/// The scan reads backwards in windows, so a large file is not buffered whole.
-/// Consumers apply their own recovery policy to the returned fragment.
-pub fn read_unterminated_tail(file: &File, len: u64) -> Result<Option<Vec<u8>>> {
+/// The scan reads backwards in fixed-size windows, so memory use is bounded
+/// regardless of file size or the length of an unterminated segment.
+pub fn unterminated_tail_offset(file: &File, len: u64) -> Result<Option<u64>> {
     if len == 0 {
         return Ok(None);
     }
 
-    let mut window = len.min(TAIL_WINDOW_BYTES);
-    loop {
-        let start = len - window;
-        let mut buffer = vec![0; usize::try_from(window).unwrap_or(usize::MAX)];
+    let mut end = len;
+    while end > 0 {
+        let start = end.saturating_sub(TAIL_WINDOW_BYTES);
+        let mut buffer = vec![
+            0;
+            usize::try_from(end - start)
+                .map_err(|error| Error::new(ErrorKind::InvalidData, error))?
+        ];
         let mut handle = file;
         handle.seek(SeekFrom::Start(start))?;
         handle.read_exact(&mut buffer)?;
 
         if let Some(last_newline) = buffer.iter().rposition(|byte| *byte == b'\n') {
-            buffer.drain(..=last_newline);
-            return Ok((!buffer.is_empty()).then_some(buffer));
+            let offset = start + last_newline as u64 + 1;
+            return Ok((offset < len).then_some(offset));
         }
-        if start == 0 {
-            return Ok(Some(buffer));
-        }
-        window = window.saturating_mul(2).min(len);
+        end = start;
     }
+    Ok(Some(0))
+}
+
+/// Read the bytes after the last newline of a JSONL file.
+///
+/// Returns `None` when the file is empty or already ends at a record boundary.
+/// The boundary scan is fixed-size; only the returned fragment is allocated
+/// whole because callers apply their own recovery policy to it.
+pub fn read_unterminated_tail(file: &File, len: u64) -> Result<Option<Vec<u8>>> {
+    let Some(offset) = unterminated_tail_offset(file, len)? else {
+        return Ok(None);
+    };
+    let tail_len =
+        usize::try_from(len - offset).map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
+    let mut tail = vec![0; tail_len];
+    let mut handle = file;
+    handle.seek(SeekFrom::Start(offset))?;
+    handle.read_exact(&mut tail)?;
+    Ok(Some(tail))
 }

@@ -964,8 +964,8 @@ impl SessionTelemetryWriter {
 /// could discard a framed record.
 fn truncate_unterminated_tail(file: &File, path: &Path) -> anyhow::Result<()> {
     let len = file.metadata()?.len();
-    let tail_len = crate::config::session_jsonl::read_unterminated_tail(file, len)?
-        .map_or(0, |tail| tail.len() as u64);
+    let tail_len = crate::config::session_jsonl::unterminated_tail_offset(file, len)?
+        .map_or(0, |offset| len - offset);
     if tail_len == 0 {
         return Ok(());
     }
