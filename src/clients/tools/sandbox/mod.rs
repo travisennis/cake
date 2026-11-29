@@ -590,8 +590,7 @@ impl PathGrants {
     /// Extend the writable paths with directories needed by common toolchains
     /// and CLIs.
     ///
-    /// Patterned after the Safehouse macOS profile (see
-    /// `examples/safehouse.custom.generated.sb`). The goal is for cake to
+    /// Patterned after the Safehouse macOS profile. The goal is for cake to
     /// work across the languages, package managers, and runtime managers a
     /// coding agent typically encounters, without users having to add per-tool
     /// `--add-dir` flags.
