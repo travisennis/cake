@@ -8,14 +8,14 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
 use crate::config::mcp::McpServerConfig;
-use crate::config::toolbox::place_in_own_process_group;
+use crate::supervisor::SupervisedChild;
 
 use crate::clients::mcp::{LEGACY_PROTOCOL_VERSION, MODERN_PROTOCOL_VERSION};
 
@@ -27,7 +27,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bound on the legacy `initialize` request.
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Grace period between `SIGKILL` and dropping a child.
+/// Grace period between `SIGTERM` and the forceful group kill on shutdown.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 /// Negotiated protocol.
@@ -240,7 +240,7 @@ pub struct McpClient {
     transport: Arc<Transport>,
     protocol: std::sync::RwLock<Option<Protocol>>,
     server_info: std::sync::RwLock<Option<String>>,
-    child: std::sync::Mutex<Option<Child>>,
+    child: std::sync::Mutex<Option<SupervisedChild>>,
     tasks: std::sync::Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -271,27 +271,22 @@ impl McpClient {
             .current_dir(cwd)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        place_in_own_process_group(&mut command);
+            .stderr(std::process::Stdio::piped());
 
-        let mut child = command.spawn().map_err(|error| {
+        let mut child = SupervisedChild::spawn(command).map_err(|error| {
             format!(
                 "MCP server '{}' failed to start '{}': {error}",
                 config.name, config.command
             )
         })?;
         let stdin = child
-            .stdin
-            .take()
+            .take_stdin()
             .ok_or_else(|| format!("MCP server '{}' did not provide stdin", config.name))?;
         let stdout = child
-            .stdout
-            .take()
+            .take_stdout()
             .ok_or_else(|| format!("MCP server '{}' did not provide stdout", config.name))?;
         let stderr = child
-            .stderr
-            .take()
+            .take_stderr()
             .ok_or_else(|| format!("MCP server '{}' did not provide stderr", config.name))?;
 
         let (writer, receiver) = mpsc::unbounded_channel();
@@ -439,8 +434,7 @@ impl McpClient {
         self.transport.closed.store(true, Ordering::SeqCst);
         let child = self.take_child();
         if let Some(mut child) = child {
-            _ = child.start_kill();
-            _ = timeout(SHUTDOWN_GRACE, child.wait()).await;
+            child.terminate(SHUTDOWN_GRACE, SHUTDOWN_GRACE).await;
         }
         self.transport.close_pending().await;
         self.abort_tasks();
@@ -525,7 +519,7 @@ impl McpClient {
         }
     }
 
-    fn take_child(&self) -> Option<Child> {
+    fn take_child(&self) -> Option<SupervisedChild> {
         match self.child.lock() {
             Ok(mut child) => child.take(),
             Err(poisoned) => poisoned.into_inner().take(),
@@ -543,11 +537,6 @@ impl McpClient {
 
 impl Drop for McpClient {
     fn drop(&mut self) {
-        if let Ok(mut child) = self.child.lock()
-            && let Some(child) = child.as_mut()
-        {
-            _ = child.start_kill();
-        }
         if let Ok(mut tasks) = self.tasks.lock() {
             for task in tasks.drain(..) {
                 task.abort();

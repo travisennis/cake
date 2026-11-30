@@ -31,6 +31,7 @@ use crate::config::owner_only;
 use crate::config::session::CURRENT_FORMAT_VERSION;
 use crate::config::session_jsonl::{FramedSessionLine, SessionFramer};
 use crate::config::{DataDir, SessionLiveness, probe_session_liveness};
+use crate::types::session::{SessionRecordEvent, SessionSequence};
 
 /// Maximum number of slow operations retained in the report. The count of
 /// everything over the threshold is still reported.
@@ -282,25 +283,25 @@ impl SessionReport {
             .data
             .tasks
             .iter()
-            .filter(|task| task.state == "completed")
+            .filter(|task| task.state == TaskState::Completed)
             .count();
         let interrupted = self
             .data
             .tasks
             .iter()
-            .filter(|task| task.state == "interrupted")
+            .filter(|task| task.state == TaskState::Interrupted)
             .count();
         let live = self
             .data
             .tasks
             .iter()
-            .filter(|task| task.state == "live")
+            .filter(|task| task.state == TaskState::Live)
             .count();
         let unknown = self
             .data
             .tasks
             .iter()
-            .filter(|task| task.state == "unknown_liveness")
+            .filter(|task| task.state == TaskState::UnknownLiveness)
             .count();
         let matched = self
             .data
@@ -614,6 +615,27 @@ struct TerminalInfo {
     is_error: bool,
 }
 
+/// The diagnostic state of one reconstructed task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TaskState {
+    Completed,
+    Interrupted,
+    Live,
+    UnknownLiveness,
+}
+
+impl TaskState {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Interrupted => "interrupted",
+            Self::Live => "live",
+            Self::UnknownLiveness => "unknown_liveness",
+        }
+    }
+}
+
 #[derive(Debug)]
 struct TaskAccum {
     task_id: String,
@@ -629,7 +651,7 @@ struct TaskAccum {
     record_count: usize,
     hook_events: usize,
     last_activity_at: Option<DateTime<Utc>>,
-    state: &'static str,
+    state: TaskState,
     invocation_id: Option<String>,
     invocation_match: Option<&'static str>,
 }
@@ -650,7 +672,7 @@ impl TaskAccum {
             record_count: 0,
             hook_events: 0,
             last_activity_at: None,
-            state: "interrupted",
+            state: TaskState::Interrupted,
             invocation_id: None,
             invocation_match: None,
         }
@@ -717,7 +739,7 @@ struct TaskRow {
     task_id: String,
     started_at: Option<DateTime<Utc>>,
     ended_at: Option<DateTime<Utc>>,
-    state: &'static str,
+    state: TaskState,
     termination: Option<String>,
     is_error: bool,
     duration_ms: Option<u64>,
@@ -1027,7 +1049,7 @@ impl TranscriptScan {
 
     fn scan_records(&mut self, file: fs::File, uuid: Uuid) {
         let mut framer = SessionFramer::new(BufReader::new(file));
-        let mut open_task = None;
+        let mut sequence = SessionSequence::new();
         loop {
             let line = match framer.next_record() {
                 Ok(Some(line)) => line,
@@ -1037,7 +1059,7 @@ impl TranscriptScan {
                     return;
                 },
             };
-            match self.scan_line(&line, uuid, &mut open_task) {
+            match self.scan_line(&line, uuid, &mut sequence) {
                 Ok(true) => {},
                 Ok(false) => break,
                 Err(error) => {
@@ -1052,7 +1074,7 @@ impl TranscriptScan {
         &mut self,
         line: &FramedSessionLine,
         uuid: Uuid,
-        open_task: &mut Option<usize>,
+        sequence: &mut SessionSequence,
     ) -> Result<bool, String> {
         if line.partial_tail {
             self.partial_tail = true;
@@ -1080,11 +1102,15 @@ impl TranscriptScan {
             if self.state != "ok" {
                 return Ok(false);
             }
+            sequence
+                .observe(SessionRecordEvent::SessionMeta)
+                .map_err(|error| error.to_string())?;
             self.record_count += 1;
             increment(&mut self.record_types, record_type);
             return Ok(true);
         }
-        self.consume_transcript_record(&value, record_type, *open_task, open_task);
+        self.consume_transcript_record(&value, record_type, sequence)
+            .map_err(|error| format!("invalid record on line {}: {error}", line.line_number))?;
         Ok(true)
     }
 
@@ -1092,12 +1118,19 @@ impl TranscriptScan {
         &mut self,
         value: &Value,
         record_type: &str,
-        current_task: Option<usize>,
-        open_task: &mut Option<usize>,
-    ) {
+        sequence: &mut SessionSequence,
+    ) -> Result<(), String> {
+        let current_task = sequence
+            .open_task_id()
+            .and_then(|task_id| self.tasks.iter().position(|task| task.task_id == task_id));
+        let event = SessionRecordEvent::from_json(value)?;
+        sequence
+            .observe(event)
+            .map_err(|error| format!("invalid record sequence: {error}"))?;
         self.count_transcript_record(record_type, current_task);
         self.touch_transcript_task(value, record_type, current_task);
-        self.classify_transcript_record(value, record_type, current_task, open_task);
+        self.classify_transcript_record(value, record_type, current_task);
+        Ok(())
     }
 
     fn count_transcript_record(&mut self, record_type: &str, current_task: Option<usize>) {
@@ -1131,16 +1164,17 @@ impl TranscriptScan {
         value: &Value,
         record_type: &str,
         current_task: Option<usize>,
-        open_task: &mut Option<usize>,
     ) {
         match record_type {
             "task_start" => {
-                *open_task = Some(self.task_start(value));
-                if let Some(index) = *open_task {
-                    self.tasks[index].record_count += 1;
+                let index = self.task_start(value);
+                self.tasks[index].record_count += 1;
+            },
+            "task_complete" => {
+                if let Some(index) = current_task {
+                    self.task_complete(value, index);
                 }
             },
-            "task_complete" => self.task_complete(value, current_task),
             "function_call_output" => {
                 self.tool_output_bytes += value
                     .get("output")
@@ -1209,11 +1243,7 @@ impl TranscriptScan {
         index
     }
 
-    fn task_complete(&mut self, value: &Value, open_task: Option<usize>) {
-        let task_id = string_field(value, "task_id").unwrap_or("").to_string();
-        let index = open_task
-            .filter(|index| self.tasks[*index].task_id == task_id)
-            .unwrap_or_else(|| self.task_index(&task_id));
+    fn task_complete(&mut self, value: &Value, index: usize) {
         let ended_at = {
             let task = &mut self.tasks[index];
             let subtype = string_field(value, "subtype")
@@ -1714,12 +1744,12 @@ fn assign_task_states(tasks: &mut [TaskAccum], liveness: SessionLiveness) {
             .as_ref()
             .map(|terminal| terminal.subtype.as_str())
         {
-            Some("interrupted") => "interrupted",
-            Some(_) => "completed",
+            Some("interrupted") => TaskState::Interrupted,
+            Some(_) => TaskState::Completed,
             None => match liveness {
-                SessionLiveness::Live => "live",
-                SessionLiveness::Unknown => "unknown_liveness",
-                SessionLiveness::NotLive => "interrupted",
+                SessionLiveness::Live => TaskState::Live,
+                SessionLiveness::Unknown => TaskState::UnknownLiveness,
+                SessionLiveness::NotLive => TaskState::Interrupted,
             },
         };
     }
@@ -1929,14 +1959,19 @@ fn telemetry_checks(telemetry: &TelemetryScan) -> Vec<DiagnosticCheck> {
 fn task_checks(tasks: &[TaskRow]) -> Vec<DiagnosticCheck> {
     tasks
         .iter()
-        .filter(|task| matches!(task.state, "interrupted" | "unknown_liveness" | "corrupt"))
+        .filter(|task| {
+            matches!(
+                task.state,
+                TaskState::Interrupted | TaskState::UnknownLiveness
+            )
+        })
         .map(|task| {
             DiagnosticCheck::warning(
                 CHECK_SESSION_INCOMPLETE_TASK,
                 format!(
                     "task {} has no terminal completion record (state {})",
                     task.task_id,
-                    state_label(task.state)
+                    task_state_label(task.state)
                 ),
             )
         })
@@ -1971,11 +2006,11 @@ fn overall_state(
         return "live";
     }
     match tasks.last().map(|task| task.state) {
-        Some("completed") => "completed",
-        Some("interrupted") => "interrupted",
-        Some("unknown_liveness") => "unknown_liveness",
-        Some("corrupt") => "corrupt",
-        _ => {
+        Some(TaskState::Completed) => "completed",
+        Some(TaskState::Interrupted) => "interrupted",
+        Some(TaskState::Live) => "live",
+        Some(TaskState::UnknownLiveness) => "unknown_liveness",
+        None => {
             if liveness == SessionLiveness::Unknown {
                 "unknown_liveness"
             } else {
@@ -2258,7 +2293,7 @@ fn append_tasks(output: &mut String, tasks: &[TaskRow]) {
             output,
             "  {}  {} ({})",
             task.task_id,
-            state_label(task.state),
+            task_state_label(task.state),
             task.termination.as_deref().unwrap_or("unknown")
         );
         _ = writeln!(
@@ -2507,6 +2542,13 @@ fn state_label(state: &str) -> &str {
     match state {
         "unknown_liveness" => "unknown-liveness",
         other => other,
+    }
+}
+
+const fn task_state_label(state: TaskState) -> &'static str {
+    match state {
+        TaskState::UnknownLiveness => "unknown-liveness",
+        other => other.as_str(),
     }
 }
 

@@ -19,27 +19,46 @@ use crate::clients::compaction::{
     SummaryFailure,
 };
 use crate::types::compaction::{
-    CompactionEndData, CompactionStartData, CompactionStatus, CompactionTrigger, ModelIdentity,
-    SummaryFailureClass, bounded_compaction_reason,
+    CompactionEndData, CompactionStartData, CompactionStatus, CompactionTrigger, EstimateBasis,
+    ModelIdentity, SummaryFailureClass, bounded_compaction_reason,
 };
 use crate::types::{CutOffError, StreamRecord};
 
-use crate::clients::agent::agent_loop::TurnMode;
+use crate::clients::agent::invocation::TurnMode;
 use crate::clients::agent::{Agent, record_turn_usage};
 
-/// Per-invocation suppression and source anchors for proactive compaction.
+/// Per-invocation source anchors and suppression for proactive compaction.
 ///
 /// Reset by every [`Agent::send`]. `current_user_raw` keeps the raw index of
 /// the real user input, and `invocation_start` is the first raw record of this
 /// invocation; the preparation source converts both into explicit source-index
-/// pins on every request. `retry_at_tokens` records the projection size that
-/// makes another attempt eligible after a failed or skipped one.
+/// pins on every request. `rearm` gates another automatic attempt after a
+/// failed or skipped one.
 #[derive(Debug)]
 pub(super) struct InvocationCompactionState {
-    pub(super) retry_at_tokens: Option<u64>,
-    pub(super) current_user_raw: usize,
-    pub(super) invocation_start: usize,
-    pub(super) task_id: String,
+    rearm: CompactionRearm,
+    current_user_raw: usize,
+    invocation_start: usize,
+    task_id: String,
+}
+
+/// Whether automatic compaction may run, or the projection size that rearms it.
+#[derive(Debug, Default)]
+enum CompactionRearm {
+    #[default]
+    Ready,
+    WaitFor {
+        retry_at_tokens: u64,
+    },
+}
+
+impl CompactionRearm {
+    const fn retry_at_tokens(&self) -> Option<u64> {
+        match self {
+            Self::Ready => None,
+            Self::WaitFor { retry_at_tokens } => Some(*retry_at_tokens),
+        }
+    }
 }
 
 impl InvocationCompactionState {
@@ -49,17 +68,162 @@ impl InvocationCompactionState {
         task_id: String,
     ) -> Self {
         Self {
-            retry_at_tokens: None,
+            rearm: CompactionRearm::Ready,
             current_user_raw,
             invocation_start,
             task_id,
         }
+    }
+
+    const fn rearm_at(&mut self, retry_at_tokens: u64) {
+        self.rearm = CompactionRearm::WaitFor { retry_at_tokens };
+    }
+
+    const fn retry_at_tokens(&self) -> Option<u64> {
+        self.rearm.retry_at_tokens()
+    }
+
+    const fn clear_rearm(&mut self) {
+        self.rearm = CompactionRearm::Ready;
     }
 }
 
 /// Fraction of the trigger the projection must grow by after a failure before
 /// another automatic attempt may run.
 const RETRY_GROWTH_DIVISOR: u64 = 10;
+
+/// Metadata shared by one compaction attempt's lifecycle records.
+///
+/// A skipped run has only pre-attempt timing. A prepared run is wrapped by
+/// [`PreparedCompactionRun`] and becomes a [`StartedCompactionRun`] only after
+/// the start record is written, so a prepared attempt cannot emit an end
+/// record without one. A skipped attempt emits only its end record.
+#[derive(Debug)]
+struct CompactionRun {
+    session_id: Uuid,
+    task_id: Uuid,
+    checkpoint_id: String,
+    trigger: CompactionTrigger,
+    before_tokens: u64,
+    basis: EstimateBasis,
+    after_tokens: Option<u64>,
+    retired_count: Option<usize>,
+    retained_count: Option<usize>,
+}
+
+impl CompactionRun {
+    fn skipped(
+        session_id: Uuid,
+        task_id: Uuid,
+        checkpoint_id: &str,
+        trigger: CompactionTrigger,
+        measure: PreparationMeasure,
+    ) -> Self {
+        Self {
+            session_id,
+            task_id,
+            checkpoint_id: checkpoint_id.to_string(),
+            trigger,
+            before_tokens: measure.before_tokens,
+            basis: measure.basis,
+            after_tokens: None,
+            retired_count: None,
+            retained_count: None,
+        }
+    }
+
+    fn prepared(prepared: &PreparedCompaction) -> Self {
+        let retired_count = prepared
+            .retired_exchanges
+            .iter()
+            .map(Vec::len)
+            .fold(0_usize, usize::saturating_add);
+        Self {
+            session_id: prepared.session_id,
+            task_id: prepared.task_id,
+            checkpoint_id: prepared.checkpoint_id.clone(),
+            trigger: prepared.trigger,
+            before_tokens: prepared.estimated_input.before_tokens,
+            basis: prepared.estimated_input.basis,
+            after_tokens: Some(prepared.estimated_input.after_tokens),
+            retired_count: Some(retired_count),
+            retained_count: Some(prepared.retained.len()),
+        }
+    }
+
+    fn start_data(&self, context_window: Option<u32>) -> CompactionStartData {
+        CompactionStartData {
+            session_id: self.session_id.to_string(),
+            task_id: self.task_id.to_string(),
+            checkpoint_id: self.checkpoint_id.clone(),
+            timestamp: Utc::now(),
+            trigger: self.trigger,
+            estimated_before_tokens: self.before_tokens,
+            context_window,
+            summary_instruction_version: SUMMARY_INSTRUCTION_VERSION,
+        }
+    }
+
+    fn end_data(
+        &self,
+        status: CompactionStatus,
+        reason: Option<String>,
+        failure_class: Option<SummaryFailureClass>,
+    ) -> CompactionEndData {
+        CompactionEndData {
+            session_id: self.session_id.to_string(),
+            task_id: self.task_id.to_string(),
+            checkpoint_id: self.checkpoint_id.clone(),
+            timestamp: Utc::now(),
+            trigger: self.trigger,
+            status,
+            estimated_before_tokens: Some(self.before_tokens),
+            estimated_after_tokens: self.after_tokens,
+            basis: Some(self.basis),
+            retired_count: self.retired_count,
+            retained_count: self.retained_count,
+            reason,
+            failure_class,
+        }
+    }
+}
+
+/// A prepared candidate that has not emitted its start record.
+#[derive(Debug)]
+struct PreparedCompactionRun {
+    metadata: CompactionRun,
+    prepared: Box<PreparedCompaction>,
+}
+
+impl PreparedCompactionRun {
+    fn new(prepared: Box<PreparedCompaction>) -> Self {
+        let metadata = CompactionRun::prepared(&prepared);
+        Self { metadata, prepared }
+    }
+
+    const fn before_tokens(&self) -> u64 {
+        self.metadata.before_tokens
+    }
+
+    fn start_data(&self, context_window: Option<u32>) -> CompactionStartData {
+        self.metadata.start_data(context_window)
+    }
+
+    fn into_started(self) -> (StartedCompactionRun, Box<PreparedCompaction>) {
+        (
+            StartedCompactionRun {
+                metadata: self.metadata,
+            },
+            self.prepared,
+        )
+    }
+}
+
+/// A compaction attempt whose start record is already queued to the writer.
+#[derive(Debug)]
+struct StartedCompactionRun {
+    metadata: CompactionRun,
+}
 
 impl Agent {
     /// Check and, when needed, compact before the next provider request.
@@ -129,7 +293,7 @@ impl Agent {
         turn_mode: TurnMode,
         invocation: &mut InvocationCompactionState,
     ) -> anyhow::Result<bool> {
-        let Some(retry_at) = invocation.retry_at_tokens else {
+        let Some(retry_at) = invocation.retry_at_tokens() else {
             return Ok(true);
         };
         let measure = self.measure_for_request(turn_mode, invocation)?;
@@ -137,7 +301,7 @@ impl Agent {
             self.continue_after_failed_attempt(measure, invocation)?;
             return Ok(false);
         }
-        invocation.retry_at_tokens = None;
+        invocation.clear_rearm();
         tracing::info!(
             target: "cake",
             before_tokens = measure.before_tokens,
@@ -209,7 +373,7 @@ impl Agent {
                 &reason,
             ),
             PrepareOutcome::Prepared(prepared) => {
-                self.commit_prepared(*prepared, checkpoint_id, invocation, trigger)
+                self.commit_prepared(PreparedCompactionRun::new(prepared), invocation)
                     .await
             },
         }
@@ -218,12 +382,14 @@ impl Agent {
     /// Build the exact preparation source for the coming request.
     fn preparation_source(
         &self,
+        turn_mode: TurnMode,
         invocation: &InvocationCompactionState,
     ) -> anyhow::Result<PreparationSource> {
         self.conversation.preparation_source(
             invocation.current_user_raw,
             invocation.invocation_start,
             &invocation.task_id,
+            self.tool_projection_available(turn_mode),
         )
     }
 
@@ -234,7 +400,7 @@ impl Agent {
         checkpoint_id: String,
         trigger: CompactionTrigger,
     ) -> anyhow::Result<Preparation> {
-        let source = self.preparation_source(invocation)?;
+        let source = self.preparation_source(turn_mode, invocation)?;
         let input =
             self.preparation_input(&source, turn_mode, invocation, checkpoint_id, trigger)?;
         compaction::prepare(input)
@@ -245,7 +411,7 @@ impl Agent {
         turn_mode: TurnMode,
         invocation: &InvocationCompactionState,
     ) -> anyhow::Result<PreparationMeasure> {
-        let source = self.preparation_source(invocation)?;
+        let source = self.preparation_source(turn_mode, invocation)?;
         let input = self.preparation_input(
             &source,
             turn_mode,
@@ -279,6 +445,7 @@ impl Agent {
             measured: self.last_measurement().cloned(),
             supports_images: self.config.model_config.supports_images,
             image_policy: &self.image_policy,
+            projections: &source.projections,
             checkpoint_id,
             session_id: self.session_id,
             task_id: self.task_id,
@@ -296,7 +463,7 @@ impl Agent {
             self.tools.definitions()
         };
         let native_constraint_attached = turn_mode.tools_disabled()
-            && self.native_constraint_enabled
+            && self.native_constraint.is_enabled()
             && self.output_schema.is_some();
         let output_schema = if native_constraint_attached {
             self.output_schema.as_deref().map(|schema| &schema.raw)
@@ -370,28 +537,25 @@ impl Agent {
         measure: PreparationMeasure,
         reason: &str,
     ) -> anyhow::Result<bool> {
-        invocation.retry_at_tokens = Some(self.compaction_retry_at(measure.before_tokens));
-        let reason = bounded_compaction_reason(reason);
-        self.stream_record(StreamRecord::CompactionEnd(CompactionEndData {
-            session_id: self.session_id.to_string(),
-            task_id: self.task_id.to_string(),
-            checkpoint_id: checkpoint_id.to_string(),
-            timestamp: Utc::now(),
+        let run = CompactionRun::skipped(
+            self.session_id,
+            self.task_id,
+            checkpoint_id,
             trigger,
+            measure,
+        );
+        invocation.rearm_at(self.compaction_retry_at(run.before_tokens));
+        let reason = bounded_compaction_reason(reason);
+        self.stream_record(StreamRecord::CompactionEnd(run.end_data(
             status,
-            estimated_before_tokens: Some(measure.before_tokens),
-            estimated_after_tokens: None,
-            basis: Some(measure.basis),
-            retired_count: None,
-            retained_count: None,
-            reason: Some(reason.clone()),
-            failure_class: None,
-        }))?;
+            Some(reason.clone()),
+            None,
+        )))?;
         self.report_progress(&format!("Context compaction skipped: {reason}"));
-        if trigger == CompactionTrigger::Threshold && self.over_window(measure.before_tokens) {
+        if run.trigger == CompactionTrigger::Threshold && self.over_window(run.before_tokens) {
             return Err(over_window_error(
                 self.session_id,
-                measure.before_tokens,
+                run.before_tokens,
                 self.context_window().unwrap_or_default(),
                 invocation,
             ));
@@ -399,53 +563,45 @@ impl Agent {
         Ok(false)
     }
 
-    /// Summarize a prepared candidate, persist it, and activate it in memory.
-    async fn commit_prepared(
+    /// Write a prepared candidate's start record and mark the run started.
+    ///
+    /// The returned marker is the only way to reach a prepared terminal record;
+    /// the candidate itself moves with it for summary generation.
+    fn start_prepared(
         &mut self,
-        prepared: PreparedCompaction,
-        checkpoint_id: String,
-        invocation: &mut InvocationCompactionState,
-        trigger: CompactionTrigger,
-    ) -> anyhow::Result<bool> {
-        let before_tokens = prepared.estimated_input.before_tokens;
-        let after_tokens = prepared.estimated_input.after_tokens;
-        let basis = prepared.estimated_input.basis;
-        let retired_count = prepared
-            .retired_exchanges
-            .iter()
-            .map(Vec::len)
-            .fold(0_usize, usize::saturating_add);
-        let retained_count = prepared.retained.len();
-
-        self.stream_record(StreamRecord::CompactionStart(CompactionStartData {
-            session_id: self.session_id.to_string(),
-            task_id: self.task_id.to_string(),
-            checkpoint_id: checkpoint_id.clone(),
-            timestamp: Utc::now(),
-            trigger,
-            estimated_before_tokens: before_tokens,
-            context_window: self.context_window(),
-            summary_instruction_version: SUMMARY_INSTRUCTION_VERSION,
-        }))?;
+        run: PreparedCompactionRun,
+    ) -> anyhow::Result<(StartedCompactionRun, Box<PreparedCompaction>)> {
+        let before_tokens = run.before_tokens();
+        self.stream_record(StreamRecord::CompactionStart(
+            run.start_data(self.context_window()),
+        ))?;
         self.report_progress(&format!(
             "Compacting context: approximately {before_tokens} input tokens"
         ));
+        Ok(run.into_started())
+    }
 
-        let checkpoint = match self.summarize_prepared(prepared).await {
+    /// Summarize a started candidate, persist it, activate it in memory, and
+    /// emit the committed end record.
+    ///
+    /// A summary or validation failure emits exactly one failed end record; a
+    /// commit emits the checkpoint, activates it, and only then emits the
+    /// committed end record.
+    async fn commit_prepared(
+        &mut self,
+        run: PreparedCompactionRun,
+        invocation: &mut InvocationCompactionState,
+    ) -> anyhow::Result<bool> {
+        let (started, prepared) = self.start_prepared(run)?;
+        let checkpoint = match self.summarize_prepared(*prepared).await {
             Ok(checkpoint) => checkpoint,
             Err(error) => {
                 tracing::warn!(target: "cake", %error, "Context compaction summary failed");
                 return self.record_prepared_failure(
-                    &checkpoint_id,
+                    &started,
                     invocation,
-                    trigger,
                     "summary generation failed",
                     Some(error.class()),
-                    before_tokens,
-                    after_tokens,
-                    basis,
-                    retired_count,
-                    retained_count,
                 );
             },
         };
@@ -456,39 +612,28 @@ impl Agent {
                 "Context compaction candidate failed structural validation"
             );
             return self.record_prepared_failure(
-                &checkpoint_id,
+                &started,
                 invocation,
-                trigger,
                 "candidate validation failed",
                 None,
-                before_tokens,
-                after_tokens,
-                basis,
-                retired_count,
-                retained_count,
             );
         }
 
         self.stream_record(StreamRecord::Compaction(checkpoint.clone()))?;
         self.activate_checkpoint(checkpoint)?;
-        self.last_usage = None;
-        self.stream_record(StreamRecord::CompactionEnd(CompactionEndData {
-            session_id: self.session_id.to_string(),
-            task_id: self.task_id.to_string(),
-            checkpoint_id,
-            timestamp: Utc::now(),
-            trigger,
-            status: CompactionStatus::Committed,
-            estimated_before_tokens: Some(before_tokens),
-            estimated_after_tokens: Some(after_tokens),
-            basis: Some(basis),
-            retired_count: Some(retired_count),
-            retained_count: Some(retained_count),
-            reason: None,
-            failure_class: None,
-        }))?;
+        invocation.clear_rearm();
+        let after_tokens = started
+            .metadata
+            .after_tokens
+            .unwrap_or(started.metadata.before_tokens);
+        self.stream_record(StreamRecord::CompactionEnd(started.metadata.end_data(
+            CompactionStatus::Committed,
+            None,
+            None,
+        )))?;
         self.report_progress(&format!(
-            "Context compacted: approximately {before_tokens} -> {after_tokens} tokens"
+            "Context compacted: approximately {} -> {after_tokens} tokens",
+            started.metadata.before_tokens
         ));
         Ok(true)
     }
@@ -514,8 +659,6 @@ impl Agent {
                 &mut self.observer,
                 &mut self.total_usage,
                 &mut self.last_usage,
-                session_id,
-                task_id,
                 context_window,
                 settlement,
             );
@@ -538,48 +681,30 @@ impl Agent {
 
     /// Emit a failed end record, which is best-effort only when the writer is
     /// still healthy; a terminal write returns the writer's preserved cause.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "failure metadata mirrors the lifecycle record without a builder"
-    )]
     fn record_prepared_failure(
         &mut self,
-        checkpoint_id: &str,
+        run: &StartedCompactionRun,
         invocation: &mut InvocationCompactionState,
-        trigger: CompactionTrigger,
         reason: &str,
         failure_class: Option<SummaryFailureClass>,
-        before_tokens: u64,
-        after_tokens: u64,
-        basis: crate::types::compaction::EstimateBasis,
-        retired_count: usize,
-        retained_count: usize,
     ) -> anyhow::Result<bool> {
-        invocation.retry_at_tokens = Some(self.compaction_retry_at(before_tokens));
-        let end = StreamRecord::CompactionEnd(CompactionEndData {
-            session_id: self.session_id.to_string(),
-            task_id: self.task_id.to_string(),
-            checkpoint_id: checkpoint_id.to_string(),
-            timestamp: Utc::now(),
-            trigger,
-            status: CompactionStatus::Failed,
-            estimated_before_tokens: Some(before_tokens),
-            estimated_after_tokens: Some(after_tokens),
-            basis: Some(basis),
-            retired_count: Some(retired_count),
-            retained_count: Some(retained_count),
-            reason: Some(reason.to_string()),
+        invocation.rearm_at(self.compaction_retry_at(run.metadata.before_tokens));
+        let end = StreamRecord::CompactionEnd(run.metadata.end_data(
+            CompactionStatus::Failed,
+            Some(reason.to_string()),
             failure_class,
-        });
+        ));
         if let Err(error) = self.stream_record(end) {
             self.ensure_healthy()?;
             return Err(error);
         }
         self.report_progress(&format!("Context compaction failed: {reason}"));
-        if trigger == CompactionTrigger::Threshold && self.over_window(before_tokens) {
+        if run.metadata.trigger == CompactionTrigger::Threshold
+            && self.over_window(run.metadata.before_tokens)
+        {
             return Err(over_window_error(
                 self.session_id,
-                before_tokens,
+                run.metadata.before_tokens,
                 self.context_window().unwrap_or_default(),
                 invocation,
             ));

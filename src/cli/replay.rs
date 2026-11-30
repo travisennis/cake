@@ -17,8 +17,9 @@ use uuid::Uuid;
 use crate::OutputFormat;
 use crate::cli::{CliOutputSink, CmdRunner, CommandRunOptions};
 use crate::config::DataDir;
-use crate::config::session::{CURRENT_FORMAT_VERSION, ensure_checkpoint_matches_session};
-use crate::config::session_jsonl::SessionFramer;
+use crate::config::session::ensure_checkpoint_matches_session;
+use crate::config::session_jsonl::{HeaderError, SessionFramer, SessionHeader};
+use crate::types::session::SessionSequence;
 use crate::types::{ReplayErrorKind, SessionRecord, StreamRecord};
 
 /// Replay an existing session transcript as stream-json events.
@@ -176,85 +177,111 @@ fn load_records(path: &Path, session_id: Uuid) -> Result<Vec<SessionRecord>, Rep
     })?;
     let mut framer = SessionFramer::new(BufReader::new(file));
 
-    let mut next_record = || {
-        framer.next_record().map_err(|error| {
+    let header =
+        SessionHeader::read_framed(&mut framer).map_err(|error| header_error(error, session_id))?;
+    if header.session_id != session_id.to_string() {
+        return Err(ReplayError::Corrupt(
+            session_id.to_string(),
+            format!(
+                "session_meta session_id '{}' does not match requested session {session_id}",
+                header.session_id
+            ),
+        ));
+    }
+
+    let mut sequence = SessionSequence::new();
+    sequence
+        .observe(header.meta.sequence_event())
+        .map_err(|error| {
             ReplayError::Corrupt(
                 session_id.to_string(),
-                format!("failed to read session file: {error}"),
+                format!("invalid session record sequence: {error}"),
             )
-        })
-    };
-
-    let Some(first) = next_record()? else {
-        return Err(ReplayError::Corrupt(
-            session_id.to_string(),
-            "session file is empty".to_string(),
-        ));
-    };
-    let Some(first_text) = first.text.as_deref() else {
-        return Err(ReplayError::Corrupt(
-            session_id.to_string(),
-            "session file begins with a record that is not valid UTF-8".to_string(),
-        ));
-    };
-    let meta = parse_record(first_text, &session_id)?;
-    validate_meta(&meta, session_id)?;
-
-    let mut records = vec![meta];
-    while let Some(line) = next_record()? {
-        let Some(text) = line.text.as_deref() else {
-            tracing::warn!(
-                "Ignoring partial final session record in {}: line {} ends inside a multibyte character",
-                path.display(),
-                line.line_number
-            );
-            break;
-        };
-        match parse_record(text, &session_id) {
-            Ok(record) => records.push(record),
-            Err(error) if line.partial_tail => {
-                tracing::warn!(
-                    "Ignoring partial final session record in {}: {error}",
-                    path.display()
-                );
-                break;
-            },
-            Err(error) => return Err(error),
-        }
+        })?;
+    let mut records = vec![header.meta];
+    while let Some(record) = read_next_record(&mut framer, &mut sequence, &session_id, path)? {
+        records.push(record);
     }
     Ok(records)
 }
 
-/// Validate the header record's format version and identity against the
-/// requested session UUID.
-fn validate_meta(meta: &SessionRecord, session_id: Uuid) -> Result<(), ReplayError> {
-    match meta {
-        SessionRecord::SessionMeta {
-            format_version,
-            session_id: meta_session_id,
-            ..
-        } => {
-            if *format_version != CURRENT_FORMAT_VERSION {
-                return Err(ReplayError::UnsupportedFormat {
-                    session_id: session_id.to_string(),
-                    found: *format_version,
-                    expected: CURRENT_FORMAT_VERSION,
-                });
-            }
-            if meta_session_id != &session_id.to_string() {
-                return Err(ReplayError::Corrupt(
+/// Read and validate one framed session record, treating an interrupted final
+/// line as the end of the transcript.
+fn read_next_record(
+    framer: &mut SessionFramer<BufReader<fs::File>>,
+    sequence: &mut SessionSequence,
+    session_id: &Uuid,
+    path: &Path,
+) -> Result<Option<SessionRecord>, ReplayError> {
+    let Some(line) = framer.next_record().map_err(|error| {
+        ReplayError::Corrupt(
+            session_id.to_string(),
+            format!("failed to read session file: {error}"),
+        )
+    })?
+    else {
+        return Ok(None);
+    };
+    let Some(text) = line.text.as_deref() else {
+        tracing::warn!(
+            "Ignoring partial final session record in {}: line {} ends inside a multibyte character",
+            path.display(),
+            line.line_number
+        );
+        return Ok(None);
+    };
+    match parse_record(text, session_id) {
+        Ok(record) => {
+            sequence.observe(record.sequence_event()).map_err(|error| {
+                ReplayError::Corrupt(
                     session_id.to_string(),
                     format!(
-                        "session_meta session_id '{meta_session_id}' does not match requested session {session_id}"
+                        "invalid session record sequence on line {}: {error}",
+                        line.line_number
                     ),
-                ));
-            }
-            Ok(())
+                )
+            })?;
+            Ok(Some(record))
         },
-        _ => Err(ReplayError::Corrupt(
+        Err(error) if line.partial_tail => {
+            tracing::warn!(
+                "Ignoring partial final session record in {}: {error}",
+                path.display()
+            );
+            Ok(None)
+        },
+        Err(error) => Err(error),
+    }
+}
+
+/// Map a shared header failure onto the replay error vocabulary without
+/// changing the stream record or exit class.
+fn header_error(error: HeaderError, session_id: Uuid) -> ReplayError {
+    match error {
+        HeaderError::Empty => {
+            ReplayError::Corrupt(session_id.to_string(), "session file is empty".to_string())
+        },
+        HeaderError::NotUtf8 => ReplayError::Corrupt(
+            session_id.to_string(),
+            "session file begins with a record that is not valid UTF-8".to_string(),
+        ),
+        HeaderError::Read(source) => ReplayError::Corrupt(
+            session_id.to_string(),
+            format!("failed to read session file: {source}"),
+        ),
+        HeaderError::NotSessionMeta => ReplayError::Corrupt(
             session_id.to_string(),
             "first record is not session_meta".to_string(),
-        )),
+        ),
+        HeaderError::UnsupportedVersion { found, expected } => ReplayError::UnsupportedFormat {
+            session_id: session_id.to_string(),
+            found,
+            expected,
+        },
+        HeaderError::Parse(source) => ReplayError::Corrupt(
+            session_id.to_string(),
+            format!("invalid session record: {source}"),
+        ),
     }
 }
 

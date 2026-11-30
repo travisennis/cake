@@ -129,17 +129,9 @@ clippy-linux:
     @which x86_64-linux-gnu-gcc > /dev/null || { echo "ERROR: missing x86_64-linux-gnu-gcc cross compiler required by aws-lc-sys"; exit 1; }
     cargo clippy --target x86_64-unknown-linux-gnu --all-targets --all-features -- -D warnings
 
-# Lint for use of super::/self:: in production code
-lint-imports:
-    @grep -rn 'use super::' src/ --include='*.rs' | grep -v 'use super::\*;' | { if grep -q .; then echo "ERROR: Use crate:: paths, not super:: in production code. Found:"; grep -rn 'use super::' src/ --include='*.rs' | grep -v 'use super::\*;'; exit 1; fi; }
-    @! grep -rn 'use self::' src/ --include='*.rs' | grep -q . || true
-    @echo "Import lint passed!"
-
-# Lint for dependency direction violations (nothing below cli imports cli, types is foundational)
-lint-deps:
-    @grep -rn 'use crate::cli[;:]' src/ --include='*.rs' | grep -v '^src/cli/' | grep -v '^src/main.rs:' | { if grep -q .; then echo "ERROR: Module imports crate::cli from outside the CLI layer. Violations:"; grep -rn 'use crate::cli[;:]' src/ --include='*.rs' | grep -v '^src/cli/' | grep -v '^src/main.rs:'; exit 1; fi; }
-    @grep -rn 'use crate::' src/types/ --include='*.rs' | grep -v 'use crate::types' | { if grep -q .; then echo "ERROR: src/types/ imports from a non-types crate module. Violations:"; grep -rn 'use crate::' src/types/ --include='*.rs' | grep -v 'use crate::types'; exit 1; fi; }
-    @echo "Dependency lint passed!"
+# Check top-level module edges and absolute imports against the declared matrix.
+lint-layers:
+    @python3 scripts/lint-layers.py
 
 # Check module sizes against thresholds (informational, always passes)
 lint-module-size:
@@ -155,8 +147,8 @@ lint-comments:
     @python3 scripts/lint-comments.py
 
 # Run the local gate for code changes: formatting, complexity, strict Clippy,
-# the import, dependency-direction, module-size, glossary, and comment lints.
-check: rust-version-check fmt-check cc-check _clippy-strict lint-imports lint-deps lint-module-size lint-domain-glossary lint-comments
+# the layer, module-size, glossary, and comment lints.
+check: rust-version-check fmt-check cc-check _clippy-strict lint-layers lint-module-size lint-domain-glossary lint-comments
     echo "Local checks passed!"
 
 # Run the pre-push gate: the local code gate plus the documentation checks.

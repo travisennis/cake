@@ -22,7 +22,7 @@ This repository does not write, keep, or run tests. Do not create test files, te
 Verify a change by building and linting:
 
 - `cargo check --all-targets`
-- `just check` (format check, complexity gate, strict Clippy, and the import, dependency-direction, module-size, and glossary lints)
+- `just check` (format check, complexity gate, strict Clippy, and the layer, module-size, glossary, and comment lints)
 - `just build` for a release build when behavior changed
 - `just docs-check` for Markdown changes
 
@@ -112,6 +112,7 @@ Complexity targets, the cyclomatic-complexity ratchet, the module-size report, a
 - Preserve unrelated user changes; never clean or revert them.
 - Use Conventional Commits, scoped only from the `cog.toml` allowlist; verified by the commit-msg hook. See [CONTRIBUTING.md](CONTRIBUTING.md) for scope selection.
 - Do not add ordinary comments to Rust production sources; put the rationale in the commit message. `just lint-comments` enforces the ban. Doc comments and `// SAFETY:` blocks are exempt.
+- Keep parallel state vectors aligned. Give same-index vectors and side tables one owner whose append path extends all of them, and construct a new side table from the record set it indexes rather than from a second length. Do not rely on `debug_assert!`: a release build does not run it, and `just check` cannot catch a missing append. `ConversationState` keeps raw history, provenance, and projections in `ConversationRecords`, and checkpoint retained projections and image state in `ActiveCheckpoint`.
 - Do not create ADRs or other new durable decision records, even when a task asks for one. Put decisions in the commit message, pull request body, or issue tracker, and update an existing authority document when a contract changes. Future work and unresolved questions belong in the response or the issue tracker.
 
 ## Integration and pull requests

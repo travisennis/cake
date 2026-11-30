@@ -9,8 +9,10 @@
 //! # Available Tools
 //!
 //! - `Bash` - Execute shell commands with timeout and output capture
+//! - `BashSession` - Manage yielded Bash sessions
 //! - `Read` - Read file contents with line range support
 //! - `ReadImage` - Read an image file for a vision-capable model
+//! - `ReadToolOutput` - Retrieve a projected oversized tool result
 //! - `Edit` - Make targeted edits to files using literal search-replace
 //! - `Write` - Create or overwrite files with content
 //!
@@ -35,15 +37,18 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
+use crate::clients::tool_output::{READ_TOOL_OUTPUT_NAME, ToolOutputStore, is_projectable_tool};
 use crate::config::mcp::McpExposure;
 use crate::config::settings::ToolLimits;
 use crate::gates::composer::GatePipeline;
 use crate::session_telemetry::{CompensationEventTelemetry, CompensationKind};
+use crate::text::bounded_description;
 use crate::types::{ImagePart, ReplaySafety};
 
 mod bash_session;
 mod bash_session_core;
 mod sandbox;
+mod search_rank;
 
 pub use sandbox::{GrantReport, GrantReportInputs, resolve_sandbox_policy_with_source};
 pub use sandbox::{SandboxPolicy, resolve_linked_worktree_dirs, resolve_sandbox_policy};
@@ -87,6 +92,9 @@ pub struct ToolContext {
     /// The single resolved grant table shared by the OS sandbox and the
     /// in-process file tools, built once at construction.
     path_grants: sandbox::PathGrants,
+    /// The Bash-facing projection of `path_grants`, built once because every
+    /// Bash call in the run consumes the same fixed grants.
+    sandbox_config: sandbox::SandboxConfig,
     /// The ordered command-policy pipeline for the Bash preflight. `None` when
     /// the run has no gate configured; the Bash tool fails closed on an absent
     /// pipeline rather than running a command ungated.
@@ -100,6 +108,10 @@ pub struct ToolContext {
     /// preserves observations from the current run.
     read_tracker: Arc<read_tracker::ReadTracker>,
     bash_sessions: bash_session_core::SessionRegistry,
+    /// Session-scoped index rebuilt from canonical tool outputs before each
+    /// tool batch. It lets `ReadToolOutput` retrieve a projected result
+    /// without exposing paths, digests, or a session id to the model.
+    tool_outputs: Arc<ToolOutputStore>,
 }
 
 impl ToolContext {
@@ -134,9 +146,25 @@ impl ToolContext {
         &self.path_grants
     }
 
+    /// The cached Bash sandbox configuration derived from `path_grants`.
+    const fn sandbox_config(&self) -> &sandbox::SandboxConfig {
+        &self.sandbox_config
+    }
+
     /// Attach the command-policy pipeline used by the Bash preflight.
     pub fn with_gates(mut self, gates: Option<Arc<GatePipeline>>) -> Self {
         self.gates = gates;
+        self
+    }
+
+    /// Return the current session's projected tool-output index.
+    pub(crate) fn tool_outputs(&self) -> &ToolOutputStore {
+        self.tool_outputs.as_ref()
+    }
+
+    /// Attach the session-scoped projected tool-output index.
+    pub(crate) fn with_tool_outputs(mut self, tool_outputs: Arc<ToolOutputStore>) -> Self {
+        self.tool_outputs = tool_outputs;
         self
     }
 
@@ -163,7 +191,7 @@ impl ToolContext {
     pub fn with_limits(mut self, limits: ToolLimits) -> Self {
         self.bash_sessions = bash_session_core::SessionRegistry::new(
             limits.bash_session_max,
-            limits.bash_session_output_max_bytes,
+            limits.bash_session_output_cap(),
             std::time::Duration::from_secs(limits.bash_session_exited_ttl_seconds),
         );
         self.limits = limits;
@@ -186,10 +214,12 @@ impl ToolContext {
             settings_dirs,
             skill_dirs,
         );
+        let sandbox_config = sandbox::SandboxConfig::from_grants(&path_grants);
         Self {
             cwd,
             sandbox_policy,
             path_grants,
+            sandbox_config,
             gates: None,
             limits: ToolLimits::defaults(),
             read_tracker: Arc::new(read_tracker::ReadTracker::default()),
@@ -200,6 +230,7 @@ impl ToolContext {
                     ToolLimits::defaults().bash_session_exited_ttl_seconds,
                 ),
             ),
+            tool_outputs: Arc::new(ToolOutputStore::default()),
         }
     }
 
@@ -244,6 +275,7 @@ mod json_repair;
 pub(in crate::clients) mod mcp;
 mod read;
 mod read_image;
+mod read_tool_output;
 mod read_tracker;
 mod scheduling;
 mod script_evidence;
@@ -262,7 +294,9 @@ pub(super) use scheduling::{ScheduledToolCall, schedule_tool_calls};
 pub use skill_search::{
     SKILL_SEARCH_NAME, SkillSearchEntry, skill_search_enabled, skill_search_entry,
 };
-pub use tool_search::{TOOL_SEARCH_NAME, ToolSearchEntry, tool_search_enabled, tool_search_entry};
+pub use tool_search::{
+    TOOL_SEARCH_NAME, ToolSearchCatalog, ToolSearchEntry, tool_search_enabled, tool_search_entry,
+};
 pub(super) use toolbox::toolbox_tool_entry;
 
 /// Compensation events derivable from a tool call's arguments and outcome,
@@ -477,9 +511,8 @@ pub struct Tool {
 const INTENT_PROPERTY: &str = "intent";
 
 /// Schema description for [`INTENT_PROPERTY`].
-const INTENT_PROPERTY_DESCRIPTION: &str = "Optional. One short, user-facing sentence in the present progressive describing what this \
-     call does, for example \"Reading the parser tests\". Shown to the user instead of the raw \
-     arguments.";
+const INTENT_PROPERTY_DESCRIPTION: &str =
+    "Optional. One short, present-progressive sentence describing this call for the user.";
 
 /// Add the optional, display-only `intent` property to one tool schema.
 ///
@@ -617,6 +650,10 @@ type ToolExecutor = Arc<dyn Fn(Arc<ToolContext>, String, String) -> ToolFuture +
 /// arguments.
 type PathTargetFn = Arc<dyn Fn(&ToolContext, &str) -> Result<PathBuf, String> + Send + Sync>;
 
+/// Resolves the directory whose scoped `AGENTS.md` files apply after a
+/// successful tool call.
+type ScopeTargetFn = Arc<dyn Fn(&ToolContext, &str) -> Result<PathBuf, String> + Send + Sync>;
+
 /// How a scheduled call touches the canonical path its resolver returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PathTouch {
@@ -633,6 +670,10 @@ pub(super) enum PathTouch {
 /// arguments strictly, as unsafe to offer under the read-only sandbox policy,
 /// and as non-mutating for scheduling purposes. Registration is the single
 /// place that states what a tool is.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag describes an independent tool behavior"
+)]
 #[derive(Clone)]
 pub(super) struct ToolCapabilities {
     /// The executor applies the conservative JSON repair pass before parsing
@@ -649,10 +690,17 @@ pub(super) struct ToolCapabilities {
     /// Resolves the canonical path this call targets and how it touches that
     /// path; drives same-path serialization.
     pub(super) path_target: Option<(PathTargetFn, PathTouch)>,
+    /// Resolves the directory this call entered, so a successful call can
+    /// lazily load that directory's scoped `AGENTS.md` instructions.
+    pub(super) scope_target: Option<ScopeTargetFn>,
     /// The tool sends image bytes to the provider, so it is only offered to a
     /// model that declares image support. A text-only model would otherwise
     /// receive a tool whose output the provider rejects.
     pub(super) requires_image_support: bool,
+    /// The tool's argument parser ignores unknown top-level fields, so the
+    /// display-only `intent` field can reach it and skip a parse-and-reserialize
+    /// pass. Strict parsers, toolbox processes, and MCP servers keep it stripped.
+    pub(super) tolerates_intent: bool,
 }
 
 impl ToolCapabilities {
@@ -662,7 +710,9 @@ impl ToolCapabilities {
             read_safe: false,
             replay_safety: ReplaySafety::Never,
             path_target: None,
+            scope_target: None,
             requires_image_support: false,
+            tolerates_intent: false,
         }
     }
 }
@@ -726,6 +776,13 @@ impl ToolEntry {
         self
     }
 
+    /// Declare that the executor's parser ignores unknown top-level fields, so
+    /// the display-only `intent` field can be left in place.
+    const fn tolerates_intent(mut self) -> Self {
+        self.capabilities.tolerates_intent = true;
+        self
+    }
+
     /// Attach the resolver for the canonical path this tool's call mutates,
     /// enabling same-path serialization in scheduling.
     fn mutates_path(
@@ -743,6 +800,16 @@ impl ToolEntry {
         target: impl Fn(&ToolContext, &str) -> Result<PathBuf, String> + Send + Sync + 'static,
     ) -> Self {
         self.capabilities.path_target = Some((Arc::new(target), PathTouch::Observe));
+        self
+    }
+
+    /// Attach the resolver for the directory whose scoped `AGENTS.md` files
+    /// apply after this tool succeeds.
+    fn scopes_path(
+        mut self,
+        target: impl Fn(&ToolContext, &str) -> Result<PathBuf, String> + Send + Sync + 'static,
+    ) -> Self {
+        self.capabilities.scope_target = Some(Arc::new(target));
         self
     }
 }
@@ -801,12 +868,16 @@ impl ToolRegistry {
     }
 
     /// Retain selected names, including `BashSession` when Bash is selected so
-    /// every yielded command has a model-visible controller.
+    /// every yielded command has a model-visible controller. A first-phase
+    /// tool also retains `ReadToolOutput` so an externalized result remains
+    /// retrievable under an exact-name selection.
     pub(super) fn retain_enabled_tools(&mut self, enabled: &[String]) {
         let bash_enabled = enabled.iter().any(|name| name == "Bash");
+        let retrieval_enabled = enabled.iter().any(|name| is_projectable_tool(name));
         self.entries.retain(|entry| {
             enabled.iter().any(|name| name == &entry.definition.name)
                 || (bash_enabled && entry.definition.name == "BashSession")
+                || (retrieval_enabled && entry.definition.name == READ_TOOL_OUTPUT_NAME)
         });
         self.refresh_definitions();
     }
@@ -867,7 +938,11 @@ impl ToolRegistry {
             return Err(ToolError::new(format!("Unknown tool: {name}")));
         };
 
-        let arguments = strip_intent(arguments);
+        let arguments = if entry.capabilities.tolerates_intent {
+            arguments.to_string()
+        } else {
+            strip_intent(arguments)
+        };
         (entry.execute)(context, call_id.to_string(), arguments).await
     }
 
@@ -914,6 +989,20 @@ impl ToolRegistry {
     ) -> Option<(Result<PathBuf, String>, PathTouch)> {
         let (target, touch) = self.find(name)?.capabilities.path_target.as_ref()?;
         Some((target(context, arguments), *touch))
+    }
+
+    /// Return the directory a registered tool's successful call entered for
+    /// scoped `AGENTS.md` discovery, using the resolver declared at
+    /// registration. Unknown tools, tools with no scope, and unresolvable
+    /// arguments return `None`.
+    pub(super) fn scope_target(
+        &self,
+        context: &ToolContext,
+        name: &str,
+        arguments: &str,
+    ) -> Option<PathBuf> {
+        let target = self.find(name)?.capabilities.scope_target.as_ref()?;
+        target(context, arguments).ok()
     }
 
     /// Return how a registered tool's calls touch the canonical path its
@@ -1317,6 +1406,20 @@ fn execute_read_tool(context: Arc<ToolContext>, _call_id: String, arguments: Str
     })
 }
 
+fn execute_read_tool_output(
+    context: Arc<ToolContext>,
+    _call_id: String,
+    arguments: String,
+) -> ToolFuture {
+    Box::pin(async move {
+        tokio::task::spawn_blocking(move || {
+            read_tool_output::execute_read_tool_output(&context, &arguments)
+        })
+        .await
+        .map_err(|e| ToolError::new(format!("Task join error: {e}")))?
+    })
+}
+
 fn execute_read_image_tool(
     context: Arc<ToolContext>,
     _call_id: String,
@@ -1371,6 +1474,8 @@ pub struct ExternalServerInfo {
     pub tool_count: usize,
     /// Tools remaining after the exact-name allowlist.
     pub enabled_tool_count: usize,
+    /// Whether the server starts on demand and its tools are not yet known.
+    pub lazy: bool,
 }
 
 /// Format the tool list with the optional `SkillSearch` built-in.
@@ -1403,7 +1508,9 @@ pub fn format_tool_list_section_with_mcp_and_skill_search(
         .any(|tool| is_enabled_tool(&tool.name, enabled_tools));
     let summarized_servers: Vec<&ExternalServerInfo> = mcp_servers
         .iter()
-        .filter(|server| server.enabled_tool_count > 0 && server.exposure != McpExposure::Hidden)
+        .filter(|server| {
+            (server.enabled_tool_count > 0 || server.lazy) && server.exposure != McpExposure::Hidden
+        })
         .collect();
     let has_deferred_tools = tool_search_enabled(enabled_tools)
         && summarized_servers
@@ -1431,9 +1538,9 @@ pub fn format_tool_list_section_with_mcp_and_skill_search(
         || has_skill_search;
     if has_tools {
         s.push_str(
-            "\nEvery tool call may include an optional `intent` string: one short, \
-             present-progressive sentence describing what the call does, written for the user. \
-             Include it on every call when you can.\n",
+            "\nEvery tool call may include an optional `intent` string: a short, \
+             present-progressive sentence describing the call for the user, for example \
+             \"Reading the parser tests\". Include it on every call when you can.\n",
         );
     }
     append_tool_availability_footer(&mut s, has_tools, has_deferred_tools);
@@ -1484,11 +1591,15 @@ fn append_mcp_server_summary(s: &mut String, servers: &[&ExternalServerInfo]) {
     }
     s.push_str("\n## MCP servers\n\n");
     for server in servers {
-        let tools = match server.enabled_tool_count {
-            1 if server.tool_count == 1 => "1 tool".to_string(),
-            count if count == server.tool_count => format!("{count} tools"),
-            1 => format!("1 of {} tools", server.tool_count),
-            count => format!("{count} of {} tools", server.tool_count),
+        let tools = if server.lazy {
+            "tools load on demand".to_string()
+        } else {
+            match server.enabled_tool_count {
+                1 if server.tool_count == 1 => "1 tool".to_string(),
+                count if count == server.tool_count => format!("{count} tools"),
+                1 => format!("1 of {} tools", server.tool_count),
+                count => format!("{count} of {} tools", server.tool_count),
+            }
         };
         let mut line = format!(
             "- **{}** (`{}`, {tools})",
@@ -1496,7 +1607,8 @@ fn append_mcp_server_summary(s: &mut String, servers: &[&ExternalServerInfo]) {
             server.exposure.as_str()
         );
         if let Some(description) = server.description.as_deref()
-            && let Some(description) = concise_description(description)
+            && let Some(description) =
+                bounded_description(description, MAX_SERVER_DESCRIPTION_CHARS, true)
         {
             line.push_str(": ");
             line.push_str(&description);
@@ -1505,23 +1617,6 @@ fn append_mcp_server_summary(s: &mut String, servers: &[&ExternalServerInfo]) {
         line.push('\n');
         s.push_str(&line);
     }
-}
-
-/// Collapse a description to one bounded sentence for the server summary.
-fn concise_description(description: &str) -> Option<String> {
-    let one_line = description.split_whitespace().collect::<Vec<_>>().join(" ");
-    let first_sentence = one_line.split('.').next().unwrap_or(&one_line).trim();
-    if first_sentence.is_empty() {
-        return None;
-    }
-    let mut bounded: String = first_sentence
-        .chars()
-        .take(MAX_SERVER_DESCRIPTION_CHARS)
-        .collect();
-    if first_sentence.chars().count() > MAX_SERVER_DESCRIPTION_CHARS {
-        bounded.push_str("...");
-    }
-    Some(bounded)
 }
 
 fn has_any_enabled_tools(
@@ -1536,16 +1631,24 @@ fn append_tool_availability_footer(s: &mut String, has_tools: bool, has_deferred
     if has_deferred_tools {
         s.push_str(
             "\nOnly these tools are available directly. Use `ToolSearch` to load tools from \
-             deferred MCP servers. There is no Glob, Grep, or LS tool.",
+             deferred MCP servers.",
         );
     } else if has_tools {
-        s.push_str("\nOnly these tools are available. There is no Glob, Grep, or LS tool.");
+        s.push_str("\nOnly these tools are available.");
     } else {
         s.push_str("\nNo tools are available.");
     }
 }
 
-const BUILTIN_TOOL_NAMES: &[&str] = &["Bash", "BashSession", "Read", "ReadImage", "Edit", "Write"];
+const BUILTIN_TOOL_NAMES: &[&str] = &[
+    "Bash",
+    "BashSession",
+    "Read",
+    "ReadImage",
+    READ_TOOL_OUTPUT_NAME,
+    "Edit",
+    "Write",
+];
 
 fn filter_builtin_description(
     tool_name: &str,
@@ -1729,23 +1832,39 @@ fn record_removed_builtins(
 /// tool names (#277).
 pub(super) fn default_tool_registry() -> ToolRegistry {
     let entries = vec![
-        ToolEntry::new(bash::bash_tool(), execute_bash_tool),
-        ToolEntry::new(bash_session::bash_session_tool(), execute_bash_session_tool),
+        ToolEntry::new(bash::bash_tool(), execute_bash_tool)
+            .tolerates_intent()
+            .scopes_path(bash::scope_cwd),
+        ToolEntry::new(bash_session::bash_session_tool(), execute_bash_session_tool)
+            .tolerates_intent(),
+        ToolEntry::new(
+            read_tool_output::read_tool_output_tool(),
+            execute_read_tool_output,
+        )
+        .tolerates_intent()
+        .read_safe()
+        .replay_safe(),
         ToolEntry::new(edit::edit_tool(), execute_edit_tool)
             .repairs_arguments()
-            .mutates_path(edit::mutating_target),
+            .mutates_path(edit::mutating_target)
+            .scopes_path(edit::mutating_target),
         ToolEntry::new(read::read_tool(), execute_read_tool)
+            .tolerates_intent()
             .read_safe()
             .replay_safe()
-            .observes_path(read::path_target),
+            .observes_path(read::path_target)
+            .scopes_path(read::path_target),
         ToolEntry::new(read_image::read_image_tool(), execute_read_image_tool)
+            .tolerates_intent()
             .read_safe()
             .replay_safe()
             .observes_path(read_image::path_target)
             .requires_images(),
         ToolEntry::new(write::write_tool(), execute_write_tool)
+            .tolerates_intent()
             .repairs_arguments()
-            .mutates_path(write::mutating_target),
+            .mutates_path(write::mutating_target)
+            .scopes_path(write::mutating_target),
     ];
     let mut registry = ToolRegistry {
         entries,

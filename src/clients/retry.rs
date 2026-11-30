@@ -40,7 +40,38 @@ impl Default for RetryPolicy {
 pub struct RequestOverrides {
     pub max_output_tokens: Option<u32>,
     pub reasoning_max_tokens: Option<u32>,
-    pub context_overflow_retry_used: bool,
+    context_overflow_retry: ContextOverflowRetry,
+}
+
+impl RequestOverrides {
+    pub const fn new(max_output_tokens: Option<u32>, reasoning_max_tokens: Option<u32>) -> Self {
+        Self {
+            max_output_tokens,
+            reasoning_max_tokens,
+            context_overflow_retry: ContextOverflowRetry::Available,
+        }
+    }
+
+    pub const fn context_overflow_retry_used(&self) -> bool {
+        self.context_overflow_retry.is_used()
+    }
+}
+
+/// One-shot latch for the context-overflow output clamp.
+///
+/// A provider gets at most one reduced-output retry for a typed input overflow
+/// within one attempt sequence. `Used` is terminal for that sequence.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ContextOverflowRetry {
+    #[default]
+    Available,
+    Used,
+}
+
+impl ContextOverflowRetry {
+    const fn is_used(self) -> bool {
+        matches!(self, Self::Used)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -339,7 +370,8 @@ fn context_overflow_retry(
     attempt: u32,
     current_overrides: &RequestOverrides,
 ) -> Option<(RetryStatus, RequestOverrides)> {
-    if !is_input_overflow_status(failure.status) || current_overrides.context_overflow_retry_used {
+    if !is_input_overflow_status(failure.status) || current_overrides.context_overflow_retry_used()
+    {
         return None;
     }
 
@@ -362,7 +394,7 @@ fn context_overflow_retry(
         reasoning_max_tokens: current_overrides
             .reasoning_max_tokens
             .map(|budget| budget.min(max_output_tokens.saturating_sub(1))),
-        context_overflow_retry_used: true,
+        context_overflow_retry: ContextOverflowRetry::Used,
     };
 
     Some((status, overrides))

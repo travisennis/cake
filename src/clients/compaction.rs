@@ -17,6 +17,7 @@
 //! decision, selection, and explicit manual call cannot drift.
 
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::bail;
@@ -31,6 +32,7 @@ use crate::clients::image_budget::{
     ImageBudgetError, ImageBudgetPlan, ImageOwner, ImagePlanEntry, ImageSlot,
     apply_plan_to_history, plan_admitted_images,
 };
+use crate::clients::provider_edge::TurnRequest;
 use crate::clients::termination::{self, IntendedLimits, TurnEvidence};
 use crate::clients::tools::Tool;
 use crate::config::blob_store::TOOL_OUTPUT_EXTERNALIZATION_THRESHOLD_BYTES;
@@ -38,6 +40,7 @@ use crate::config::model::ResolvedModelConfig;
 use crate::config::settings::ResolvedImagePolicy;
 pub use crate::config::settings::{CompactionPolicy, ResolvedCompactionPolicy};
 use crate::session_telemetry::{AgentRunnerTelemetryEvent, ProviderTermination};
+use crate::text::{utf8_index_ceil, utf8_index_floor};
 use crate::types::compaction::{
     CompactionData, CompactionTrigger, EstimateBasis, EstimatedInput, HISTORICAL_SUMMARY_MARKER,
     MAX_CHECKPOINT_RECORD_BYTES, MessageOrigin, ModelIdentity, PinReason,
@@ -157,6 +160,8 @@ pub struct PreparationInput<'a> {
     pub supports_images: bool,
     /// The request image policy used to estimate the projected request.
     pub image_policy: &'a ResolvedImagePolicy,
+    /// Cached tool-output summaries aligned one-to-one with `source`.
+    pub projections: &'a [Option<Arc<str>>],
     /// The caller-assigned checkpoint identity. Preparation never generates
     /// one, so a retry presents the same identity.
     pub checkpoint_id: String,
@@ -294,10 +299,25 @@ pub(super) fn fixed_request_tokens(fixed: &FixedRequest<'_>) -> u64 {
 }
 
 /// Build the provider-neutral view of the source for estimation.
-fn source_items(source: &[RetainedRecord]) -> Vec<ConversationItem> {
+///
+/// The view uses the same cached summaries the main request would send, so a
+/// projected result is never estimated at its canonical size.
+fn source_items(
+    source: &[RetainedRecord],
+    projections: &[Option<Arc<str>>],
+) -> Vec<ConversationItem> {
     source
         .iter()
-        .map(RetainedRecord::to_conversation_item)
+        .enumerate()
+        .map(|(index, record)| {
+            let mut item = record.to_conversation_item();
+            if let Some(summary) = projections.get(index).and_then(Option::as_ref)
+                && let ConversationItem::FunctionCallOutput { output, .. } = &mut item
+            {
+                *output = Arc::clone(summary);
+            }
+            item
+        })
         .collect()
 }
 
@@ -944,7 +964,7 @@ fn measure_with_policy(
         input.prompt_prefix_len,
         input.source.len()
     );
-    let items = source_items(input.source);
+    let items = source_items(input.source, input.projections);
     let planned = plan_request_projection(
         &items,
         &vec![false; items.len()],
@@ -1045,7 +1065,7 @@ pub fn prepare(input: PreparationInput<'_>) -> anyhow::Result<Preparation> {
     let source = apply_pins(&input)?;
     let exchanges = segment_exchanges(&source, input.prompt_prefix_len)?;
     validate_exchanges(&source, &exchanges)?;
-    let items = source_items(&source);
+    let items = source_items(&source, input.projections);
     let prefix: Vec<ConversationItem> = items[..input.prompt_prefix_len].to_vec();
     let body_exchanges: Vec<Exchange> = exchanges
         .iter()
@@ -1256,7 +1276,17 @@ fn plan_post_checkpoint(
     let mut projection = prefix.to_vec();
     projection.push(summary_placeholder());
     let retained_offset = projection.len();
-    projection.extend(source_items(retained));
+    let retained_projections: Vec<Option<Arc<str>>> = source_indices
+        .iter()
+        .map(|index| {
+            input
+                .projections
+                .get(*index)
+                .and_then(Option::as_ref)
+                .map(Arc::clone)
+        })
+        .collect();
+    projection.extend(source_items(retained, &retained_projections));
     let mut pinned_items = vec![false; retained_offset];
     pinned_items.extend(
         source_indices
@@ -1401,11 +1431,9 @@ struct SourceTokenCosts {
 }
 
 impl SourceTokenCosts {
-    fn new(source: &[RetainedRecord], prefix_len: usize) -> Self {
-        let item_tokens: Vec<u64> = source
-            .iter()
-            .map(|record| estimate_item_tokens(&record.to_conversation_item()))
-            .collect();
+    fn new(source: &[RetainedRecord], prefix_len: usize, projections: &[Option<Arc<str>>]) -> Self {
+        let items = source_items(source, projections);
+        let item_tokens: Vec<u64> = items.iter().map(estimate_item_tokens).collect();
         let image_counts: Vec<usize> = source.iter().map(record_image_count).collect();
         let prefix_tokens = item_tokens
             .iter()
@@ -1501,7 +1529,8 @@ fn select_exchanges(
         .count();
     let mut eligible_seen = 0;
     let mut retired_ranges: Vec<Range<usize>> = Vec::new();
-    let mut source_costs = SourceTokenCosts::new(source, input.prompt_prefix_len);
+    let mut source_costs =
+        SourceTokenCosts::new(source, input.prompt_prefix_len, input.projections);
     let mut pinned_failure = None;
     for exchange in body_exchanges
         .iter()
@@ -1713,8 +1742,8 @@ fn excerpt_text(text: &str, limit: usize) -> String {
     }
     let head_len = limit.saturating_mul(3) / 4;
     let tail_len = limit.saturating_sub(head_len);
-    let head_end = floor_char_boundary(text, head_len);
-    let tail_start = ceil_char_boundary(text, text.len().saturating_sub(tail_len));
+    let head_end = utf8_index_floor(text, 0, head_len);
+    let tail_start = utf8_index_ceil(text, text.len().saturating_sub(tail_len));
     let head = text.get(..head_end).unwrap_or_default();
     let tail = text.get(tail_start..).unwrap_or_default();
     format!(
@@ -1722,22 +1751,6 @@ fn excerpt_text(text: &str, limit: usize) -> String {
         text.len()
             .saturating_sub(head_end + (text.len() - tail_start)),
     )
-}
-
-fn floor_char_boundary(text: &str, mut index: usize) -> usize {
-    index = index.min(text.len());
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
-}
-
-fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
-    index = index.min(text.len());
-    while index < text.len() && !text.is_char_boundary(index) {
-        index += 1;
-    }
-    index
 }
 
 /// Format one retired exchange within a byte budget.
@@ -1753,7 +1766,7 @@ fn format_exchange(exchange: &[RetainedRecord], max_bytes: usize) -> String {
         }
         formatted.push_str(&format_summary_record(record, per_record));
         if formatted.len() > max_bytes {
-            formatted.truncate(floor_char_boundary(&formatted, max_bytes));
+            formatted.truncate(utf8_index_floor(&formatted, 0, max_bytes));
             formatted.push_str("\n[exchange excerpted to fit the summary prompt]");
             break;
         }
@@ -2442,7 +2455,6 @@ impl SummaryCaller for AgentSummaryCaller<'_> {
         let config = summary_config(&self.config, request.max_output_tokens);
         let runner = AgentRunner::new(Backend::from_api_type(config.model_config.api_type));
         let purpose = AttemptPurpose::compaction(request.checkpoint_id, request.step);
-        let mut next_attempt = 1;
         let mut attempts = Vec::new();
         let Self {
             session_id,
@@ -2452,19 +2464,14 @@ impl SummaryCaller for AgentSummaryCaller<'_> {
             settle,
             ..
         } = self;
+        let mut state =
+            runner.new_attempt_state(*session_id, *task_id, request.step, Some(purpose));
+        let turn_request = TurnRequest::new(&config, request.history, &[], None, None);
         let turn = runner
             .complete_turn(
-                &config,
-                *session_id,
-                *task_id,
-                request.step,
-                request.history,
-                &[],
-                None,
-                None,
-                Some(purpose),
+                &turn_request,
+                &mut state,
                 health.as_ref(),
-                &mut next_attempt,
                 telemetry,
                 |settlement| {
                     attempts.push(settlement.usage);

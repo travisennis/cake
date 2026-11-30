@@ -6,13 +6,15 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::types::compaction::{
-    CompactionData, CompactionEndData, CompactionStartData, RetainedConversationRecord,
+    CompactionData, CompactionEndData, CompactionStartData, CompactionStatus,
+    RetainedConversationRecord,
 };
 use crate::types::context_identity::ContextIdentity;
 use crate::types::conversation::{
@@ -837,6 +839,512 @@ pub enum SessionRecord {
     Compaction(CompactionData),
 }
 
+/// One boundary event in the append-only session record grammar.
+///
+/// Conversation and audit records carry no sequence constraint and map to
+/// [`Self::Other`]. The event is deliberately narrower than [`SessionRecord`]
+/// so replay, diagnostics, and the writer can share one state machine without
+/// deserializing full payloads twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionRecordEvent<'a> {
+    /// The first record in a session file.
+    SessionMeta,
+    /// The task identity that opens one invocation.
+    TaskStart { task_id: &'a str },
+    /// The terminal record for the open task.
+    TaskComplete { task_id: &'a str },
+    /// A prepared compaction operation opened.
+    CompactionStart {
+        task_id: &'a str,
+        checkpoint_id: &'a str,
+    },
+    /// A compaction checkpoint was appended.
+    CompactionCheckpoint {
+        task_id: &'a str,
+        checkpoint_id: &'a str,
+    },
+    /// A compaction operation reached a terminal status.
+    CompactionEnd {
+        task_id: &'a str,
+        checkpoint_id: &'a str,
+        status: CompactionStatus,
+    },
+    /// Any record that does not change task or compaction sequence state.
+    Other,
+}
+
+impl<'a> SessionRecordEvent<'a> {
+    /// Classify a raw JSONL record for consumers that intentionally do not
+    /// deserialize payloads.
+    pub(crate) fn from_json(value: &'a serde_json::Value) -> Result<Self, String> {
+        let record_type = json_record_type(value)?;
+        match record_type {
+            "session_meta" => Ok(Self::SessionMeta),
+            "task_start" => Self::task_start(value, record_type),
+            "task_complete" => Self::task_complete(value, record_type),
+            "compaction_start" => Self::compaction_start(value, record_type),
+            "compaction" => Self::compaction_checkpoint(value, record_type),
+            "compaction_end" => Self::compaction_end(value, record_type),
+            _ => Ok(Self::Other),
+        }
+    }
+
+    fn task_start(value: &'a serde_json::Value, record_type: &str) -> Result<Self, String> {
+        Ok(Self::TaskStart {
+            task_id: json_record_field(value, record_type, "task_id")?,
+        })
+    }
+
+    fn task_complete(value: &'a serde_json::Value, record_type: &str) -> Result<Self, String> {
+        Ok(Self::TaskComplete {
+            task_id: json_record_field(value, record_type, "task_id")?,
+        })
+    }
+
+    fn compaction_start(value: &'a serde_json::Value, record_type: &str) -> Result<Self, String> {
+        Ok(Self::CompactionStart {
+            task_id: json_record_field(value, record_type, "task_id")?,
+            checkpoint_id: json_record_field(value, record_type, "checkpoint_id")?,
+        })
+    }
+
+    fn compaction_checkpoint(
+        value: &'a serde_json::Value,
+        record_type: &str,
+    ) -> Result<Self, String> {
+        Ok(Self::CompactionCheckpoint {
+            task_id: json_record_field(value, record_type, "task_id")?,
+            checkpoint_id: json_record_field(value, record_type, "checkpoint_id")?,
+        })
+    }
+
+    fn compaction_end(value: &'a serde_json::Value, record_type: &str) -> Result<Self, String> {
+        Ok(Self::CompactionEnd {
+            task_id: json_record_field(value, record_type, "task_id")?,
+            checkpoint_id: json_record_field(value, record_type, "checkpoint_id")?,
+            status: json_compaction_status(value, record_type)?,
+        })
+    }
+}
+
+fn json_record_type(value: &serde_json::Value) -> Result<&str, String> {
+    value
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "record has no type".to_string())
+}
+
+fn json_record_field<'a>(
+    value: &'a serde_json::Value,
+    record_type: &str,
+    name: &str,
+) -> Result<&'a str, String> {
+    value
+        .get(name)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("{record_type} record has no {name}"))
+}
+
+fn json_compaction_status(
+    value: &serde_json::Value,
+    record_type: &str,
+) -> Result<CompactionStatus, String> {
+    match json_record_field(value, record_type, "status")? {
+        "committed" => Ok(CompactionStatus::Committed),
+        "no_op" => Ok(CompactionStatus::NoOp),
+        "no_fit" => Ok(CompactionStatus::NoFit),
+        "failed" => Ok(CompactionStatus::Failed),
+        other => Err(format!("{record_type} record has unknown status '{other}'")),
+    }
+}
+
+impl SessionRecord {
+    /// Return the sequence-relevant boundary represented by this record.
+    pub(crate) fn sequence_event(&self) -> SessionRecordEvent<'_> {
+        match self {
+            Self::SessionMeta { .. } => SessionRecordEvent::SessionMeta,
+            Self::TaskStart(data) => SessionRecordEvent::TaskStart {
+                task_id: &data.task_id,
+            },
+            Self::TaskComplete(data) => SessionRecordEvent::TaskComplete {
+                task_id: &data.task_id,
+            },
+            Self::CompactionStart(data) => SessionRecordEvent::CompactionStart {
+                task_id: &data.task_id,
+                checkpoint_id: &data.checkpoint_id,
+            },
+            Self::Compaction(checkpoint) => SessionRecordEvent::CompactionCheckpoint {
+                task_id: &checkpoint.task_id,
+                checkpoint_id: &checkpoint.checkpoint_id,
+            },
+            Self::CompactionEnd(data) => SessionRecordEvent::CompactionEnd {
+                task_id: &data.task_id,
+                checkpoint_id: &data.checkpoint_id,
+                status: data.status,
+            },
+            Self::PromptContext { .. }
+            | Self::Message(_)
+            | Self::FunctionCall(_)
+            | Self::FunctionCallOutput(_)
+            | Self::SkillActivated { .. }
+            | Self::McpToolsActivated { .. }
+            | Self::HookEvent(_)
+            | Self::Reasoning(_)
+            | Self::TurnUsage(_) => SessionRecordEvent::Other,
+        }
+    }
+}
+
+/// The task or compaction boundary that violates the append-only grammar.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SessionSequenceError {
+    /// `session_meta` may appear only once, as the first record.
+    #[error("session_meta may only be the first session record")]
+    SessionMetaAfterFirst,
+    /// The same task was started twice without a completion in between.
+    #[error("task '{task_id}' was started while already open")]
+    DuplicateTaskStart { task_id: String },
+    /// A task reached completion without an open `task_start`.
+    #[error("task '{task_id}' completed without an open task_start")]
+    TaskCompleteWithoutTaskStart { task_id: String },
+    /// A task reached completion while a different task was open.
+    #[error("task '{task_id}' completed while task '{open_task_id}' was open")]
+    TaskCompleteMismatch {
+        open_task_id: String,
+        task_id: String,
+    },
+    /// Automatic compaction opened outside any task.
+    #[error("compaction '{checkpoint_id}' started outside an open task")]
+    CompactionStartWithoutTask { checkpoint_id: String },
+    /// A compaction start named a task other than the open task.
+    #[error(
+        "compaction '{checkpoint_id}' started for task '{task_id}' while task \
+         '{open_task_id}' was open"
+    )]
+    CompactionStartTaskMismatch {
+        checkpoint_id: String,
+        task_id: String,
+        open_task_id: String,
+    },
+    /// A compaction operation was started twice with the same identity.
+    #[error("compaction '{checkpoint_id}' was started while already open")]
+    DuplicateCompactionStart { checkpoint_id: String },
+    /// A compaction checkpoint named a task other than the open task.
+    #[error(
+        "checkpoint '{checkpoint_id}' named task '{task_id}' while task '{open_task_id}' was open"
+    )]
+    CompactionCheckpointTaskMismatch {
+        checkpoint_id: String,
+        task_id: String,
+        open_task_id: String,
+    },
+    /// One compaction operation appended more than one checkpoint.
+    #[error("compaction '{checkpoint_id}' appended more than one checkpoint")]
+    DuplicateCompactionCheckpoint { checkpoint_id: String },
+    /// A compaction end arrived while a different operation was open.
+    #[error(
+        "compaction end '{checkpoint_id}' arrived while compaction '{open_checkpoint_id}' was open"
+    )]
+    CompactionEndMismatch {
+        open_checkpoint_id: String,
+        checkpoint_id: String,
+    },
+    /// A compaction end named a task other than the open task.
+    #[error(
+        "compaction end '{checkpoint_id}' named task '{task_id}' while task '{open_task_id}' was \
+         open"
+    )]
+    CompactionEndTaskMismatch {
+        checkpoint_id: String,
+        task_id: String,
+        open_task_id: String,
+    },
+    /// A committed end was written without the checkpoint it commits.
+    #[error("compaction '{checkpoint_id}' committed without its checkpoint")]
+    CommittedCompactionWithoutCheckpoint { checkpoint_id: String },
+    /// A committed end was written without a prepared start.
+    #[error("compaction '{checkpoint_id}' committed without a compaction_start")]
+    CommittedCompactionWithoutStart { checkpoint_id: String },
+    /// A checkpoint was appended and the operation then ended without committing.
+    #[error("compaction '{checkpoint_id}' ended without committing after its checkpoint")]
+    NonCommittedCompactionAfterCheckpoint { checkpoint_id: String },
+}
+
+/// The open task or compaction operation in a session record sequence.
+///
+/// The state is advanced one record at a time. An open task or compaction at
+/// the end of a file is valid: an interrupted writer may leave either without
+/// its terminal record. A new task start abandons an open task and compaction;
+/// a completed task closes both, because an interrupted compaction cannot
+/// outlive the invocation that owned it.
+#[derive(Debug)]
+pub struct SessionSequence {
+    meta_seen: bool,
+    task: TaskSequence,
+    compaction: CompactionSequence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TaskSequence {
+    Idle,
+    Open { task_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CompactionSequence {
+    Idle,
+    Started {
+        task_id: String,
+        checkpoint_id: String,
+        checkpoint_seen: bool,
+    },
+}
+
+impl SessionSequence {
+    /// Start a sequence at the beginning of a session file or writer lifetime.
+    pub(crate) const fn new() -> Self {
+        Self {
+            meta_seen: false,
+            task: TaskSequence::Idle,
+            compaction: CompactionSequence::Idle,
+        }
+    }
+
+    /// Return the task opened by the most recent unmatched `task_start`.
+    pub(crate) fn open_task_id(&self) -> Option<&str> {
+        match &self.task {
+            TaskSequence::Idle => None,
+            TaskSequence::Open { task_id } => Some(task_id),
+        }
+    }
+
+    /// Advance the sequence, rejecting a record that cannot follow the prior
+    /// task and compaction boundaries.
+    pub(crate) fn observe(
+        &mut self,
+        event: SessionRecordEvent<'_>,
+    ) -> Result<(), SessionSequenceError> {
+        match event {
+            SessionRecordEvent::SessionMeta => self.observe_session_meta(),
+            SessionRecordEvent::TaskStart { task_id } => self.observe_task_start(task_id),
+            SessionRecordEvent::TaskComplete { task_id } => self.observe_task_complete(task_id),
+            SessionRecordEvent::CompactionStart {
+                task_id,
+                checkpoint_id,
+            } => self.observe_compaction_start(task_id, checkpoint_id),
+            SessionRecordEvent::CompactionCheckpoint {
+                task_id,
+                checkpoint_id,
+            } => self.observe_compaction_checkpoint(task_id, checkpoint_id),
+            SessionRecordEvent::CompactionEnd {
+                task_id,
+                checkpoint_id,
+                status,
+            } => self.observe_compaction_end(task_id, checkpoint_id, status),
+            SessionRecordEvent::Other => Ok(()),
+        }
+    }
+
+    const fn observe_session_meta(&mut self) -> Result<(), SessionSequenceError> {
+        if self.meta_seen {
+            return Err(SessionSequenceError::SessionMetaAfterFirst);
+        }
+        self.meta_seen = true;
+        Ok(())
+    }
+
+    fn observe_task_start(&mut self, task_id: &str) -> Result<(), SessionSequenceError> {
+        if matches!(&self.task, TaskSequence::Open { task_id: open } if open == task_id) {
+            return Err(SessionSequenceError::DuplicateTaskStart {
+                task_id: task_id.to_string(),
+            });
+        }
+        self.task = TaskSequence::Open {
+            task_id: task_id.to_string(),
+        };
+        self.compaction = CompactionSequence::Idle;
+        Ok(())
+    }
+
+    fn observe_task_complete(&mut self, task_id: &str) -> Result<(), SessionSequenceError> {
+        let Some(open_task_id) = self.open_task_id() else {
+            return Err(SessionSequenceError::TaskCompleteWithoutTaskStart {
+                task_id: task_id.to_string(),
+            });
+        };
+        if open_task_id != task_id {
+            return Err(SessionSequenceError::TaskCompleteMismatch {
+                open_task_id: open_task_id.to_string(),
+                task_id: task_id.to_string(),
+            });
+        }
+        self.task = TaskSequence::Idle;
+        self.compaction = CompactionSequence::Idle;
+        Ok(())
+    }
+
+    fn observe_compaction_start(
+        &mut self,
+        task_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<(), SessionSequenceError> {
+        let Some(open_task_id) = self.open_task_id() else {
+            return Err(SessionSequenceError::CompactionStartWithoutTask {
+                checkpoint_id: checkpoint_id.to_string(),
+            });
+        };
+        if open_task_id != task_id {
+            return Err(SessionSequenceError::CompactionStartTaskMismatch {
+                checkpoint_id: checkpoint_id.to_string(),
+                task_id: task_id.to_string(),
+                open_task_id: open_task_id.to_string(),
+            });
+        }
+        if matches!(
+            &self.compaction,
+            CompactionSequence::Started { checkpoint_id: open, .. } if open == checkpoint_id
+        ) {
+            return Err(SessionSequenceError::DuplicateCompactionStart {
+                checkpoint_id: checkpoint_id.to_string(),
+            });
+        }
+        self.compaction = CompactionSequence::Started {
+            task_id: task_id.to_string(),
+            checkpoint_id: checkpoint_id.to_string(),
+            checkpoint_seen: false,
+        };
+        Ok(())
+    }
+
+    fn observe_compaction_checkpoint(
+        &mut self,
+        task_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<(), SessionSequenceError> {
+        let continues_start = matches!(
+            &self.compaction,
+            CompactionSequence::Started { checkpoint_id: open, .. } if open == checkpoint_id
+        );
+        if !continues_start {
+            self.compaction = CompactionSequence::Idle;
+            return Ok(());
+        }
+        let CompactionSequence::Started {
+            task_id: open_task_id,
+            checkpoint_seen,
+            ..
+        } = &mut self.compaction
+        else {
+            return Ok(());
+        };
+        if open_task_id != task_id {
+            return Err(SessionSequenceError::CompactionCheckpointTaskMismatch {
+                checkpoint_id: checkpoint_id.to_string(),
+                task_id: task_id.to_string(),
+                open_task_id: open_task_id.clone(),
+            });
+        }
+        if *checkpoint_seen {
+            return Err(SessionSequenceError::DuplicateCompactionCheckpoint {
+                checkpoint_id: checkpoint_id.to_string(),
+            });
+        }
+        *checkpoint_seen = true;
+        Ok(())
+    }
+
+    fn observe_compaction_end(
+        &mut self,
+        task_id: &str,
+        checkpoint_id: &str,
+        status: CompactionStatus,
+    ) -> Result<(), SessionSequenceError> {
+        let open_task_id = self.open_task_id().map(str::to_string);
+        if self.observe_started_compaction_end(task_id, checkpoint_id, status)? {
+            self.compaction = CompactionSequence::Idle;
+        } else {
+            Self::observe_standalone_compaction_end(
+                task_id,
+                checkpoint_id,
+                status,
+                open_task_id.as_deref(),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn observe_started_compaction_end(
+        &mut self,
+        task_id: &str,
+        checkpoint_id: &str,
+        status: CompactionStatus,
+    ) -> Result<bool, SessionSequenceError> {
+        let CompactionSequence::Started {
+            task_id: compaction_task_id,
+            checkpoint_id: open_checkpoint_id,
+            checkpoint_seen,
+        } = &mut self.compaction
+        else {
+            return Ok(false);
+        };
+        if open_checkpoint_id != checkpoint_id {
+            return Err(SessionSequenceError::CompactionEndMismatch {
+                open_checkpoint_id: open_checkpoint_id.clone(),
+                checkpoint_id: checkpoint_id.to_string(),
+            });
+        }
+        if compaction_task_id != task_id {
+            return Err(SessionSequenceError::CompactionEndTaskMismatch {
+                checkpoint_id: checkpoint_id.to_string(),
+                task_id: task_id.to_string(),
+                open_task_id: compaction_task_id.clone(),
+            });
+        }
+        if status == CompactionStatus::Committed && !*checkpoint_seen {
+            return Err(SessionSequenceError::CommittedCompactionWithoutCheckpoint {
+                checkpoint_id: checkpoint_id.to_string(),
+            });
+        }
+        if status != CompactionStatus::Committed && *checkpoint_seen {
+            return Err(
+                SessionSequenceError::NonCommittedCompactionAfterCheckpoint {
+                    checkpoint_id: checkpoint_id.to_string(),
+                },
+            );
+        }
+        Ok(true)
+    }
+
+    fn observe_standalone_compaction_end(
+        task_id: &str,
+        checkpoint_id: &str,
+        status: CompactionStatus,
+        open_task_id: Option<&str>,
+    ) -> Result<(), SessionSequenceError> {
+        if status == CompactionStatus::Committed {
+            return Err(SessionSequenceError::CommittedCompactionWithoutStart {
+                checkpoint_id: checkpoint_id.to_string(),
+            });
+        }
+        if let Some(open_task_id) = open_task_id
+            && open_task_id != task_id
+        {
+            return Err(SessionSequenceError::CompactionEndTaskMismatch {
+                checkpoint_id: checkpoint_id.to_string(),
+                task_id: task_id.to_string(),
+                open_task_id: open_task_id.to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Default for SessionSequence {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Machine-readable category for a `replay_error` stream record.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1300,7 +1808,7 @@ impl StreamRecord {
                 images,
             } => Self::FunctionCallOutput(FunctionCallOutputData {
                 call_id: call_id.clone(),
-                output: output.clone(),
+                output: output.to_string(),
                 content_id: None,
                 replay,
                 timestamp: *timestamp,
@@ -1474,7 +1982,7 @@ impl SessionRecord {
                 images,
             }) => Some(ConversationItem::FunctionCallOutput {
                 call_id: call_id.clone(),
-                output: output.clone(),
+                output: Arc::from(output.as_str()),
                 timestamp: *timestamp,
                 images: images.clone(),
             }),
