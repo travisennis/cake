@@ -3,10 +3,11 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Instant;
-use tokio::process::{Child, Command};
-use tokio::time::{Duration, timeout};
+use tokio::process::Command;
+use tokio::time::Duration;
 use tracing::debug;
 
+use crate::clients::tool_output::TOOL_OUTPUT_PREVIEW_BYTES;
 use crate::clients::tools::secure_temp_dir::secure_temp_dir;
 use crate::gates::composer::{
     GateMode, GatePipelineError, GateRequest, PipelineAuthorization, StageOutcome,
@@ -14,6 +15,7 @@ use crate::gates::composer::{
 use crate::gates::context::repo_state_digest;
 use crate::gates::protocol::{BashInput, CheckSession, GateDecision};
 use crate::session_telemetry::{CompensationEventTelemetry, CompensationKind};
+use crate::supervisor::SupervisedChild;
 use crate::time_format::format_seconds_tenths;
 
 /// Maximum number of null bytes or control characters (excluding common whitespace)
@@ -48,14 +50,6 @@ const BASH_TIMEOUT_MAX_SECS: u64 = 60;
 /// that total termination time stays bounded by the configured timeout plus
 /// this grace.
 pub(super) const TERMINATE_GRACE_PERIOD: Duration = Duration::from_secs(3);
-
-/// Bound for reaping the direct child after the forceful `SIGKILL`.
-///
-/// `SIGKILL` cannot be blocked, but a child parked in uninterruptible I/O (a
-/// stuck NFS mount, a wedged block device) is not reaped until that I/O
-/// returns, so the reap is bounded and a timed-out Bash call cannot outlive
-/// its timeout. The armed `ToolboxProcessGuard` still delivers the kill.
-const TERMINATE_REAP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Arguments for bash execution, including the sandbox policy
 struct BashExecutionArgs {
@@ -162,6 +156,29 @@ fn resolve_bash_cwd(
     Ok(canonical)
 }
 
+/// Resolve the directory a successful Bash call entered for scoped
+/// `AGENTS.md` discovery.
+///
+/// The scope depends only on the optional `cwd` argument; the command text is
+/// not inspected. Invalid arguments or an unresolvable directory yield `Err`,
+/// which the registry treats as no scope because the tool call did not succeed
+/// in that directory.
+pub(super) fn scope_cwd(context: &super::ToolContext, arguments: &str) -> Result<PathBuf, String> {
+    #[derive(Deserialize)]
+    struct ScopeArgs {
+        #[serde(default)]
+        cwd: Option<String>,
+    }
+
+    let args: ScopeArgs =
+        serde_json::from_str(arguments).map_err(|e| format!("Invalid bash arguments: {e}"))?;
+    resolve_bash_cwd(
+        context,
+        context.sandbox_config(),
+        args.cwd.as_deref().map(Path::new),
+    )
+}
+
 /// Parse one Bash call, build the sandbox configuration once, and resolve the
 /// effective working directory.
 ///
@@ -172,11 +189,10 @@ fn resolve_bash_cwd(
 fn parse_bash_call(
     context: &super::ToolContext,
     arguments: &str,
-) -> Result<(BashExecutionArgs, PathBuf, super::sandbox::SandboxConfig), String> {
+) -> Result<(BashExecutionArgs, PathBuf), String> {
     let args = BashExecutionArgs::from_json(arguments, context.sandbox_policy())?;
-    let config = super::sandbox::SandboxConfig::build(context);
-    let cwd = resolve_bash_cwd(context, &config, args.cwd.as_deref())?;
-    Ok((args, cwd, config))
+    let cwd = resolve_bash_cwd(context, context.sandbox_config(), args.cwd.as_deref())?;
+    Ok((args, cwd))
 }
 
 /// Returns the Bash tool definition
@@ -194,7 +210,7 @@ pub(super) fn bash_tool() -> super::Tool {
                 },
                 "cwd": {
                     "type": "string",
-                    "description": "Optional working directory for this command. Relative paths resolve from the invocation working directory. The directory must be the invocation working directory or a directory the sandbox already grants (`--add-dir`, settings, or a skill directory)."
+                    "description": "Working directory for this call. Relative paths resolve from it. Must be the invocation working directory or a directory the sandbox grants."
                 },
                 "timeout": {
                     "type": "number",
@@ -206,7 +222,7 @@ pub(super) fn bash_tool() -> super::Tool {
                 },
                 "reason": {
                     "type": "string",
-                    "description": "Optional self-report of why this command is being run. Untrusted: the model's stated intent is a hint for the configured policy gate, never a justification. Supply it for state-changing, destructive-looking, or remote-effect commands, stating the intended effect. Omit it for clearly safe, read-only commands."
+                    "description": "Optional, untrusted self-report for the policy gate. Supply it for state-changing, destructive-looking, or remote-effect commands; it is not authorization."
                 }
             },
             "required": ["command"]
@@ -790,49 +806,6 @@ fn command_starts_with_search(command: &str) -> bool {
     matches!(command_name, "rg" | "ripgrep" | "grep" | "egrep" | "fgrep")
 }
 
-/// Send `signal` to every process in the process group `pgid` (Unix).
-///
-/// The child is spawned with `process_group(0)`, so its process group ID
-/// equals its PID and a negative PID targets the whole group. The group id is
-/// passed in rather than read from the child because [`Child::id`] returns
-/// `None` once the child has been reaped, and the group must still be
-/// signalled after the direct child is gone.
-#[cfg(unix)]
-fn signal_process_group(pgid: Option<u32>, signal: libc::c_int) {
-    if let Some(pid) = pgid {
-        // SAFETY: the PID was read from `Child::id()` while the child was
-        // alive, and its process group ID equals its PID because
-        // `process_group(0)` is set before spawning. A negative PID in
-        // `kill(2)` targets every process in that group.
-        unsafe {
-            libc::kill(-(pid as libc::pid_t), signal);
-        }
-    }
-}
-
-/// Terminate the child's process group cooperatively, then forcefully.
-///
-/// `SIGTERM` is sent to the whole group so a well-behaved child can run its
-/// cleanup handler. After waiting up to `grace` for the direct child to exit,
-/// `SIGKILL` is sent to the same group --- reaching any descendant that
-/// ignored the cooperative signal, including when the direct child itself
-/// exited during the grace window --- and the child is reaped under
-/// [`TERMINATE_REAP_TIMEOUT`]. Both phases are bounded.
-#[cfg(unix)]
-pub(super) async fn terminate_process_group_gracefully(child: &mut Child, grace: Duration) {
-    let pgid = child.id();
-    signal_process_group(pgid, libc::SIGTERM);
-    drop(timeout(grace, child.wait()).await);
-    signal_process_group(pgid, libc::SIGKILL);
-    drop(timeout(TERMINATE_REAP_TIMEOUT, child.wait()).await);
-}
-
-#[cfg(not(unix))]
-pub(super) async fn terminate_process_group_gracefully(child: &mut Child, _grace: Duration) {
-    drop(child.start_kill());
-    drop(timeout(TERMINATE_REAP_TIMEOUT, child.wait()).await);
-}
-
 /// Execute a bash command, attributing gate decisions to the originating tool
 /// call when `call_id` is present.
 pub(super) async fn execute_bash_for_call(
@@ -840,12 +813,12 @@ pub(super) async fn execute_bash_for_call(
     arguments: &str,
     call_id: Option<String>,
 ) -> Result<super::ToolResult, super::ToolError> {
-    let (args, cwd, sandbox_config) = parse_bash_call(context, arguments)?;
+    let (args, cwd) = parse_bash_call(context, arguments)?;
     Box::pin(execute_bash_with_args(
         context,
         args,
         cwd,
-        &sandbox_config,
+        context.sandbox_config(),
         call_id,
     ))
     .await
@@ -888,8 +861,7 @@ fn prepare_bash_command(
         .current_dir(cwd)
         .env("AI_AGENT", "cake")
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
 
     let sandbox_guard = if use_sandbox {
         if let Some(strategy) = super::sandbox::detect_platform()
@@ -990,12 +962,25 @@ fn sandbox_denial_detail(denials: &[String]) -> String {
 struct SessionReservation {
     registry: super::bash_session_core::SessionRegistry,
     id: String,
-    keep: bool,
+    state: ReservationState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReservationState {
+    Pending,
+    Committed,
+}
+
+impl SessionReservation {
+    fn commit(mut self) -> String {
+        self.state = ReservationState::Committed;
+        self.id.clone()
+    }
 }
 
 impl Drop for SessionReservation {
     fn drop(&mut self) {
-        if !self.keep {
+        if self.state == ReservationState::Pending {
             self.registry.discard(&self.id);
         }
     }
@@ -1024,10 +1009,10 @@ async fn execute_bash_with_args(
     let id = registry
         .start(args.command.clone(), Instant::now())
         .map_err(super::ToolError::new)?;
-    let mut reservation = SessionReservation {
+    let reservation = SessionReservation {
         registry,
         id,
-        keep: false,
+        state: ReservationState::Pending,
     };
     let (preflight, sandbox_applied) =
         start_session(context, &args, &cwd, sandbox_config, call_id, &reservation).await?;
@@ -1035,12 +1020,12 @@ async fn execute_bash_with_args(
     let note = stripped_background
         .then_some("[Trailing & was removed before safety review and execution.]");
     if read.exit_code.is_none() || args.background {
-        reservation.keep = true;
+        let id = reservation.commit();
         return Ok(format_yielded(
-            &reservation.id,
+            &id,
             &read,
             preflight,
-            context.limits.bash_output_max_bytes,
+            context.limits.bash_output_cap(),
             note,
         ));
     }
@@ -1087,17 +1072,11 @@ async fn start_session(
     let preflight = bash_gate_preflight(context, args, cwd, call_id).await?;
     let events = &preflight.compensation_events;
     let PreparedBashCommand {
-        mut command,
+        command,
         sandbox_applied,
         _sandbox_guard: sandbox_guard,
     } = prepare_bash_command(args, cwd, sandbox_config, events)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.as_std_mut().process_group(0);
-    }
-    let child = command
-        .spawn()
+    let child = SupervisedChild::spawn(command)
         .map_err(|e| gate_tool_error(events.clone(), format!("Failed to spawn command: {e}")))?;
     reservation
         .registry
@@ -1115,15 +1094,19 @@ fn format_yielded(
     id: &str,
     read: &super::bash_session_core::SessionRead,
     preflight: GatePreflight,
-    max_bytes: Option<usize>,
+    max_bytes: usize,
     note: Option<&str>,
 ) -> super::ToolResult {
     let mut events = preflight.compensation_events;
-    let (mut output, truncated) = super::bash_session::cap_output(&read.output.output, max_bytes);
+    let (mut output, truncated) = super::bash_session::cap_output(
+        &read.output.output,
+        max_bytes,
+        read.output.dropped_bytes > 0,
+    );
     if truncated {
         match spill_output(&read.output.output) {
             Ok(path) => {
-                _ = write!(output, "\nFull output saved to: {}", path.display());
+                _ = write!(output, "\nCaptured output saved to: {}", path.display());
             },
             Err(e) => debug!("Failed to spill yielded Bash output: {e}"),
         }
@@ -1217,14 +1200,11 @@ fn format_completed(
         result.push_str(note);
     }
     let result = append_journal_gap(result, read.output.dropped_bytes);
-    let spilled = meta
-        .context
-        .limits
-        .bash_output_max_bytes
-        .is_some_and(|max| result.len() > max);
+    let spilled = result.len() > meta.context.limits.bash_output_cap();
     let result = truncate_output(
         &result,
-        meta.context.limits.bash_output_max_bytes,
+        meta.context.limits.bash_output_cap(),
+        read.output.dropped_bytes > 0,
         exit_code,
         read.elapsed.as_millis(),
         should_warn_exit_zero_stderr(success, stderr),
@@ -1258,10 +1238,7 @@ fn format_completed_binary(
         should_warn_exit_zero_stderr(exit_code == 0, &read.stderr),
     );
     let result = append_journal_gap(result, read.output.dropped_bytes);
-    let spilled = context
-        .limits
-        .bash_output_max_bytes
-        .is_some_and(|max| read.output.raw.len() > max);
+    let spilled = read.output.raw.len() > context.limits.bash_output_cap();
     push_truncation_event_if(&mut events, "Bash", read.output.dropped_bytes > 0, spilled);
     super::ToolResult {
         output: prepend_safety_warnings(result, warnings),
@@ -1551,59 +1528,56 @@ fn gate_tool_error(
 
 /// If `output` exceeds `max_bytes`, write the full text to a temporary file
 /// and return a summary pointing to that file. Otherwise return the output
-/// with the metadata footer appended. `max_bytes` is the `[limits]
-/// bash_output_max_bytes` budget; `None` (unlimited) passes everything
-/// through. The temp file receives only the raw command output (no footer);
-/// the footer is included in the inline summary so it is always visible in
-/// the tool response.
+/// with the metadata footer appended. `max_bytes` is the effective
+/// `bash_output_max_bytes` budget after the shared producer ceiling is
+/// applied. `force` returns the spill summary even when the captured text fits,
+/// for a capture that already dropped earlier bytes. The temp file receives
+/// only the raw command output (no footer); the footer is included in the
+/// inline summary so it is always visible in the tool response.
 pub(super) fn truncate_output(
     output: &str,
-    max_bytes: Option<usize>,
+    max_bytes: usize,
+    force: bool,
     exit_code: i32,
     elapsed_ms: u128,
     warn_exit_zero_stderr: bool,
 ) -> String {
-    let Some(max_bytes) = max_bytes else {
-        return append_metadata(output, exit_code, elapsed_ms, warn_exit_zero_stderr);
-    };
-    if output.len() <= max_bytes {
+    if !force && output.len() <= max_bytes {
         return append_metadata(output, exit_code, elapsed_ms, warn_exit_zero_stderr);
     }
 
     let footer = format_metadata_suffix(exit_code, elapsed_ms, warn_exit_zero_stderr);
     let total_bytes = output.len();
     let total_lines = output.lines().count();
+    let intro = if force {
+        "Captured output not retained"
+    } else {
+        "Output too long"
+    };
+    let half = TOOL_OUTPUT_PREVIEW_BYTES / 2;
+    let head_end = output.floor_char_boundary(half);
+    let tail_start = output.ceil_char_boundary(total_bytes.saturating_sub(half));
+    let head = output.get(..head_end).unwrap_or("");
+    let tail = output.get(tail_start..).unwrap_or("");
 
     let write_result = spill_output(output);
 
     match write_result {
-        Ok(tmp_path) => {
-            let preview = max_bytes / 4;
-            let head_end = output.floor_char_boundary(preview);
-            let tail_start = output.ceil_char_boundary(total_bytes - preview);
-            let (head, _) = output.split_at(head_end);
-            let (_, tail) = output.split_at(tail_start);
-            format!(
-                "[Output too long — {total_bytes} bytes, {total_lines} lines.]\n\
-                 Full output saved to: {path}\n\
-                 You can search it with `grep` or view portions with `head`/`tail`.\n\
-                 Consider reformulating the command to produce less output.\n\n\
-                 --- first ~{preview} bytes ---\n{head}\n\n\
-                 --- last ~{preview} bytes ---\n{tail}\n{footer}",
-                path = tmp_path.display(),
-            )
-        },
+        Ok(tmp_path) => format!(
+            "[{intro} — {total_bytes} bytes, {total_lines} lines; result not retained in \
+             the session.]\n\
+             Captured output saved to: {path}\n\
+             You can search it with `grep` or view portions with `head`/`tail`.\n\
+             Consider reformulating the command to produce less output.\n\n\
+             --- first ~{half} bytes ---\n{head}\n\n\
+             --- last ~{half} bytes ---\n{tail}\n{footer}",
+            path = tmp_path.display(),
+        ),
         Err(e) => {
             debug!("Failed to write overflow output to temp file: {e}");
-
-            let half = max_bytes / 2;
-            let head_end = output.floor_char_boundary(half);
-            let tail_start = output.ceil_char_boundary(total_bytes - half);
-            let (head, _) = output.split_at(head_end);
-            let (_, tail) = output.split_at(tail_start);
             format!(
-                "[Output too long — {total_bytes} bytes, {total_lines} lines. \
-                 The command was too verbose; reformulate with less output \
+                "[{intro} — {total_bytes} bytes, {total_lines} lines; result not retained in \
+                 the session. The command was too verbose; reformulate with less output \
                  (e.g. pipe through `head`, `tail`, or `grep`).]\n\n\
                  --- first ~{half} bytes ---\n{head}\n\n\
                  --- last ~{half} bytes ---\n{tail}\n{footer}",

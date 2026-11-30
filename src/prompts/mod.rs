@@ -30,7 +30,7 @@ use crate::clients::{
 };
 use crate::config::mcp::McpExposure;
 use crate::config::toolbox::ToolboxTool;
-use crate::config::{AgentsFile, SkillCatalog, SkillCatalogBudget};
+use crate::config::{AgentsFile, ScopedAgentsFile, SkillCatalog, SkillCatalogBudget};
 use crate::types::Role;
 
 /// Built-in default system prompt, embedded at compile time from `system.md`.
@@ -276,6 +276,7 @@ pub fn resolve_system_prompt_with_mcp(
     sandbox_policy: SandboxPolicy,
     toolbox_tools: &[ToolboxTool],
     mcp_servers: &[crate::clients::mcp::McpServer],
+    lazy_mcp: Option<&crate::clients::mcp::LazyMcpRuntime>,
     enabled_tools: Option<&[String]>,
     supports_images: bool,
     has_skill_search: bool,
@@ -309,6 +310,7 @@ pub fn resolve_system_prompt_with_mcp(
         sandbox_policy,
         toolbox_tools,
         mcp_servers,
+        lazy_mcp,
         enabled_tools,
         supports_images,
         has_skill_search,
@@ -352,13 +354,14 @@ fn builtin_prompt(
     sandbox_policy: SandboxPolicy,
     toolbox_tools: &[ToolboxTool],
     mcp_servers: &[crate::clients::mcp::McpServer],
+    lazy_mcp: Option<&crate::clients::mcp::LazyMcpRuntime>,
     enabled_tools: Option<&[String]>,
     supports_images: bool,
     has_skill_search: bool,
 ) -> String {
     let builtin = BUILTIN_SYSTEM_PROMPT.trim().to_string();
     if builtin.contains("{{AVAILABLE_TOOLS}}") {
-        let mcp_server_infos: Vec<ExternalServerInfo> = mcp_servers
+        let mut mcp_server_infos: Vec<ExternalServerInfo> = mcp_servers
             .iter()
             .filter(|server| server.exposure != McpExposure::Hidden)
             .filter_map(|server| {
@@ -373,9 +376,24 @@ fn builtin_prompt(
                     exposure: effective_mcp_exposure(server.exposure, enabled_tools),
                     tool_count: server.tools.len(),
                     enabled_tool_count,
+                    lazy: false,
                 })
             })
             .collect();
+        if let Some(lazy) = lazy_mcp {
+            mcp_server_infos.extend(
+                lazy.configs()
+                    .filter(|config| config.exposure != McpExposure::Hidden)
+                    .map(|config| ExternalServerInfo {
+                        name: config.name.clone(),
+                        description: config.description.clone(),
+                        exposure: effective_mcp_exposure(config.exposure, enabled_tools),
+                        tool_count: 0,
+                        enabled_tool_count: 0,
+                        lazy: true,
+                    }),
+            );
+        }
         let mcp_tools: Vec<ExternalToolInfo> = mcp_servers
             .iter()
             .filter(|server| {
@@ -423,12 +441,13 @@ fn effective_mcp_exposure(exposure: McpExposure, enabled_tools: Option<&[String]
 /// Builds all initial prompt messages for the AI agent.
 ///
 /// The first message is the stable system prompt. Mutable context such as
-/// AGENTS.md contents, available skills, and environment context is emitted as
+/// AGENTS.md contents, available skills, and runtime context is emitted as
 /// separate developer messages so it is not tied to the system prompt. The
 /// optional exact-name tool allowlist narrows which tools are advertised to the
 /// model; `None` preserves the full registry. `supports_images` gates tools that
 /// send image input to the provider. `include_runtime_context` controls the
-/// final Developer message that describes the process environment.
+/// final Developer message that describes the process environment and effective
+/// sandbox policy.
 /// Build initial prompt messages, optionally skipping automatic project content.
 /// Build initial prompt messages with MCP server tools in the tool list.
 #[expect(
@@ -446,6 +465,7 @@ pub fn build_initial_prompt_messages_with_mcp(
     sandbox_policy: SandboxPolicy,
     toolbox_tools: &[ToolboxTool],
     mcp_servers: &[crate::clients::mcp::McpServer],
+    lazy_mcp: Option<&crate::clients::mcp::LazyMcpRuntime>,
     enabled_tools: Option<&[String]>,
     supports_images: bool,
     include_runtime_context: bool,
@@ -464,6 +484,7 @@ pub fn build_initial_prompt_messages_with_mcp(
             sandbox_policy,
             toolbox_tools,
             mcp_servers,
+            lazy_mcp,
             enabled_tools,
             supports_images,
             skill_search_available,
@@ -508,6 +529,7 @@ pub fn build_initial_prompt_messages_with_mcp(
     if include_runtime_context {
         let today = Local::now().format("%Y-%m-%d").to_string();
         let working_dir_str = working_dir.to_string_lossy();
+        let sandbox_policy_label = sandbox_policy.label();
         let platform = std::env::consts::OS;
         let arch = std::env::consts::ARCH;
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "unknown".to_string());
@@ -516,6 +538,7 @@ pub fn build_initial_prompt_messages_with_mcp(
             .unwrap_or_else(|_| "unknown".to_string());
         let env_message = format!(
             "Current working directory: {working_dir_str}\n\
+             Sandbox policy: {sandbox_policy_label}\n\
              Today's date: {today}\n\
              Platform: {platform}\n\
              Architecture: {arch}\n\
@@ -555,4 +578,89 @@ fn format_agents_context(agents_files: &[AgentsFile]) -> String {
     }
 
     context
+}
+
+/// Format scoped `AGENTS.md` files discovered by a successful tool batch.
+///
+/// The injection is appended after the batch's tool outputs, so it extends the
+/// prior provider request without rewriting its prefix. Content is capped at
+/// 64 KiB per injection; the file that crosses the cap is truncated at a UTF-8
+/// boundary and later files are named in an omission notice.
+pub fn format_scoped_agents_context(agents_files: &[ScopedAgentsFile]) -> String {
+    let non_empty_files: Vec<_> = agents_files
+        .iter()
+        .filter(|file| !file.content.trim().is_empty())
+        .collect();
+    if non_empty_files.is_empty() {
+        return String::new();
+    }
+
+    let mut rendered = String::from("## Scoped Project Instructions\n\n");
+    rendered.push_str(
+        "The task has entered the following project scopes. These instructions apply under the \
+         named directory and override workspace instructions for that subtree, but they do not \
+         override user-level or configuration-level instructions. When scoped files conflict, the \
+         more specific nested file wins.\n\n",
+    );
+
+    let mut remaining = SCOPED_AGENTS_CONTENT_LIMIT_BYTES;
+    let mut omitted = Vec::new();
+    for file in non_empty_files {
+        if remaining == 0 {
+            omitted.push(file.path.as_str());
+            continue;
+        }
+
+        let text = file.content.trim();
+        let cut = scoped_content_cut(text, remaining);
+        if cut == 0 {
+            omitted.push(file.path.as_str());
+            remaining = 0;
+            continue;
+        }
+        rendered.push_str("### ");
+        rendered.push_str(&file.path);
+        rendered.push_str("\n\n<instructions>\n");
+        rendered.push_str(text.get(..cut).unwrap_or_default());
+        if cut < text.len() {
+            rendered.push_str(SCOPED_AGENTS_TRUNCATION_NOTICE);
+        }
+        rendered.push_str("\n</instructions>\n\n");
+        remaining -= cut;
+    }
+
+    if !omitted.is_empty() {
+        rendered.push_str("### Omitted scoped instructions\n\n<instructions>\n");
+        rendered.push_str(
+            "The following AGENTS.md files were not injected because scoped instruction content \
+             reached the 64 KiB limit:\n",
+        );
+        for path in omitted {
+            rendered.push_str("- ");
+            rendered.push_str(path);
+            rendered.push('\n');
+        }
+        rendered.push_str("</instructions>\n");
+    }
+
+    rendered
+}
+
+/// Largest scoped instruction content included in one injection, in bytes.
+const SCOPED_AGENTS_CONTENT_LIMIT_BYTES: usize = 64 * 1024;
+
+/// Visible marker appended when scoped instruction content is truncated.
+const SCOPED_AGENTS_TRUNCATION_NOTICE: &str =
+    "\n\n[truncated: scoped AGENTS.md content reached the 64 KiB injection limit]";
+
+/// Return the largest UTF-8 boundary at or below `limit`.
+const fn scoped_content_cut(content: &str, limit: usize) -> usize {
+    if limit >= content.len() {
+        return content.len();
+    }
+    let mut cut = limit;
+    while cut > 0 && !content.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    cut
 }

@@ -40,6 +40,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --all-features
 
+  static-checks:
+    name: Static Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check module edges
+        run: python3 scripts/lint-layers.py
+      - name: Check Rust toolchain pins
+        run: sh scripts/check-rust-toolchain.sh
+      - name: Check comment ratchet
+        run: python3 scripts/lint-comments.py
+
   fmt:
     name: Format
     needs: linux-check

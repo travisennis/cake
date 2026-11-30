@@ -17,11 +17,6 @@
       "cyclomatic": 14.0
     },
     {
-      "file": "./src/config/hooks.rs",
-      "function": "HooksLoader::load_from_paths",
-      "cyclomatic": 12.0
-    },
-    {
       "file": "./src/config/skills.rs",
       "function": "scan_directory",
       "cyclomatic": 13.0
@@ -34,21 +29,6 @@
     {
       "file": "./src/hooks.rs",
       "function": "run_command_hook",
-      "cyclomatic": 14.0
-    },
-    {
-      "file": "./src/main.rs",
-      "function": "CodingAssistant::resolve_model_config",
-      "cyclomatic": 11.0
-    },
-    {
-      "file": "./src/types/session.rs",
-      "function": "SessionRecord::from",
-      "cyclomatic": 13.0
-    },
-    {
-      "file": "./src/types/session.rs",
-      "function": "StreamRecord::from",
       "cyclomatic": 13.0
     },
     {

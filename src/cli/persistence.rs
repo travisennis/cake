@@ -1,6 +1,10 @@
 //! Execute session persistence plans while retaining one locked file handle.
+//!
+//! A create plan is one transaction over an absent session path and an optional
+//! fork blob directory. Failures remove only the paths this call created, and
+//! cleanup failures remain attached to the original error.
 
-use std::{fs, fs::File, path::Path};
+use std::{fs, fs::File, path::Path, path::PathBuf};
 
 use anyhow::Context;
 use uuid::Uuid;
@@ -37,7 +41,6 @@ pub fn execute_persistence_plan(
                 seed_records: &seed_records,
                 blob_source,
             },
-            Session::append_records,
         )?,
         SessionPersistencePlan::Append => {
             let file = data_dir.open_session_for_append(session.id)?;
@@ -114,18 +117,134 @@ struct SeedRequest<'a> {
     blob_source: Option<Uuid>,
 }
 
+/// One session-create transaction over an absent JSONL path and optional fork
+/// blob links.
+///
+/// `created_blob_dir` records the fork directory only when it was absent before
+/// preparation, while `session_file_owned` records the JSONL path from the
+/// create attempt onward. `fork_source` records that this call linked parent
+/// blobs into the child store. Rollback removes only these owned paths, and a
+/// pending transaction uses the same cleanup from `Drop` as a safety net for an
+/// early return.
+struct SessionCreateTransaction {
+    session_id: Uuid,
+    session_path: PathBuf,
+    fork_source: Option<Uuid>,
+    created_blob_dir: Option<PathBuf>,
+    session_file_owned: bool,
+    state: SessionCreateState,
+}
+
+/// Whether a create transaction still owns its filesystem effects.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionCreateState {
+    Pending,
+    Finished,
+}
+
+impl SessionCreateTransaction {
+    fn new(data_dir: &DataDir, session_id: Uuid, blob_source: Option<Uuid>) -> Self {
+        let blob_dir = data_dir.session_blob_dir(session_id);
+        let created_blob_dir =
+            (blob_source.is_some() && path_is_absent(&blob_dir)).then_some(blob_dir);
+        Self {
+            session_id,
+            session_path: data_dir.session_path(session_id),
+            fork_source: blob_source,
+            created_blob_dir,
+            session_file_owned: false,
+            state: SessionCreateState::Pending,
+        }
+    }
+
+    /// Prepare fork blobs, create the JSONL file, and append the seed records.
+    fn provision(
+        &mut self,
+        data_dir: &DataDir,
+        session: &Session,
+        tools: Vec<String>,
+        seed_records: &[SessionRecord],
+    ) -> anyhow::Result<File> {
+        let prepared_records = self
+            .prepare_fork_records(data_dir, seed_records)
+            .with_context(|| {
+                format!(
+                    "Failed to prepare payload blobs for new session {}",
+                    self.session_id
+                )
+            })?;
+        let seed_records = prepared_records.as_deref().unwrap_or(seed_records);
+
+        self.session_file_owned = path_is_absent(&self.session_path);
+        let mut file = data_dir
+            .create_session_file(session, tools)
+            .with_context(|| format!("Failed to create new session {}", self.session_id))?;
+        self.session_file_owned = true;
+
+        Session::append_records(&mut file, seed_records)
+            .with_context(|| format!("Failed to seed new session {}", self.session_id))?;
+        Ok(file)
+    }
+
+    fn prepare_fork_records(
+        &self,
+        data_dir: &DataDir,
+        seed_records: &[SessionRecord],
+    ) -> anyhow::Result<Option<Vec<SessionRecord>>> {
+        let Some(source_id) = self.fork_source else {
+            return Ok(None);
+        };
+        data_dir
+            .session_blob_store(self.session_id)
+            .prepare_fork_seed_records(&data_dir.session_blob_store(source_id), seed_records)
+            .map(Some)
+    }
+
+    /// Finish the transaction without removing the paths it created.
+    fn commit(mut self) {
+        self.state = SessionCreateState::Finished;
+    }
+
+    /// Finish the transaction by removing every owned path and attaching any
+    /// cleanup failure to the original error.
+    fn rollback(mut self, error: anyhow::Error) -> anyhow::Error {
+        let cleanup_errors = self.cleanup_created();
+        self.state = SessionCreateState::Finished;
+        attach_cleanup_errors(error, cleanup_errors)
+    }
+
+    fn cleanup_created(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if self.session_file_owned {
+            errors.extend(remove_created_session_file(&self.session_path));
+        }
+        if let Some(blob_dir) = self.created_blob_dir.as_deref() {
+            errors.extend(remove_created_blob_dir(blob_dir));
+        }
+        errors
+    }
+}
+
+impl Drop for SessionCreateTransaction {
+    fn drop(&mut self) {
+        if self.state == SessionCreateState::Pending {
+            for error in self.cleanup_created() {
+                tracing::warn!(target: "cake", "{error}");
+            }
+        }
+    }
+}
+
 /// Create and seed a session under one lock.
 ///
 /// A fork links the parent's referenced blobs into the child and externalizes
-/// any legacy inline seed payloads before the child file exists. A failure after
-/// provisioning begins removes the incomplete file and any blob directory this
-/// fork created. If cleanup also fails, the returned error reports both
-/// failures.
+/// any legacy inline seed payloads before the child file exists. Any failure
+/// rolls back the incomplete file and the blob directory this call created, and
+/// reports cleanup failures alongside the original error.
 fn create_seeded_session_file(
     data_dir: &DataDir,
     session: &Session,
     request: SeedRequest<'_>,
-    append_seed_records: impl FnOnce(&mut File, &[SessionRecord]) -> anyhow::Result<()>,
 ) -> anyhow::Result<File> {
     let SeedRequest {
         tools,
@@ -139,85 +258,34 @@ fn create_seeded_session_file(
         anyhow::bail!("Cannot seed a new session with a session_meta record");
     }
 
-    let blob_dir = blob_source.map(|_| data_dir.session_blob_dir(session.id));
-    let created_blob_dir = blob_dir.as_deref().filter(|path| {
-        matches!(
-            fs::symlink_metadata(path),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound
-        )
-    });
-    let prepared_records = blob_source.map_or_else(
-        || Ok(None),
-        |source_id| {
-            data_dir
-                .session_blob_store(session.id)
-                .prepare_fork_seed_records(&data_dir.session_blob_store(source_id), seed_records)
-                .map(Some)
-        },
-    );
-    let prepared_records = match prepared_records {
-        Ok(prepared_records) => prepared_records,
-        Err(error) => {
-            let error = error.context(format!(
-                "Failed to prepare payload blobs for new session {}",
-                session.id
-            ));
-            return Err(attach_cleanup_errors(
-                error,
-                cleanup_created_blob_dir(created_blob_dir),
-            ));
-        },
-    };
-    let seed_records = prepared_records.as_deref().unwrap_or(seed_records);
-
-    let path = data_dir.session_path(session.id);
-    let path_was_absent = matches!(
-        fs::symlink_metadata(&path),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound
-    );
-    let mut file = match data_dir.create_session_file(session, tools) {
+    let mut transaction = SessionCreateTransaction::new(data_dir, session.id, blob_source);
+    let file = match transaction.provision(data_dir, session, tools, seed_records) {
         Ok(file) => file,
-        Err(error) => {
-            let error = error.context(format!("Failed to create new session {}", session.id));
-            let cleanup_errors = if path_was_absent {
-                cleanup_incomplete_create(&path, created_blob_dir)
-            } else {
-                cleanup_created_blob_dir(created_blob_dir)
-            };
-            return Err(attach_cleanup_errors(error, cleanup_errors));
-        },
+        Err(error) => return Err(transaction.rollback(error)),
     };
-
-    if let Err(error) = append_seed_records(&mut file, seed_records) {
-        let error = error.context(format!("Failed to seed new session {}", session.id));
-        drop(file);
-        return Err(attach_cleanup_errors(
-            error,
-            cleanup_incomplete_create(&path, created_blob_dir),
-        ));
-    }
-
+    transaction.commit();
     Ok(file)
 }
 
-fn cleanup_incomplete_create(path: &Path, created_blob_dir: Option<&Path>) -> Vec<String> {
-    let mut errors = Vec::new();
-    if let Err(error) = fs::remove_file(path)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        errors.push(format!(
-            "Failed to remove incomplete session file {}: {error}",
-            path.display()
-        ));
-    }
-    errors.extend(cleanup_created_blob_dir(created_blob_dir));
-    errors
+fn path_is_absent(path: &Path) -> bool {
+    matches!(
+        fs::symlink_metadata(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
-fn cleanup_created_blob_dir(created_blob_dir: Option<&Path>) -> Vec<String> {
-    let Some(blob_dir) = created_blob_dir else {
-        return Vec::new();
-    };
+fn remove_created_session_file(path: &Path) -> Vec<String> {
+    match fs::remove_file(path) {
+        Ok(()) => Vec::new(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => vec![format!(
+            "Failed to remove incomplete session file {}: {error}",
+            path.display()
+        )],
+    }
+}
+
+fn remove_created_blob_dir(blob_dir: &Path) -> Vec<String> {
     match fs::remove_dir_all(blob_dir) {
         Ok(()) => Vec::new(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),

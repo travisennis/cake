@@ -1,0 +1,72 @@
+{
+  "schema": 1,
+  "note": "Allowed top-level module edges for src/. This is a ratchet, not an acyclicity proof: existing cycles are recorded. Add an edge only with a deliberate architecture decision, and remove an edge when the code no longer has it. types may import only types; cli may be imported only by cli and exit_code.",
+  "edges": {
+    "build_info": [],
+    "cli": [
+      "clients",
+      "config",
+      "exit_code",
+      "gates",
+      "prompts",
+      "session_telemetry",
+      "types"
+    ],
+    "clients": [
+      "concurrency",
+      "config",
+      "exit_code",
+      "gates",
+      "hooks",
+      "prompts",
+      "session_telemetry",
+      "supervisor",
+      "text",
+      "time_format",
+      "types"
+    ],
+    "concurrency": [],
+    "config": [
+      "build_info",
+      "concurrency",
+      "exit_code",
+      "gates",
+      "supervisor",
+      "types"
+    ],
+    "exit_code": [
+      "cli",
+      "clients",
+      "config",
+      "gates"
+    ],
+    "gates": [
+      "config",
+      "session_telemetry",
+      "supervisor"
+    ],
+    "hooks": [
+      "clients",
+      "concurrency",
+      "config",
+      "supervisor",
+      "types"
+    ],
+    "logger": [],
+    "program_status": [],
+    "prompts": [
+      "clients",
+      "config",
+      "types"
+    ],
+    "session_telemetry": [
+      "clients",
+      "config",
+      "types"
+    ],
+    "supervisor": [],
+    "text": [],
+    "time_format": [],
+    "types": []
+  }
+}

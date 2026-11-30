@@ -31,7 +31,6 @@ pub fn try_load_settings(options: &CommandRunOptions<'_>) -> anyhow::Result<Sett
         &current_dir,
         options.profile,
         options.no_gate,
-        &crate::config::config_dir(),
         options.project_config_mode,
     )
     .map_err(anyhow::Error::from)
