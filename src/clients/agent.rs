@@ -1,6 +1,7 @@
 mod agent_loop;
 mod agent_telemetry;
 mod compaction;
+mod invocation;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -9,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use sha2::{Digest, Sha256};
 
 use crate::OutputFormat;
+use crate::clients::agent::invocation::{NativeConstraintState, TurnMode};
 use crate::clients::agent_observer::{AgentObserver, HealthCallback};
 use crate::clients::agent_runner::AgentRunner;
 use crate::clients::agent_state::{ConversationState, SourceRef, accumulate_usage};
@@ -354,10 +356,11 @@ pub struct Agent {
     prompt_prefix_runtime: bool,
     /// Number of leading Developer messages in the stable prompt group.
     prompt_prefix_stable_developer_count: usize,
-    /// Whether correction turns may attach the provider's native
-    /// structured-output constraint. Cleared for the rest of the run when the
-    /// provider rejects the constrained request (HTTP 400); never reset.
-    native_constraint_enabled: bool,
+    /// Run-scoped latch for the provider's native structured-output
+    /// constraint. Starts enabled; a provider HTTP 400 rejecting the
+    /// constrained request disables it for the rest of the run and never
+    /// re-enables it.
+    native_constraint: NativeConstraintState,
 }
 
 /// Outcome of opening a task boundary.
@@ -432,7 +435,7 @@ impl Agent {
             prompt_prefix_decision: PromptPrefixDecision::Initial,
             prompt_prefix_runtime: false,
             prompt_prefix_stable_developer_count: 0,
-            native_constraint_enabled: true,
+            native_constraint: NativeConstraintState::Enabled,
         }
     }
 
@@ -1335,7 +1338,7 @@ impl Agent {
     /// A summary tells the model to call `ReadToolOutput`, so projection is
     /// unavailable whenever that tool is not in the request: `--no-tools`, an
     /// exact selection without a phase-one tool, or a tools-disabled turn.
-    fn tool_projection_available(&self, turn_mode: agent_loop::TurnMode) -> bool {
+    fn tool_projection_available(&self, turn_mode: TurnMode) -> bool {
         !turn_mode.tools_disabled() && self.tools.has(READ_TOOL_OUTPUT_NAME)
     }
 

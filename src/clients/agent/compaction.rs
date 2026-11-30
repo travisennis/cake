@@ -24,7 +24,7 @@ use crate::types::compaction::{
 };
 use crate::types::{CutOffError, StreamRecord};
 
-use crate::clients::agent::agent_loop::TurnMode;
+use crate::clients::agent::invocation::TurnMode;
 use crate::clients::agent::{Agent, record_turn_usage};
 
 /// Per-invocation suppression and source anchors for proactive compaction.
@@ -299,7 +299,7 @@ impl Agent {
             self.tools.definitions()
         };
         let native_constraint_attached = turn_mode.tools_disabled()
-            && self.native_constraint_enabled
+            && self.native_constraint.is_enabled()
             && self.output_schema.is_some();
         let output_schema = if native_constraint_attached {
             self.output_schema.as_deref().map(|schema| &schema.raw)

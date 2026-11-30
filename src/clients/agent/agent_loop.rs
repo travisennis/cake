@@ -4,6 +4,9 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 
+use crate::clients::agent::invocation::{
+    CorrectionOutcome, InvocationState, TurnMode, TurnRecovery,
+};
 use crate::clients::agent::{
     Agent, AttemptIdentity, FixedTokensCache, RequestCapture, TurnResult, record_turn_usage,
 };
@@ -33,10 +36,6 @@ use crate::types::{
     ConversationItem, CutOffError, ImagePart, LimitExceededError, ReplaySafety, Role, SessionRecord,
 };
 
-/// Maximum number of corrective turns after a final message fails
-/// output-schema validation.
-const MAX_SCHEMA_CORRECTION_TURNS: u32 = 2;
-
 /// The `max_turns` settings key.
 const LIMIT_MAX_TURNS: &str = "max_turns";
 
@@ -50,45 +49,10 @@ completed tool calls or redo completed work.";
 type FunctionCall = (String, String, String);
 
 struct TurnContext<'a> {
-    turn_mode: &'a mut TurnMode,
-    corrections_used: &'a mut u32,
-    semantic_recovery_used: &'a mut bool,
+    state: &'a mut InvocationState,
     provider_turn_start: usize,
     invocation_start: usize,
     verdict: &'a TerminationVerdict,
-}
-
-/// The invocation's single context-pressure recovery allowance.
-///
-/// Shared by every pressure verdict in one `Agent::send` invocation, including
-/// an HTTP input overflow and an in-band Responses context failure. The guard
-/// is consumed before recovery preparation, so a second pressure verdict ends
-/// the invocation instead of compacting again.
-#[derive(Debug, Default)]
-struct PressureRecoveryGuard {
-    spent: bool,
-}
-
-impl PressureRecoveryGuard {
-    /// Consume the allowance, returning whether it was still available.
-    const fn consume(&mut self) -> bool {
-        let available = !self.spent;
-        self.spent = true;
-        available
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TurnMode {
-    Normal,
-    SchemaCorrection,
-    SemanticRecovery,
-}
-
-impl TurnMode {
-    pub(super) const fn tools_disabled(self) -> bool {
-        !matches!(self, Self::Normal)
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -213,26 +177,19 @@ impl Agent {
             task_id,
         );
 
-        let mut corrections_used: u32 = 0;
-        let mut turn_mode = TurnMode::Normal;
-        let mut semantic_recovery_used = false;
-        let mut pressure_guard = PressureRecoveryGuard::default();
+        let mut state = InvocationState::new();
 
         loop {
             self.enforce_limits(0, invocation_start)?;
 
             self.refresh_changed_mcp_tools().await;
 
-            self.maybe_compact_before_request(turn_mode, &mut compaction)
+            self.maybe_compact_before_request(state.turn_mode(), &mut compaction)
                 .await?;
 
             let provider_turn_start = self.conversation.history().len();
             let (turn, verdict) = self
-                .complete_turn_with_pressure_recovery(
-                    turn_mode,
-                    &mut pressure_guard,
-                    &mut compaction,
-                )
+                .complete_turn_with_pressure_recovery(&mut state, &mut compaction)
                 .await?;
             let TurnResult {
                 items,
@@ -242,11 +199,9 @@ impl Agent {
 
             self.conversation.mark_images_consumed(&consumed_sources);
 
-            let function_calls = self.process_completed_turn(items, turn_mode)?;
+            let function_calls = self.process_completed_turn(items, state.turn_mode())?;
             let turn_context = TurnContext {
-                turn_mode: &mut turn_mode,
-                corrections_used: &mut corrections_used,
-                semantic_recovery_used: &mut semantic_recovery_used,
+                state: &mut state,
                 provider_turn_start,
                 invocation_start,
                 verdict: &verdict,
@@ -367,18 +322,20 @@ impl Agent {
     /// the neutral [`CutOffError`] naming the session.
     async fn complete_turn_with_pressure_recovery(
         &mut self,
-        turn_mode: TurnMode,
-        guard: &mut PressureRecoveryGuard,
+        state: &mut InvocationState,
         compaction: &mut super::compaction::InvocationCompactionState,
     ) -> anyhow::Result<(TurnResult, TerminationVerdict)> {
         loop {
-            let turn = match self.complete_turn_with_image_recovery(turn_mode).await {
+            let turn = match self
+                .complete_turn_with_image_recovery(state.turn_mode())
+                .await
+            {
                 Ok(turn) => turn,
                 Err(error) => {
                     let Some(pressure) = pressure_from_error(&error) else {
                         return Err(error);
                     };
-                    self.recover_from_context_pressure(pressure, guard, turn_mode, compaction)
+                    self.recover_from_context_pressure(pressure, state, compaction)
                         .await?;
                     continue;
                 },
@@ -399,7 +356,7 @@ impl Agent {
                     context_window = verdict.context_window,
                     "Discarding a response classified as context pressure"
                 );
-                self.recover_from_context_pressure(pressure, guard, turn_mode, compaction)
+                self.recover_from_context_pressure(pressure, state, compaction)
                     .await?;
                 continue;
             }
@@ -416,11 +373,10 @@ impl Agent {
     async fn recover_from_context_pressure(
         &mut self,
         pressure: ContextPressure,
-        guard: &mut PressureRecoveryGuard,
-        turn_mode: TurnMode,
+        state: &mut InvocationState,
         compaction: &mut super::compaction::InvocationCompactionState,
     ) -> anyhow::Result<()> {
-        if !guard.consume() {
+        if !state.consume_pressure_recovery() {
             tracing::info!(
                 target: "cake",
                 pressure = ?pressure,
@@ -433,7 +389,10 @@ impl Agent {
             pressure = ?pressure,
             "Attempting one context-pressure recovery"
         );
-        if !self.compact_after_pressure(turn_mode, compaction).await? {
+        if !self
+            .compact_after_pressure(state.turn_mode(), compaction)
+            .await?
+        {
             return Err(context_pressure_error(self.session_id, pressure).into());
         }
         tracing::info!(
@@ -488,37 +447,29 @@ impl Agent {
         function_calls: Vec<FunctionCall>,
         context: TurnContext<'_>,
     ) -> anyhow::Result<Option<String>> {
+        let TurnContext {
+            state,
+            provider_turn_start,
+            invocation_start,
+            verdict,
+        } = context;
         if function_calls.is_empty() {
-            return self.handle_final_message(
-                context.corrections_used,
-                context.turn_mode,
-                context.semantic_recovery_used,
-                context.provider_turn_start,
-                context.verdict,
-            );
+            return self.handle_final_message(state, provider_turn_start, verdict);
         }
 
-        if context.turn_mode.tools_disabled() {
-            self.handle_disabled_tools_turn(
-                &function_calls,
-                context.corrections_used,
-                context.turn_mode,
-                context.provider_turn_start,
-                context.verdict,
-            )?;
+        if state.turn_mode().tools_disabled() {
+            self.handle_disabled_tools_turn(&function_calls, state, provider_turn_start, verdict)?;
             return Ok(None);
         }
 
-        self.execute_tool_turn(function_calls, context.invocation_start)
+        self.execute_tool_turn(function_calls, invocation_start)
             .await?;
         Ok(None)
     }
 
     fn handle_final_message(
         &mut self,
-        corrections_used: &mut u32,
-        turn_mode: &mut TurnMode,
-        semantic_recovery_used: &mut bool,
+        state: &mut InvocationState,
         provider_turn_start: usize,
         verdict: &TerminationVerdict,
     ) -> anyhow::Result<Option<String>> {
@@ -526,9 +477,7 @@ impl Agent {
             .conversation
             .resolve_assistant_message_from(provider_turn_start);
         if message.is_none() || verdict.marks_incomplete() {
-            if !*semantic_recovery_used && verdict.allows_semantic_continuation() {
-                *semantic_recovery_used = true;
-                *turn_mode = TurnMode::SemanticRecovery;
+            if state.begin_semantic_recovery(verdict) {
                 self.record_semantic_recovery_retry();
                 let task_id = self.task_id.to_string();
                 let continuation = self.conversation.push_synthetic_user_message(
@@ -547,14 +496,12 @@ impl Agent {
             return Err(cut_off_error(
                 turn_items,
                 verdict,
-                semantic_recovery_used.then_some(self.session_id),
+                state.semantic_recovery_used().then_some(self.session_id),
             )
             .into());
         }
 
-        if let Some(document) =
-            self.resolve_final_message_or_correct(corrections_used, turn_mode, provider_turn_start)?
-        {
+        if let Some(document) = self.resolve_final_message_or_correct(state, provider_turn_start)? {
             return Ok(Some(document));
         }
         Ok(None)
@@ -563,8 +510,7 @@ impl Agent {
     fn handle_disabled_tools_turn(
         &mut self,
         function_calls: &[FunctionCall],
-        corrections_used: &mut u32,
-        turn_mode: &mut TurnMode,
+        state: &mut InvocationState,
         provider_turn_start: usize,
         verdict: &TerminationVerdict,
     ) -> anyhow::Result<()> {
@@ -582,8 +528,8 @@ impl Agent {
             );
             self.stream_item(&item)?;
         }
-        if *turn_mode == TurnMode::SchemaCorrection {
-            self.record_correction_tool_call_failure(corrections_used, turn_mode)?;
+        if state.turn_mode() == TurnMode::SchemaCorrection {
+            self.record_correction_tool_call_failure(state)?;
             return Ok(());
         }
 
@@ -1069,7 +1015,7 @@ impl Agent {
             match self.complete_turn_in_mode(turn_mode, &mut identity).await {
                 Ok(turn) => return Ok(turn),
                 Err(error) if constraint_attached && is_native_constraint_rejection(&error) => {
-                    self.native_constraint_enabled = false;
+                    self.native_constraint.reject();
                     tracing::warn!(
                         target: "cake",
                         "Provider rejected the native output-schema constraint (HTTP 400); \
@@ -1082,13 +1028,14 @@ impl Agent {
     }
 
     const fn native_constraint_attached(&self, turn_mode: TurnMode) -> bool {
-        turn_mode.tools_disabled() && self.native_constraint_enabled && self.output_schema.is_some()
+        turn_mode.tools_disabled()
+            && self.native_constraint.is_enabled()
+            && self.output_schema.is_some()
     }
 
     fn resolve_final_message_or_correct(
         &mut self,
-        corrections_used: &mut u32,
-        turn_mode: &mut TurnMode,
+        state: &mut InvocationState,
         provider_turn_start: usize,
     ) -> anyhow::Result<Option<String>> {
         let Some(message) = self
@@ -1103,7 +1050,7 @@ impl Agent {
         match validate_final_message(&schema, &message) {
             Ok(document) => Ok(Some(document)),
             Err(detail) => {
-                self.push_schema_correction(corrections_used, turn_mode, detail)?;
+                self.push_schema_correction(state, detail)?;
                 Ok(None)
             },
         }
@@ -1111,12 +1058,10 @@ impl Agent {
 
     fn record_correction_tool_call_failure(
         &mut self,
-        corrections_used: &mut u32,
-        turn_mode: &mut TurnMode,
+        state: &mut InvocationState,
     ) -> anyhow::Result<()> {
         self.push_schema_correction(
-            corrections_used,
-            turn_mode,
+            state,
             "the response contained tool calls instead of a single JSON document".to_string(),
         )
     }
@@ -1129,19 +1074,12 @@ impl Agent {
     /// other conversation item.
     fn push_schema_correction(
         &mut self,
-        corrections_used: &mut u32,
-        turn_mode: &mut TurnMode,
+        state: &mut InvocationState,
         detail: String,
     ) -> anyhow::Result<()> {
-        if *corrections_used >= MAX_SCHEMA_CORRECTION_TURNS {
-            return Err(OutputSchemaError::Unsatisfied {
-                attempts: corrections_used.saturating_add(1),
-                detail,
-            }
-            .into());
+        if let CorrectionOutcome::Exhausted { attempts } = state.begin_schema_correction() {
+            return Err(OutputSchemaError::Unsatisfied { attempts, detail }.into());
         }
-        *corrections_used += 1;
-        *turn_mode = TurnMode::SchemaCorrection;
         let corrective = format!(
             "Your previous response failed output schema validation:\n{detail}\n\n\
              Respond with only a single JSON document that validates against \
@@ -1167,18 +1105,19 @@ impl Agent {
         &mut self,
         turn_mode: TurnMode,
     ) -> anyhow::Result<TurnResult> {
-        let mut images_dropped = false;
+        let mut recovery = TurnRecovery::new();
         loop {
             match self
                 .complete_turn_with_output_schema_fallback(turn_mode)
                 .await
             {
                 Ok(turn) => return Ok(turn),
-                Err(error) if !images_dropped && is_image_rejection(&error) => {
-                    images_dropped = true;
+                Err(error) => {
+                    if !is_image_rejection(&error) || !recovery.consume_image_recovery() {
+                        return Err(error);
+                    }
                     self.recover_from_image_rejection(&error)?;
                 },
-                Err(error) => return Err(error),
             }
         }
     }
