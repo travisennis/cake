@@ -579,23 +579,6 @@ pub fn discover_skills_with_paths(
     configured_skill_dirs: &[PathBuf],
 ) -> SkillCatalog {
     let user_skills_dir = user_skills_dir();
-    discover_skills_inner(
-        working_dir,
-        configured_skill_dirs,
-        user_skills_dir.as_deref(),
-    )
-}
-
-/// Discover skills from explicit directories.
-///
-/// `user_skills_dir` is the user-level skills directory, or `None` when the
-/// caller has none. An explicit directory keeps discovery independent of the
-/// executing machine's real home directory.
-fn discover_skills_inner(
-    working_dir: &Path,
-    configured_skill_dirs: &[PathBuf],
-    user_skills_dir: Option<&Path>,
-) -> SkillCatalog {
     let mut catalog = SkillCatalog::empty();
     let mut scanned_dirs = 0;
 
@@ -661,7 +644,7 @@ fn discover_skills_inner(
         }
     });
 
-    if let Some(user_dir) = user_skills_dir
+    if let Some(user_dir) = user_skills_dir.as_deref()
         && user_dir.exists()
         && user_dir.is_dir()
     {

@@ -25,6 +25,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use tracing::{debug, warn};
 
+use crate::supervisor::{Overflow, SupervisedChild, read_streams_capped};
 use crate::types::ReplaySafety;
 
 /// Prefix applied to every registered toolbox tool name.
@@ -290,30 +291,25 @@ async fn describe_entry(entry: &ToolboxEntry) -> Result<ToolboxTool, String> {
         .env("AI_AGENT", "cake")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    place_in_own_process_group(&mut command);
+        .stderr(std::process::Stdio::piped());
 
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("failed to run describe: {e}"))?;
-
-    let mut guard = ToolboxProcessGuard::new(child.id());
-
-    let mut stdout = child.stdout.take().ok_or("failed to capture stdout")?;
-    let mut stderr = child.stderr.take().ok_or("failed to capture stderr")?;
+    let mut child =
+        SupervisedChild::spawn(command).map_err(|e| format!("failed to run describe: {e}"))?;
 
     let (streams, status) = tokio::time::timeout(DESCRIBE_TIMEOUT, async {
-        let streams = read_streams_bounded(
-            &mut stdout,
-            &mut stderr,
-            DESCRIBE_MAX_OUTPUT_BYTES,
-            DESCRIBE_MAX_STDERR_BYTES,
+        let stdout = child.take_stdout().ok_or("failed to capture stdout")?;
+        let stderr = child.take_stderr().ok_or("failed to capture stderr")?;
+        let streams = read_streams_capped(
+            Some(stdout),
+            Some(stderr),
+            Some(DESCRIBE_MAX_OUTPUT_BYTES),
+            Some(DESCRIBE_MAX_STDERR_BYTES),
+            Overflow::Stop,
         )
-        .await?;
-        if streams.stdout_capped {
-            _ = child.kill().await;
-            _ = child.wait().await;
+        .await
+        .map_err(|e| format!("describe read error: {e}"))?;
+        if streams.stdout.capped {
+            _ = child.kill_and_wait().await;
             return Err(format!(
                 "describe output exceeded {DESCRIBE_MAX_OUTPUT_BYTES} bytes"
             ));
@@ -327,168 +323,15 @@ async fn describe_entry(entry: &ToolboxEntry) -> Result<ToolboxTool, String> {
     .await
     .map_err(|_elapsed| format!("describe timed out after {}s", DESCRIBE_TIMEOUT.as_secs()))??;
 
-    guard.defuse();
+    child.defuse();
 
     if !status.success() {
-        let stderr = String::from_utf8_lossy(&streams.stderr);
+        let stderr = String::from_utf8_lossy(&streams.stderr.bytes);
         return Err(format!("describe exited with {status}: {}", stderr.trim()));
     }
 
-    let stdout = String::from_utf8_lossy(&streams.stdout);
+    let stdout = String::from_utf8_lossy(&streams.stdout.bytes);
     parse_describe_output(&stdout, &entry.path)
-}
-
-/// Place the spawned tool in its own process group (Unix) so the guard's
-/// group kill can reach every descendant, not just the direct child.
-#[cfg(unix)]
-pub fn place_in_own_process_group(command: &mut tokio::process::Command) {
-    use std::os::unix::process::CommandExt;
-    command.as_std_mut().process_group(0);
-}
-
-/// No-op on non-Unix platforms; `kill_on_drop` still terminates the
-/// immediate child.
-#[cfg(not(unix))]
-pub fn place_in_own_process_group(_command: &mut tokio::process::Command) {}
-
-/// RAII guard that kills a toolbox tool's entire process tree on drop,
-/// unless [`defuse`](Self::defuse) has been called.
-///
-/// Mirrors the hook runtime's process-tree termination (`HookProcessGuard`
-/// in `src/hooks.rs`): on Unix the guard sends `SIGKILL` to the tool's
-/// process group, which equals its PID because the spawn goes through
-/// [`place_in_own_process_group`]. On other platforms it is a no-op — the
-/// `kill_on_drop(true)` on the `Command` still terminates the immediate
-/// child on drop.
-#[cfg(unix)]
-#[derive(Debug)]
-pub struct ToolboxProcessGuard {
-    pid: Option<u32>,
-}
-
-#[cfg(unix)]
-impl ToolboxProcessGuard {
-    #[must_use]
-    pub const fn new(pid: Option<u32>) -> Self {
-        Self { pid }
-    }
-
-    /// Prevent the guard from killing the process group on drop.
-    pub const fn defuse(&mut self) {
-        self.pid = None;
-    }
-
-    /// Defuse after normal completion, or leave the guard armed when cake
-    /// stopped the direct child and its descendants still need termination.
-    pub const fn defuse_if_completed(&mut self, completed: bool) {
-        if completed {
-            self.defuse();
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for ToolboxProcessGuard {
-    fn drop(&mut self) {
-        if let Some(pid) = self.pid {
-            #[expect(
-                unsafe_code,
-                reason = "libc::kill requires unsafe; see SAFETY comment below"
-            )]
-            // SAFETY: pid was obtained from `Child::id()` at a point when the
-            // child was still alive, and the child's process group ID equals
-            // its PID because the spawn calls `place_in_own_process_group`.
-            // A negative PID in `kill(2)` targets every process in the group
-            // |pid|, which is exactly what we need to reach any descendant
-            // pipelines, background jobs, etc.
-            unsafe {
-                ::libc::kill(-(pid as ::libc::pid_t), ::libc::SIGKILL);
-            }
-        }
-    }
-}
-
-/// No-op guard for non-Unix platforms.
-#[cfg(not(unix))]
-#[derive(Debug)]
-pub struct ToolboxProcessGuard;
-
-#[cfg(not(unix))]
-impl ToolboxProcessGuard {
-    #[must_use]
-    pub fn new(_pid: Option<u32>) -> Self {
-        Self
-    }
-
-    pub fn defuse(&mut self) {}
-
-    pub fn defuse_if_completed(&mut self, _completed: bool) {}
-}
-
-/// Captured stream data from a toolbox tool process.
-pub struct BoundedStreams {
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-    /// True when stdout exceeded its cap and reading stopped early.
-    pub stdout_capped: bool,
-}
-
-/// Read a child's stdout and stderr concurrently with hard memory caps.
-///
-/// stdout reading stops as soon as it exceeds `stdout_cap` (the caller
-/// decides whether that is an error or a truncation); stderr keeps
-/// draining so the child cannot block on a full pipe, but only the first
-/// `stderr_cap` bytes are kept. Shared by the describe path here and the
-/// execute path in `clients::tools::toolbox`.
-pub async fn read_streams_bounded(
-    stdout: &mut tokio::process::ChildStdout,
-    stderr: &mut tokio::process::ChildStderr,
-    stdout_cap: usize,
-    stderr_cap: usize,
-) -> Result<BoundedStreams, String> {
-    use tokio::io::AsyncReadExt;
-
-    let mut out_buf: Vec<u8> = Vec::new();
-    let mut err_buf: Vec<u8> = Vec::new();
-    let mut tmp_out = vec![0u8; 8192];
-    let mut tmp_err = vec![0u8; 8192];
-    let mut out_open = true;
-    let mut err_open = true;
-
-    while out_open || err_open {
-        tokio::select! {
-            n = stdout.read(&mut tmp_out), if out_open => {
-                let n = n.map_err(|e| format!("stdout read error: {e}"))?;
-                if n == 0 {
-                    out_open = false;
-                } else {
-                    out_buf.extend_from_slice(&tmp_out[..n]);
-                    if out_buf.len() > stdout_cap {
-                        return Ok(BoundedStreams {
-                            stdout: out_buf,
-                            stderr: err_buf,
-                            stdout_capped: true,
-                        });
-                    }
-                }
-            }
-            n = stderr.read(&mut tmp_err), if err_open => {
-                let n = n.map_err(|e| format!("stderr read error: {e}"))?;
-                if n == 0 {
-                    err_open = false;
-                } else if err_buf.len() < stderr_cap {
-                    err_buf.extend_from_slice(&tmp_err[..n]);
-                    err_buf.truncate(stderr_cap);
-                }
-            }
-        }
-    }
-
-    Ok(BoundedStreams {
-        stdout: out_buf,
-        stderr: err_buf,
-        stdout_capped: false,
-    })
 }
 
 /// Parse describe output, auto-detecting JSON vs. text format.

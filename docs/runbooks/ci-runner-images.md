@@ -4,7 +4,7 @@ Use this runbook when changing a `runs-on` label, renaming a workflow job, chang
 
 ## Job names
 
-Job `name:` values are the check names GitHub reports. `Clippy (all-features)` comes from the Clippy job; renaming the job or changing its `name:` changes that string. `Format`, `Licenses`, `Complexity`, `Docs`, `Build`, and `Linux Check` are likewise stable names.
+Job `name:` values are the check names GitHub reports. `Clippy (all-features)` comes from the Clippy job; renaming the job or changing its `name:` changes that string. `Format`, `Licenses`, `Complexity`, `Docs`, `Build`, `Static Checks`, and `Linux Check` are likewise stable names.
 
 `Conventional PR Title` comes from `.github/workflows/pr-title.yml`. It runs on pull request creation, pushes, reopening, and edits, so changing a title invalidates the previous result before squash merge. Keep the workflow unfiltered by base branch so stacked pull requests receive the check too.
 
@@ -14,7 +14,7 @@ Cake's sandbox is platform-specific, so the runner label decides which enforceme
 
 `Format`, `Clippy (all-features)`, `Complexity`, `Docs`, and `Build` run on `macos-latest`, so the Seatbelt path in `src/clients/tools/sandbox/` is the one compiled and linked there. `sandbox-exec` behavior and profile handling vary across macOS releases, so a `macos-latest` migration to a new image family can change sandbox behavior with no change to Cake. When investigating a sandbox failure, check whether the runner image moved before looking for a regression; use the `debugging-cake-sandbox` skill.
 
-The Linux side runs `cargo check --all-features` (`Linux Check`) on `ubuntu-latest`. It compiles the Landlock path but does not execute it, so verify Landlock behavior by hand on Linux when a change touches that path.
+The Linux side runs `cargo check --all-features` (`Linux Check`) and the no-compile `Static Checks` job on `ubuntu-latest`. `Linux Check` compiles the Landlock path but does not execute it, so verify Landlock behavior by hand on Linux when a change touches that path. `Static Checks` runs the layer, Rust-toolchain-pin, and comment gates.
 
 ## Release runners are a compatibility decision
 

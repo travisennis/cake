@@ -62,8 +62,7 @@ impl CmdRunner for TrustCommand {
         if self.revoke {
             return run_revoke(&current_dir, &config_dir);
         }
-        let snapshot =
-            ProjectConfigSnapshot::load(&current_dir, &config_dir, ProjectConfigMode::Inspect)?;
+        let snapshot = ProjectConfigSnapshot::load(&current_dir, ProjectConfigMode::Inspect)?;
         let report = snapshot.evaluate()?;
         if self.status {
             return run_status(&snapshot, &report, self.json);

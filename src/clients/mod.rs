@@ -19,12 +19,14 @@ mod chat_types;
 pub mod compaction;
 pub mod image_budget;
 pub mod mcp;
+mod provider_edge;
 mod provider_strategy;
 pub mod response_stall;
 mod responses;
 mod responses_types;
 pub mod retry;
 pub mod termination;
+pub mod tool_output;
 mod tools;
 
 pub use agent::Agent;

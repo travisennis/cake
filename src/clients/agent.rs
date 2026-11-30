@@ -1,6 +1,7 @@
 mod agent_loop;
 mod agent_telemetry;
 mod compaction;
+mod invocation;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -9,16 +10,19 @@ use std::sync::{Arc, Mutex};
 use sha2::{Digest, Sha256};
 
 use crate::OutputFormat;
+use crate::clients::agent::invocation::{NativeConstraintState, TurnMode};
 use crate::clients::agent_observer::{AgentObserver, HealthCallback};
 use crate::clients::agent_runner::AgentRunner;
 use crate::clients::agent_state::{ConversationState, SourceRef, accumulate_usage};
 use crate::clients::backend::{Backend, ToolChoice};
 use crate::clients::compaction::MeasuredInput;
-use crate::clients::mcp::{McpClient, McpServer, McpTool};
+use crate::clients::mcp::{LazyMcpRuntime, McpClient, McpServer, McpTool};
+use crate::clients::tool_output::{READ_TOOL_OUTPUT_NAME, ToolOutputStore};
 use crate::clients::tools::{
     SKILL_SEARCH_NAME, SandboxPolicy, SkillSearchEntry, TOOL_SEARCH_NAME, ToolContext,
-    ToolRegistry, ToolSearchEntry, default_tool_registry, mcp_tool_entry, skill_search_enabled,
-    skill_search_entry, tool_search_enabled, tool_search_entry, toolbox_tool_entry,
+    ToolRegistry, ToolSearchCatalog, ToolSearchEntry, default_tool_registry, mcp_tool_entry,
+    skill_search_enabled, skill_search_entry, tool_search_enabled, tool_search_entry,
+    toolbox_tool_entry,
 };
 use crate::config::model::ResolvedModelConfig;
 use crate::config::output_schema::OutputSchema;
@@ -76,6 +80,58 @@ pub(super) struct TurnResult {
     pub(super) consumed_sources: Vec<SourceRef>,
 }
 
+/// Identity shared by every record emitted for one attempt sequence.
+///
+/// Holds the session and task, the turn and attempt numbers, and the optional
+/// compaction purpose so telemetry, retry policy, and usage settlement read the
+/// same values instead of re-threading six parameters. Native-constraint
+/// fallback keeps the sequence; image-drop and pressure recovery start a new
+/// one, so attempt numbering restarts at 1 after those outer recoveries.
+#[derive(Debug, Clone)]
+pub(super) struct AttemptIdentity {
+    pub(super) session_id: uuid::Uuid,
+    pub(super) task_id: String,
+    pub(super) turn_index: u32,
+    pub(super) attempt: u32,
+    pub(super) purpose: Option<AttemptPurpose>,
+}
+
+impl AttemptIdentity {
+    /// Start a new attempt sequence for one provider-turn recovery boundary.
+    ///
+    /// Native-constraint fallback re-enters the runner with this sequence.
+    /// Image-drop and pressure recovery re-enter the provider-turn stack and
+    /// create a fresh sequence, so attempt numbers restart at 1 there.
+    pub(super) fn new_attempt_sequence(
+        session_id: uuid::Uuid,
+        task_id: uuid::Uuid,
+        turn_index: u32,
+        purpose: Option<AttemptPurpose>,
+    ) -> Self {
+        Self {
+            session_id,
+            task_id: task_id.to_string(),
+            turn_index,
+            attempt: 1,
+            purpose,
+        }
+    }
+
+    pub(super) const fn advance(&mut self) {
+        self.attempt = self.attempt.saturating_add(1);
+    }
+
+    pub(super) fn purpose_fields(&self) -> (Option<TurnUsagePurpose>, Option<String>, Option<u32>) {
+        self.purpose.as_ref().map_or((None, None, None), |purpose| {
+            (
+                purpose.purpose,
+                purpose.compaction_id.clone(),
+                purpose.summary_step,
+            )
+        })
+    }
+}
+
 /// One provider attempt whose reported usage must be settled into the
 /// session ledger before the runner classifies or retries the attempt.
 ///
@@ -85,16 +141,12 @@ pub(super) struct TurnResult {
 /// response that produced it.
 #[derive(Debug, Clone)]
 pub(super) struct TurnUsageSettlement {
-    pub(super) turn_index: u32,
-    pub(super) attempt: u32,
+    pub(super) identity: AttemptIdentity,
     pub(super) terminal_class: ApiAttemptTerminalClass,
     pub(super) usage: ReportedUsage,
     pub(super) model: String,
     pub(super) provider_request_id: Option<String>,
     pub(super) response_model: Option<String>,
-    pub(super) purpose: Option<TurnUsagePurpose>,
-    pub(super) compaction_id: Option<String>,
-    pub(super) summary_step: Option<u32>,
 }
 
 /// Purpose metadata attached to every attempt of one compaction summary
@@ -120,23 +172,25 @@ pub(super) fn record_turn_usage(
     observer: &mut AgentObserver,
     total_usage: &mut Usage,
     last_usage: &mut Option<Usage>,
-    session_id: uuid::Uuid,
-    task_id: uuid::Uuid,
     context_window: Option<u32>,
     settlement: TurnUsageSettlement,
 ) {
     let TurnUsageSettlement {
-        turn_index,
-        attempt,
+        identity,
         terminal_class,
         usage,
         model,
         provider_request_id,
         response_model,
-        purpose,
-        compaction_id,
-        summary_step,
     } = settlement;
+    let (purpose, compaction_id, summary_step) = identity.purpose_fields();
+    let AttemptIdentity {
+        session_id,
+        task_id,
+        turn_index,
+        attempt,
+        ..
+    } = identity;
     accumulate_usage(total_usage, Some(&usage.usage));
     let is_compaction = matches!(purpose, Some(TurnUsagePurpose::Compaction));
     if !is_compaction {
@@ -155,7 +209,7 @@ pub(super) fn record_turn_usage(
         !is_compaction && attempt == 1 && terminal_class == ApiAttemptTerminalClass::Completed;
     let data = TurnUsageData {
         session_id: session_id.to_string(),
-        task_id: task_id.to_string(),
+        task_id,
         turn: turn_index,
         usage: usage.usage,
         timestamp: chrono::Utc::now(),
@@ -207,6 +261,8 @@ pub struct Agent {
     observer: AgentObserver,
     /// Conversation history using typed items
     conversation: ConversationState,
+    /// Canonical scoped `AGENTS.md` paths already injected in this invocation.
+    scoped_agents_loaded: HashSet<PathBuf>,
     tools: ToolRegistry,
     /// Optional exact-name selection applied to tools added after the initial
     /// registry is filtered.
@@ -215,6 +271,10 @@ pub struct Agent {
     deferred_mcp_tools: Vec<DeferredMcpTool>,
     /// Connected MCP servers and their latest advertised tool snapshots.
     mcp_servers: Vec<McpServer>,
+    /// Deferred MCP servers that connect on the first search or restored call.
+    lazy_mcp: Option<Arc<LazyMcpRuntime>>,
+    /// Restored MCP tool names waiting for their lazy server to connect.
+    pending_restored_mcp_tools: Vec<String>,
     /// Last tool-change generation observed for each connected server.
     mcp_tool_generations: HashMap<String, u64>,
     /// Registered names selected by `ToolSearch` during the current tool batch.
@@ -227,6 +287,8 @@ pub struct Agent {
     /// Whether this agent installed the `SkillSearch` entry.
     skill_search_installed: bool,
     tool_context: Arc<ToolContext>,
+    /// Session-scoped index of canonical oversized tool outputs.
+    tool_outputs: Arc<ToolOutputStore>,
     /// Session ID for tracking
     session_id: uuid::Uuid,
     /// Task ID for the current CLI invocation.
@@ -301,10 +363,20 @@ pub struct Agent {
     prompt_prefix_runtime: bool,
     /// Number of leading Developer messages in the stable prompt group.
     prompt_prefix_stable_developer_count: usize,
-    /// Whether correction turns may attach the provider's native
-    /// structured-output constraint. Cleared for the rest of the run when the
-    /// provider rejects the constrained request (HTTP 400); never reset.
-    native_constraint_enabled: bool,
+    /// Run-scoped latch for the provider's native structured-output
+    /// constraint. Starts enabled; a provider HTTP 400 rejecting the
+    /// constrained request disables it for the rest of the run and never
+    /// re-enables it.
+    native_constraint: NativeConstraintState,
+}
+
+/// Outcome of opening a task boundary.
+///
+/// `recorded` is true when a sink accepted the `task_start`, even if the
+/// stream sink then failed. `result` carries the error that should end setup.
+pub struct TaskStartEmit {
+    pub recorded: bool,
+    pub result: anyhow::Result<()>,
 }
 
 impl Agent {
@@ -318,22 +390,31 @@ impl Agent {
     pub fn new(config: ResolvedModelConfig, initial_messages: &[(Role, String)]) -> Self {
         let mut tools = default_tool_registry();
         tools.retain_model_supported_tools(config.model_config.supports_images);
+        let session_id = uuid::Uuid::new_v4();
+        let tool_outputs = Arc::new(ToolOutputStore::default());
+        let tool_context = Arc::new(
+            ToolContext::from_current_process().with_tool_outputs(Arc::clone(&tool_outputs)),
+        );
         Self {
             runner: AgentRunner::new(Backend::from_api_type(config.model_config.api_type)),
             config,
             observer: AgentObserver::default(),
             conversation: ConversationState::new(initial_messages),
+            scoped_agents_loaded: HashSet::new(),
             tools,
             enabled_tool_names: None,
             deferred_mcp_tools: Vec::new(),
             mcp_servers: Vec::new(),
+            lazy_mcp: None,
+            pending_restored_mcp_tools: Vec::new(),
             mcp_tool_generations: HashMap::new(),
             pending_tool_activations: Arc::new(Mutex::new(Vec::new())),
             active_mcp_tools: Arc::new(Mutex::new(HashSet::new())),
             tool_search_installed: false,
             skill_search_installed: false,
-            tool_context: Arc::new(ToolContext::from_current_process()),
-            session_id: uuid::Uuid::new_v4(),
+            tool_context,
+            tool_outputs,
+            session_id,
             task_id: uuid::Uuid::new_v4(),
             model_config_name: None,
             total_usage: Usage::default(),
@@ -361,7 +442,7 @@ impl Agent {
             prompt_prefix_decision: PromptPrefixDecision::Initial,
             prompt_prefix_runtime: false,
             prompt_prefix_stable_developer_count: 0,
-            native_constraint_enabled: true,
+            native_constraint: NativeConstraintState::Enabled,
         }
     }
 
@@ -445,11 +526,19 @@ impl Agent {
     /// removed from the registry: they mutate files in-process, outside the
     /// OS sandbox that only wraps Bash, so they must not be offered at all
     /// for the policy's no-mutation guarantee to hold.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the builder API takes ownership like the other Agent constructors"
+    )]
     pub fn with_tool_context(mut self, context: Arc<ToolContext>) -> Self {
         if context.sandbox_policy() == SandboxPolicy::ReadOnly {
             self.tools.retain_read_safe_tools();
         }
-        self.tool_context = context;
+        let context = context
+            .as_ref()
+            .clone()
+            .with_tool_outputs(Arc::clone(&self.tool_outputs));
+        self.tool_context = Arc::new(context);
         self
     }
 
@@ -564,6 +653,20 @@ impl Agent {
         self
     }
 
+    /// Registers deferred MCP servers that connect when a tool is needed.
+    ///
+    /// A lazy server contributes its prompt row and a search surface without
+    /// starting its process. `ToolSearch` and restored active tools connect
+    /// the owning server before the next request needs it.
+    pub fn with_lazy_mcp_servers(mut self, lazy: Option<Arc<LazyMcpRuntime>>) -> Self {
+        if self.tool_context.sandbox_policy() == SandboxPolicy::ReadOnly {
+            return self;
+        }
+        self.lazy_mcp = lazy;
+        self.refresh_tool_search();
+        self
+    }
+
     /// Register one MCP tool unless its name is already taken.
     fn register_mcp_tool(
         &mut self,
@@ -594,7 +697,8 @@ impl Agent {
             self.tools.remove_by_name(TOOL_SEARCH_NAME);
             self.tool_search_installed = false;
         }
-        if self.deferred_mcp_tools.is_empty() {
+        let has_lazy = self.lazy_mcp.as_ref().is_some_and(|lazy| !lazy.is_empty());
+        if self.deferred_mcp_tools.is_empty() && !has_lazy {
             return;
         }
         if !tool_search_enabled(self.enabled_tool_names.as_deref()) {
@@ -621,11 +725,11 @@ impl Agent {
                 input_schema: deferred.tool.input_schema.clone(),
             })
             .collect();
-        if entries.is_empty() {
+        if entries.is_empty() && !has_lazy {
             return;
         }
         self.tools.push_entry(tool_search_entry(
-            entries,
+            Arc::new(ToolSearchCatalog::new(entries, self.lazy_mcp.clone())),
             Arc::clone(&self.pending_tool_activations),
             Arc::clone(&self.active_mcp_tools),
         ));
@@ -668,6 +772,8 @@ impl Agent {
     /// set. A failed re-list keeps the previous surface: the server's tools
     /// remain usable, and the next notification tries again.
     pub(super) async fn refresh_changed_mcp_tools(&mut self) {
+        self.restore_pending_mcp_tools().await;
+        self.sync_lazy_mcp_servers();
         let changed_servers: Vec<String> = self
             .mcp_servers
             .iter()
@@ -697,6 +803,9 @@ impl Agent {
                 Ok(changed) => {
                     if changed {
                         self.reconcile_mcp_server_tools(&server, &previous);
+                    }
+                    if let Some(lazy) = &self.lazy_mcp {
+                        lazy.update_server(server.clone());
                     }
                     self.mcp_servers[index] = server;
                 },
@@ -861,52 +970,118 @@ impl Agent {
         if self.tool_context.sandbox_policy() == SandboxPolicy::ReadOnly {
             return self;
         }
-        let supports_images = self.config.model_config.supports_images;
         for name in names {
-            if !self.mcp_tool_enabled(&name) {
-                tracing::debug!(
-                    target: "cake",
-                    "Ignoring restored MCP tool '{name}': excluded by the tool allowlist"
-                );
-                continue;
-            }
-            if self.tools.has(&name) {
-                self.active_mcp_tools
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(name);
-                continue;
-            }
-            let Some(deferred) = self
-                .deferred_mcp_tools
-                .iter()
-                .find(|deferred| deferred.tool.registered_name == name)
-                .cloned()
-            else {
-                tracing::debug!(
-                    target: "cake",
-                    "Ignoring restored MCP tool '{name}': not present in the live deferred catalog"
-                );
-                continue;
-            };
-            if self.register_mcp_tool(
-                &deferred.server,
-                &deferred.tool,
-                Arc::clone(&deferred.client),
-                supports_images,
-            ) {
-                self.active_mcp_tools
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(name);
-            }
+            self.restore_active_mcp_tool(name);
         }
         self
+    }
+
+    fn restore_active_mcp_tool(&mut self, name: String) {
+        if !self.mcp_tool_enabled(&name) {
+            tracing::debug!(
+                target: "cake",
+                "Ignoring restored MCP tool '{name}': excluded by the tool allowlist"
+            );
+            return;
+        }
+        if self.tools.has(&name) {
+            self.active_mcp_tools
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(name);
+            return;
+        }
+        if self
+            .deferred_mcp_tools
+            .iter()
+            .any(|deferred| deferred.tool.registered_name == name)
+        {
+            _ = self.activate_restored_mcp_tool(&name);
+            return;
+        }
+        if self
+            .lazy_mcp
+            .as_ref()
+            .is_some_and(|lazy| lazy.owns_tool(&name))
+        {
+            self.pending_restored_mcp_tools.push(name);
+            return;
+        }
+        tracing::debug!(
+            target: "cake",
+            "Ignoring restored MCP tool '{name}': not present in the live deferred catalog"
+        );
+    }
+
+    fn activate_restored_mcp_tool(&mut self, name: &str) -> bool {
+        if !self.mcp_tool_enabled(name) {
+            return false;
+        }
+        let Some(deferred) = self
+            .deferred_mcp_tools
+            .iter()
+            .find(|deferred| deferred.tool.registered_name == name)
+            .cloned()
+        else {
+            return false;
+        };
+        if !self.register_mcp_tool(
+            &deferred.server,
+            &deferred.tool,
+            Arc::clone(&deferred.client),
+            self.config.model_config.supports_images,
+        ) {
+            return false;
+        }
+        self.active_mcp_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(name.to_string());
+        true
+    }
+
+    /// Connect the lazy servers that own restored active tools, then register
+    /// those tools before the first provider request.
+    pub(super) async fn restore_pending_mcp_tools(&mut self) {
+        if self.pending_restored_mcp_tools.is_empty() {
+            return;
+        }
+        if let Some(lazy) = self.lazy_mcp.clone() {
+            lazy.connect_for_tools(&self.pending_restored_mcp_tools)
+                .await;
+            self.sync_lazy_mcp_servers();
+        }
+        let pending = std::mem::take(&mut self.pending_restored_mcp_tools);
+        for name in pending {
+            if self.activate_restored_mcp_tool(&name) {
+                tracing::info!(target: "cake", "Restored MCP tool '{name}'");
+            }
+        }
+    }
+
+    fn sync_lazy_mcp_servers(&mut self) {
+        let Some(lazy) = self.lazy_mcp.clone() else {
+            return;
+        };
+        for server in lazy.connected_servers() {
+            if self
+                .mcp_servers
+                .iter()
+                .any(|existing| existing.name == server.name)
+            {
+                continue;
+            }
+            self.mcp_tool_generations
+                .insert(server.name.clone(), server.tools_generation());
+            self.reconcile_mcp_server_tools(&server, &[]);
+            self.mcp_servers.push(server);
+        }
     }
 
     /// Register tools selected by a `ToolSearch` call before the next request.
     /// A successful batch is appended to the session so resume can restore it.
     fn activate_pending_mcp_tools(&mut self) -> anyhow::Result<()> {
+        self.sync_lazy_mcp_servers();
         let selected = {
             let mut pending = self
                 .pending_tool_activations
@@ -1154,11 +1329,28 @@ impl Agent {
     pub fn with_context_seed(mut self, seed: crate::types::ContextSeed) -> anyhow::Result<Self> {
         self.conversation.with_restored_context(seed)?;
         self.last_measurement = None;
+        self.sync_tool_output_store();
         Ok(self)
     }
 
-    /// Replace retired history with a validated checkpoint and invalidate the
-    /// measurement that described the pre-checkpoint request.
+    /// Rebuild the retrieval index from the canonical conversation history.
+    fn sync_tool_output_store(&self) {
+        self.tool_outputs
+            .replace(self.conversation.tool_output_entries());
+    }
+
+    /// Whether this turn's request may replace an oversized result with its
+    /// cached summary.
+    ///
+    /// A summary tells the model to call `ReadToolOutput`, so projection is
+    /// unavailable whenever that tool is not in the request: `--no-tools`, an
+    /// exact selection without a phase-one tool, or a tools-disabled turn.
+    fn tool_projection_available(&self, turn_mode: TurnMode) -> bool {
+        !turn_mode.tools_disabled() && self.tools.has(READ_TOOL_OUTPUT_NAME)
+    }
+
+    /// Replace retired history with a validated checkpoint and invalidate both
+    /// request measurements that described the pre-checkpoint projection.
     ///
     /// # Errors
     ///
@@ -1169,6 +1361,7 @@ impl Agent {
     ) -> anyhow::Result<()> {
         self.conversation.activate_checkpoint(checkpoint)?;
         self.last_measurement = None;
+        self.last_usage = None;
         Ok(())
     }
 
@@ -1179,7 +1372,7 @@ impl Agent {
     /// stored session.
     pub(crate) fn history_image_count(&self) -> usize {
         self.conversation
-            .request_context()
+            .request_context(false)
             .iter()
             .map(ConversationItem::image_count)
             .sum()
@@ -1263,10 +1456,14 @@ impl Agent {
     }
 
     /// Append hook-provided developer context before the next provider request.
-    pub fn append_developer_context(&mut self, contexts: Vec<String>) {
+    ///
+    /// Returns the items that were appended so a caller that needs live
+    /// persistence can feed them to the same streaming path as other
+    /// conversation items. Empty contexts append nothing.
+    pub fn append_developer_context(&mut self, contexts: Vec<String>) -> Vec<ConversationItem> {
         let task_id = self.task_id.to_string();
         self.conversation
-            .append_developer_context(contexts, Some(&task_id));
+            .append_developer_context(contexts, Some(&task_id))
     }
 
     /// Append developer context stating the output-schema requirement for the
@@ -1382,6 +1579,9 @@ impl Agent {
 
     /// Stream a conversation item as JSON via the streaming callback, if set.
     fn stream_item(&mut self, item: &ConversationItem) -> anyhow::Result<()> {
+        if !self.observer.is_active() {
+            return Ok(());
+        }
         self.observer.stream_item(item)
     }
 
@@ -1390,6 +1590,9 @@ impl Agent {
         item: &ConversationItem,
         replay: Option<ReplaySafety>,
     ) -> anyhow::Result<()> {
+        if !self.observer.is_active() {
+            return Ok(());
+        }
         self.observer.stream_item_with_replay(item, replay)
     }
 
@@ -1398,7 +1601,11 @@ impl Agent {
     }
 
     /// Emit the task start record.
-    pub fn emit_task_start_record(&mut self) -> anyhow::Result<()> {
+    ///
+    /// The status keeps a successful durable append distinct from the stream
+    /// result, so the lifecycle still closes a task whose start reached the
+    /// session file before stdout failed.
+    pub(crate) fn emit_task_start_record(&mut self) -> TaskStartEmit {
         let prompt_prefix = self.prompt_prefix_data();
         let record = StreamRecord::TaskStart(TaskStartData {
             session_id: self.session_id.to_string(),
@@ -1409,7 +1616,8 @@ impl Agent {
             prompt_prefix,
         });
 
-        self.stream_record(record)
+        let (recorded, result) = self.observer.stream_record_with_status(record);
+        TaskStartEmit { recorded, result }
     }
 
     fn prompt_prefix_data(&self) -> Option<Box<PromptPrefixData>> {

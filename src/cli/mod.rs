@@ -4,7 +4,7 @@
 //! - The [`CmdRunner`] trait for CLI commands.
 //! - [`CliOutputSink`] for rendering responses.
 //! - [`RunMode`] / [`SessionPersistencePlan`] for session lifecycle.
-//! - [`session_factory::RunSession`] and [`session_factory::skill_locations`] for session construction.
+//! - [`session_factory::RunInputs`] and [`session_factory::RunSession`] for session construction.
 
 mod bash;
 mod checkpoint;
@@ -19,10 +19,12 @@ mod mcp;
 mod output;
 mod persistence;
 mod replay;
+pub mod report;
 pub mod request_reuse;
 mod run_mode;
 mod sandbox_grants;
 mod session_factory;
+pub use session_factory::RunInputs;
 pub use session_factory::RunSession;
 mod sessions;
 mod settings;
@@ -37,16 +39,19 @@ pub use debug::{DebugCommand, SessionDiagnosticError};
 pub use diagnostic::{
     CHECK_BLOBS_DIRECTORY, CHECK_BLOBS_ORPHANED_STORE, CHECK_BLOBS_REFERENCE_CORRUPT,
     CHECK_BLOBS_REFERENCE_MISSING, CHECK_BLOBS_SESSION, CHECK_BLOBS_TEMPORARY,
-    CHECK_BLOBS_UNREFERENCED, CHECK_CONFIG_HOOKS, CHECK_CONFIG_MODEL, CHECK_CONFIG_PROJECT_TRUST,
-    CHECK_GRANTS_PATH, CHECK_MCP_CONFIG, CHECK_MCP_NOT_FOUND, CHECK_MCP_SERVER,
-    CHECK_SESSION_CONFIG_UNAVAILABLE, CHECK_SESSION_INCOMPLETE_TASK, CHECK_SESSION_INPUT,
-    CHECK_SESSION_INVOCATION_UNMATCHED, CHECK_SESSION_LIVENESS_UNKNOWN,
-    CHECK_SESSION_LOGS_UNREADABLE, CHECK_SESSION_PARTIAL_TAIL, CHECK_SESSION_TELEMETRY_CORRUPT,
-    CHECK_SESSION_TELEMETRY_MISSING, CHECK_SESSION_TELEMETRY_UNREADABLE,
-    CHECK_SESSION_TRANSCRIPT_CORRUPT, CHECK_SESSION_TRANSCRIPT_UNREADABLE,
-    CHECK_SESSIONS_CHECKPOINT, CHECK_SESSIONS_DIRECTORY, CHECK_SESSIONS_DISCOVERY,
-    CHECK_SETTINGS_LOAD_FAILED, CHECK_SKILLS_DISCOVERY, CHECK_SKILLS_PROJECT_TRUST,
-    CHECK_TOOLS_SELECTION, DiagnosticCheck, DiagnosticDocument, report_failure, settings_warnings,
+    CHECK_BLOBS_UNREFERENCED, CHECK_CONFIG_CREDENTIAL, CHECK_CONFIG_HOOKS, CHECK_CONFIG_MODEL,
+    CHECK_CONFIG_MODEL_CONFIGURED, CHECK_CONFIG_MODEL_MISSING, CHECK_CONFIG_PROJECT_TRUST,
+    CHECK_GRANTS_NONE, CHECK_GRANTS_PATH, CHECK_GRANTS_PATH_OK, CHECK_GRANTS_POLICY,
+    CHECK_MCP_CONFIG, CHECK_MCP_NOT_FOUND, CHECK_MCP_SERVER, CHECK_SESSION_CONFIG_UNAVAILABLE,
+    CHECK_SESSION_INCOMPLETE_TASK, CHECK_SESSION_INPUT, CHECK_SESSION_INVOCATION_UNMATCHED,
+    CHECK_SESSION_LIVENESS_UNKNOWN, CHECK_SESSION_LOGS_UNREADABLE, CHECK_SESSION_PARTIAL_TAIL,
+    CHECK_SESSION_TELEMETRY_CORRUPT, CHECK_SESSION_TELEMETRY_MISSING,
+    CHECK_SESSION_TELEMETRY_UNREADABLE, CHECK_SESSION_TRANSCRIPT_CORRUPT,
+    CHECK_SESSION_TRANSCRIPT_UNREADABLE, CHECK_SESSIONS_CHECKPOINT, CHECK_SESSIONS_DIRECTORY,
+    CHECK_SESSIONS_DISCOVERY, CHECK_SETTINGS_GLOBAL, CHECK_SETTINGS_LOAD_FAILED,
+    CHECK_SETTINGS_PROFILE, CHECK_SETTINGS_PROJECT, CHECK_SETTINGS_UNKNOWN_KEY,
+    CHECK_SKILLS_DISCOVERY, CHECK_SKILLS_PROJECT_TRUST, CHECK_TOOLS_SELECTION, DiagnosticCheck,
+    DiagnosticDocument, DiagnosticFix, DiagnosticStatus, report_failure, settings_warnings,
 };
 pub use doctor::DoctorCommand;
 pub use gates::GatesCommand;
@@ -82,10 +87,26 @@ impl InvalidSubcommandOptions {
     }
 }
 
+/// A CLI flag combination rejected before dispatch.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct CliUsageError {
+    message: String,
+}
+
+impl CliUsageError {
+    /// Build a usage error with the command-line guidance shown to the user.
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
 /// Top-level CLI subcommands.
 #[derive(Clone, Debug, clap::Subcommand)]
 pub enum Commands {
-    /// Validate configured settings and report configured grants
+    /// Inspect grouped local settings, model, sandbox, and project health
     Doctor(DoctorCommand),
     /// Debug and introspection commands
     Debug(DebugCommand),

@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File, OpenOptions},
-    io::{BufWriter, Read, Seek, SeekFrom, Write},
+    io::BufWriter,
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::OutputFormat;
 use crate::clients::retry::{RequestOverrides, RetryReason, RetryStatus};
 use crate::config::model::{ApiType, ModelProvider, ReasoningEffort};
+use crate::config::session_jsonl::FileTail;
 use crate::types::ProviderIdentity;
 use crate::types::provider_identity::ProviderRequestShape;
 use crate::types::{ApiAttemptTerminalClass, TurnUsagePurpose, Usage, UsagePresence};
@@ -407,7 +408,7 @@ impl From<&RequestOverrides> for RequestOverridesSnapshot {
         Self {
             max_output_tokens: overrides.max_output_tokens,
             reasoning_max_tokens: overrides.reasoning_max_tokens,
-            context_overflow_retry_used: overrides.context_overflow_retry_used,
+            context_overflow_retry_used: overrides.context_overflow_retry_used(),
         }
     }
 }
@@ -926,9 +927,6 @@ pub struct SessionTelemetryWriter {
     writer: BufWriter<File>,
 }
 
-/// Bytes inspected per backward window when locating the final record boundary.
-const TAIL_SCAN_CHUNK_BYTES: usize = 8 * 1024;
-
 impl SessionTelemetryWriter {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         if let Some(parent) = path.parent() {
@@ -946,22 +944,20 @@ impl SessionTelemetryWriter {
     }
 
     pub fn append(&mut self, record: &SessionTelemetryRecord) -> anyhow::Result<()> {
-        serde_json::to_writer(&mut self.writer, record)?;
-        self.writer.write_all(b"\n")?;
-        self.writer.flush()?;
-        Ok(())
+        crate::config::session_jsonl::append_json_record(&mut self.writer, record)
+            .map_err(anyhow::Error::new)
     }
 }
 
 /// Restore an NDJSON record boundary in a sidecar whose last write was
 /// interrupted.
 ///
-/// The only recoverable framing failure is an unterminated final segment: the
-/// bytes after the last newline, or the whole file when it has no newline. That
-/// segment may be a record the previous writer never finished, so it is
-/// truncated before the file is reopened for append. A framed record is one
-/// terminated by a newline; an unterminated segment is therefore never counted
-/// as complete, even when its bytes happen to parse.
+/// A telemetry record is framed only by its newline, so every unterminated tail
+/// is truncated: the bytes after the last newline, or the whole file when it
+/// has no newline. That includes a tail that parses as a complete JSON object;
+/// keeping it would expose an uncommitted record to consumers. This differs
+/// deliberately from session append, which keeps a complete object missing only
+/// its newline.
 ///
 /// A newline-terminated line is a complete record whatever its contents. A
 /// malformed one is left byte-for-byte untouched and reported by consumers,
@@ -969,7 +965,7 @@ impl SessionTelemetryWriter {
 /// could discard a framed record.
 fn truncate_unterminated_tail(file: &File, path: &Path) -> anyhow::Result<()> {
     let len = file.metadata()?.len();
-    let tail_len = unterminated_tail_len(file, len)?;
+    let tail_len = FileTail::read(file, len)?.unterminated_len();
     if tail_len == 0 {
         return Ok(());
     }
@@ -981,27 +977,6 @@ fn truncate_unterminated_tail(file: &File, path: &Path) -> anyhow::Result<()> {
     );
     file.set_len(len - tail_len)?;
     Ok(())
-}
-
-/// Return the length of the bytes after the final newline, or the whole file
-/// when it has no newline. Reads backwards in windows so a large sidecar is not
-/// buffered whole.
-fn unterminated_tail_len(file: &File, len: u64) -> std::io::Result<u64> {
-    let chunk_bytes = u64::try_from(TAIL_SCAN_CHUNK_BYTES).unwrap_or(u64::MAX);
-    let mut end = len;
-    while end > 0 {
-        let start = end.saturating_sub(chunk_bytes);
-        let chunk_len = usize::try_from(end - start).unwrap_or(TAIL_SCAN_CHUNK_BYTES);
-        let mut chunk = vec![0; chunk_len];
-        let mut handle = file;
-        handle.seek(SeekFrom::Start(start))?;
-        handle.read_exact(&mut chunk)?;
-        if let Some(index) = chunk.iter().rposition(|byte| *byte == b'\n') {
-            return Ok(len - (start + index as u64 + 1));
-        }
-        end = start;
-    }
-    Ok(len)
 }
 
 /// Outcome of one shared-writer append.

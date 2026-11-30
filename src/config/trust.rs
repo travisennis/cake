@@ -14,14 +14,14 @@
 //! resolves a credential, or starts a process.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write as _};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::config::owner_only;
 use crate::config::settings::{
     ProjectAuthority, SettingsError, SettingsLoader, SettingsOrigin, SettingsSource,
 };
@@ -103,37 +103,8 @@ impl ProjectConfigMode {
         if surface == ProjectConfigUse::Unused {
             return Ok(Self::Ignore);
         }
-        let trust_env = std::env::var(TRUST_PROJECT_ENV).ok();
-        let ignore_env = std::env::var(PROJECT_CONFIG_ENV).ok();
-        Self::resolve_with_env(
-            surface,
-            trust_project,
-            no_project_config,
-            trust_env.as_deref(),
-            ignore_env.as_deref(),
-        )
-    }
-
-    /// Resolve the mode against explicit environment values.
-    ///
-    /// Only `CAKE_TRUST_PROJECT=1` and `CAKE_PROJECT_CONFIG=off` request a
-    /// mode; any other value is ignored.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProjectConfigModeError`] when the effective flags disagree.
-    pub fn resolve_with_env(
-        surface: ProjectConfigUse,
-        trust_project: bool,
-        no_project_config: bool,
-        trust_env: Option<&str>,
-        ignore_env: Option<&str>,
-    ) -> Result<Self, ProjectConfigModeError> {
-        if surface == ProjectConfigUse::Unused {
-            return Ok(Self::Ignore);
-        }
-        let env_trusts = trust_env == Some("1");
-        let env_ignores = ignore_env == Some("off");
+        let env_trusts = std::env::var(TRUST_PROJECT_ENV).is_ok_and(|value| value == "1");
+        let env_ignores = std::env::var(PROJECT_CONFIG_ENV).is_ok_and(|value| value == "off");
         Self::check_conflict(trust_project, no_project_config, env_trusts, env_ignores)?;
         let trusts = trust_project || env_trusts;
         let ignores = no_project_config || env_ignores;
@@ -536,25 +507,10 @@ impl TrustRecord {
             path: path.to_path_buf(),
             reason: format!("failed to serialize the trust record: {error}"),
         })?;
-        let temp = parent.join(format!(
-            ".{}.{}.{}.tmp",
-            path.file_name()
-                .map_or("trust", |name| name.to_str().unwrap_or("trust")),
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |duration| duration.as_nanos()),
-        ));
-        let write_result = write_temp_file(&temp, &json).and_then(|()| {
-            fs::rename(&temp, path).map_err(|source| TrustError::Io {
-                path: path.to_path_buf(),
-                source,
-            })
-        });
-        if write_result.is_err() {
-            drop(fs::remove_file(&temp));
-        }
-        write_result
+        owner_only::write_atomic_owner_only(path, &json).map_err(|source| TrustError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
     }
 }
 
@@ -751,11 +707,8 @@ impl ProjectConfigSnapshot {
     ///
     /// Returns [`SettingsError`] when project settings cannot be parsed or
     /// define models, and [`TrustError`] when an authority path is unsafe.
-    pub fn load(
-        project_dir: &Path,
-        config_dir: &Path,
-        mode: ProjectConfigMode,
-    ) -> Result<Self, ConfigLoadError> {
+    pub fn load(project_dir: &Path, mode: ProjectConfigMode) -> Result<Self, ConfigLoadError> {
+        let config_dir = crate::config::config_dir();
         let project_root = match canonical_project_root(project_dir) {
             Ok(root) => root,
             Err(TrustError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
@@ -764,7 +717,7 @@ impl ProjectConfigSnapshot {
             Err(error) => return Err(error.into()),
         };
         let project_key = project_key(&project_root);
-        let record_path = trust_record_path(config_dir, &project_root);
+        let record_path = trust_record_path(&config_dir, &project_root);
         if !mode.loads_project_config() {
             return Ok(Self::empty(project_root, project_key, record_path, mode));
         }
@@ -912,7 +865,8 @@ impl ProjectConfigSnapshot {
     /// A resumed session can name an explicit extension path anywhere under a
     /// project `.cake/` tree, including a filename that the trust scanner does
     /// not classify as authority. Such a path still needs a matching manifest
-    /// before it can start. This is the same record comparison as [`evaluate`],
+    /// before it can start. This is the same record comparison as
+    /// [`ProjectConfigSnapshot::evaluate`],
     /// without the empty-authority shortcut that returns `NotRequired`.
     ///
     /// # Errors
@@ -1355,26 +1309,6 @@ fn ensure_owner_only_dir(path: &Path) -> Result<(), TrustError> {
         })?;
     }
     Ok(())
-}
-
-fn write_temp_file(path: &Path, bytes: &[u8]) -> Result<(), TrustError> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path).map_err(|source| TrustError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|source| TrustError::Io {
-            path: path.to_path_buf(),
-            source,
-        })
 }
 
 fn format_authority(authority: &[AuthoritySource]) -> String {
