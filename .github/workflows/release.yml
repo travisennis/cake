@@ -40,6 +40,8 @@ jobs:
           toolchain: 1.99.1
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}-${{ matrix.target }}
 
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
