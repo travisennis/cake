@@ -19,6 +19,7 @@ use crate::cli::{CliOutputSink, CmdRunner, CommandRunOptions};
 use crate::config::DataDir;
 use crate::config::session::ensure_checkpoint_matches_session;
 use crate::config::session_jsonl::{HeaderError, SessionFramer, SessionHeader};
+use crate::types::session::SessionSequence;
 use crate::types::{ReplayErrorKind, SessionRecord, StreamRecord};
 
 /// Replay an existing session transcript as stream-json events.
@@ -188,38 +189,69 @@ fn load_records(path: &Path, session_id: Uuid) -> Result<Vec<SessionRecord>, Rep
         ));
     }
 
-    let mut next_record = || {
-        framer.next_record().map_err(|error| {
+    let mut sequence = SessionSequence::new();
+    sequence
+        .observe(header.meta.sequence_event())
+        .map_err(|error| {
             ReplayError::Corrupt(
                 session_id.to_string(),
-                format!("failed to read session file: {error}"),
+                format!("invalid session record sequence: {error}"),
             )
-        })
-    };
-
+        })?;
     let mut records = vec![header.meta];
-    while let Some(line) = next_record()? {
-        let Some(text) = line.text.as_deref() else {
-            tracing::warn!(
-                "Ignoring partial final session record in {}: line {} ends inside a multibyte character",
-                path.display(),
-                line.line_number
-            );
-            break;
-        };
-        match parse_record(text, &session_id) {
-            Ok(record) => records.push(record),
-            Err(error) if line.partial_tail => {
-                tracing::warn!(
-                    "Ignoring partial final session record in {}: {error}",
-                    path.display()
-                );
-                break;
-            },
-            Err(error) => return Err(error),
-        }
+    while let Some(record) = read_next_record(&mut framer, &mut sequence, &session_id, path)? {
+        records.push(record);
     }
     Ok(records)
+}
+
+/// Read and validate one framed session record, treating an interrupted final
+/// line as the end of the transcript.
+fn read_next_record(
+    framer: &mut SessionFramer<BufReader<fs::File>>,
+    sequence: &mut SessionSequence,
+    session_id: &Uuid,
+    path: &Path,
+) -> Result<Option<SessionRecord>, ReplayError> {
+    let Some(line) = framer.next_record().map_err(|error| {
+        ReplayError::Corrupt(
+            session_id.to_string(),
+            format!("failed to read session file: {error}"),
+        )
+    })?
+    else {
+        return Ok(None);
+    };
+    let Some(text) = line.text.as_deref() else {
+        tracing::warn!(
+            "Ignoring partial final session record in {}: line {} ends inside a multibyte character",
+            path.display(),
+            line.line_number
+        );
+        return Ok(None);
+    };
+    match parse_record(text, session_id) {
+        Ok(record) => {
+            sequence.observe(record.sequence_event()).map_err(|error| {
+                ReplayError::Corrupt(
+                    session_id.to_string(),
+                    format!(
+                        "invalid session record sequence on line {}: {error}",
+                        line.line_number
+                    ),
+                )
+            })?;
+            Ok(Some(record))
+        },
+        Err(error) if line.partial_tail => {
+            tracing::warn!(
+                "Ignoring partial final session record in {}: {error}",
+                path.display()
+            );
+            Ok(None)
+        },
+        Err(error) => Err(error),
+    }
 }
 
 /// Map a shared header failure onto the replay error vocabulary without

@@ -22,6 +22,7 @@ use anyhow::Context;
 use fs4::{FileExt, TryLockError};
 
 use crate::types::ProviderIdentity;
+use crate::types::session::{SessionRecordEvent, SessionSequence};
 use crate::types::{
     CompactionData, ContextIdentity, ContextProvenance, ContextSeed, GitState, Role, SessionRecord,
     SessionRunConfig, StoredPromptPrefix, TurnUsageData, Usage, prompt_prefix_hash,
@@ -60,6 +61,7 @@ pub struct SessionWriter {
 enum SessionAppend {
     Healthy {
         buffer: BufWriter<File>,
+        sequence: SessionSequence,
     },
     Failed {
         cause: String,
@@ -79,13 +81,14 @@ impl SessionAppend {
     fn new(file: File) -> Self {
         Self::Healthy {
             buffer: BufWriter::new(file),
+            sequence: SessionSequence::new(),
         }
     }
 
     /// Borrow the append handle, rejecting a terminally failed writer.
     fn buffer(&mut self) -> anyhow::Result<&mut BufWriter<File>> {
         match self {
-            Self::Healthy { buffer } => Ok(buffer),
+            Self::Healthy { buffer, .. } => Ok(buffer),
             Self::Failed { cause, .. } => anyhow::bail!(
                 "Session writer is permanently failed after an earlier write error: {cause}"
             ),
@@ -111,7 +114,7 @@ impl SessionAppend {
             },
         );
         match previous {
-            Self::Healthy { buffer } => {
+            Self::Healthy { buffer, .. } => {
                 let (file, unwritten) = buffer.into_parts();
                 drop(unwritten);
                 *self = Self::Failed {
@@ -143,7 +146,7 @@ impl SessionWriter {
     pub fn append_record(&self, record: &SessionRecord) -> anyhow::Result<()> {
         match record {
             SessionRecord::Compaction(checkpoint) => self.commit_checkpoint(checkpoint),
-            record => self.write(|buffer| {
+            record => self.write_sequenced(record.sequence_event(), |buffer| {
                 let externalized = self.blobs.externalize_record(record)?;
                 Session::append_record(buffer, &externalized)
             }),
@@ -162,29 +165,50 @@ impl SessionWriter {
     /// fails every clone.
     pub fn commit_checkpoint(&self, checkpoint: &CompactionData) -> anyhow::Result<()> {
         checkpoint.validate_structure()?;
-        self.write(|buffer| {
-            let externalized = self.blobs.externalize_checkpoint(checkpoint)?;
-            let bytes = externalized.to_record_bytes()?;
-            buffer
-                .write_all(&bytes)
-                .context("Failed to write compaction checkpoint")?;
-            buffer.flush().context("Failed to flush session file")?;
-            buffer
-                .get_ref()
-                .sync_data()
-                .context("Failed to sync session file")
-        })
+        self.write_sequenced(
+            SessionRecordEvent::CompactionCheckpoint {
+                task_id: &checkpoint.task_id,
+                checkpoint_id: &checkpoint.checkpoint_id,
+            },
+            |buffer| {
+                let externalized = self.blobs.externalize_checkpoint(checkpoint)?;
+                let bytes = externalized.to_record_bytes()?;
+                buffer
+                    .write_all(&bytes)
+                    .context("Failed to write compaction checkpoint")?;
+                buffer.flush().context("Failed to flush session file")?;
+                buffer
+                    .get_ref()
+                    .sync_data()
+                    .context("Failed to sync session file")
+            },
+        )
     }
 
-    /// Run one append against the shared buffer, failing the writer on error.
-    fn write(
+    /// Run one append against the shared buffer, failing the writer on an I/O
+    /// error and rejecting a record that breaks the session grammar.
+    ///
+    /// Sequence validation happens under the same mutex as the write, so
+    /// concurrent clones cannot validate in a different order from the one
+    /// they append in. A rejected record leaves the writer healthy because no
+    /// bytes or sequence state were committed.
+    fn write_sequenced(
         &self,
+        event: SessionRecordEvent<'_>,
         append: impl FnOnce(&mut BufWriter<File>) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         let mut state = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let validation = match &mut *state {
+            SessionAppend::Healthy { sequence, .. } => Some(sequence.observe(event)),
+            SessionAppend::Failed { .. } => None,
+        };
+        if let Some(Err(error)) = validation {
+            return Err(anyhow::Error::new(error)
+                .context("Rejected session record that violates the session record grammar"));
+        }
         let result = {
             let buffer = state.buffer()?;
             append(buffer)
