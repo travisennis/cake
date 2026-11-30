@@ -22,16 +22,14 @@ use crate::types::{
 
 /// One provider turn's request-shaping inputs.
 ///
-/// Carries the configuration and conversation references together with the
-/// per-attempt overrides, so the transport, builders, and retry loop thread one
-/// value instead of six parameters.
+/// Carries the configuration and conversation references. Retry overrides are
+/// supplied separately by the runner so request construction stays pure.
 #[derive(Debug)]
 pub(super) struct TurnRequest<'a> {
     pub(super) config: &'a ResolvedModelConfig,
     pub(super) history: &'a [ConversationItem],
     pub(super) tools: &'a [Tool],
     pub(super) tool_choice: Option<ToolChoice>,
-    pub(super) overrides: RequestOverrides,
     pub(super) constraint: Option<FinalOutputConstraint<'a>>,
 }
 
@@ -48,11 +46,6 @@ impl<'a> TurnRequest<'a> {
             history,
             tools,
             tool_choice,
-            overrides: RequestOverrides {
-                max_output_tokens: config.model_config.max_output_tokens,
-                reasoning_max_tokens: config.model_config.reasoning_max_tokens,
-                context_overflow_retry_used: false,
-            },
             constraint,
         }
     }
@@ -170,10 +163,14 @@ impl Backend {
         }
     }
 
-    pub(super) fn build_request_json(self, request: &TurnRequest<'_>) -> anyhow::Result<Vec<u8>> {
+    pub(super) fn build_request_json(
+        self,
+        request: &TurnRequest<'_>,
+        overrides: &RequestOverrides,
+    ) -> anyhow::Result<Vec<u8>> {
         match self {
-            Self::Responses => responses::build_request_json(request),
-            Self::ChatCompletions => chat_completions::build_request_json(request),
+            Self::Responses => responses::build_request_json(request, overrides),
+            Self::ChatCompletions => chat_completions::build_request_json(request, overrides),
         }
     }
 
@@ -193,8 +190,9 @@ impl Backend {
         client: &reqwest::Client,
         session_id: uuid::Uuid,
         request: &TurnRequest<'_>,
+        overrides: &RequestOverrides,
     ) -> anyhow::Result<reqwest::Response> {
-        let body = self.build_request_json(request)?;
+        let body = self.build_request_json(request, overrides)?;
         self.send_request_json(client, request.config, session_id, body)
             .await
     }

@@ -80,11 +80,13 @@ pub(super) struct TurnResult {
     pub(super) consumed_sources: Vec<SourceRef>,
 }
 
-/// Identity shared by every record emitted for one provider attempt.
+/// Identity shared by every record emitted for one attempt sequence.
 ///
 /// Holds the session and task, the turn and attempt numbers, and the optional
 /// compaction purpose so telemetry, retry policy, and usage settlement read the
-/// same values instead of re-threading six parameters.
+/// same values instead of re-threading six parameters. Native-constraint
+/// fallback keeps the sequence; image-drop and pressure recovery start a new
+/// one, so attempt numbering restarts at 1 after those outer recoveries.
 #[derive(Debug, Clone)]
 pub(super) struct AttemptIdentity {
     pub(super) session_id: uuid::Uuid,
@@ -95,7 +97,12 @@ pub(super) struct AttemptIdentity {
 }
 
 impl AttemptIdentity {
-    pub(super) fn new(
+    /// Start a new attempt sequence for one provider-turn recovery boundary.
+    ///
+    /// Native-constraint fallback re-enters the runner with this sequence.
+    /// Image-drop and pressure recovery re-enter the provider-turn stack and
+    /// create a fresh sequence, so attempt numbers restart at 1 there.
+    pub(super) fn new_attempt_sequence(
         session_id: uuid::Uuid,
         task_id: uuid::Uuid,
         turn_index: u32,

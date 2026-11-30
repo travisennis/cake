@@ -11,6 +11,7 @@ use crate::clients::responses_types::{
     Request, ResponsesApiInputItem, ResponsesFunctionCallOutput, ResponsesMessageContent,
     ResponsesReasoningSummary, ResponsesTool, TextConfig, TextFormat,
 };
+use crate::clients::retry::RequestOverrides;
 use crate::clients::tools::Tool;
 use crate::session_telemetry::{
     ProviderTermination, ResponsesFailedMetadata, TerminationClassification,
@@ -29,7 +30,10 @@ use crate::types::{
 /// `serde_json::Value` would promote each `f32` to an `f64` (for example
 /// turning `0.9` into `0.8999999761581421`) on the wire. Diagnostics parse
 /// these bytes rather than re-serializing a promoted value.
-pub(super) fn build_request_json(request: &TurnRequest<'_>) -> anyhow::Result<Vec<u8>> {
+pub(super) fn build_request_json(
+    request: &TurnRequest<'_>,
+    overrides: &RequestOverrides,
+) -> anyhow::Result<Vec<u8>> {
     let config = request.config;
     let tools = request.tools;
     if config.model_config.supports_images {
@@ -38,12 +42,10 @@ pub(super) fn build_request_json(request: &TurnRequest<'_>) -> anyhow::Result<Ve
     let strategy = ProviderStrategy::from_config(config);
     let provider_config = strategy.responses_provider_config();
 
-    let max_output_tokens = request
-        .overrides
+    let max_output_tokens = overrides
         .max_output_tokens
         .or(config.model_config.max_output_tokens);
-    let reasoning_max_tokens = request
-        .overrides
+    let reasoning_max_tokens = overrides
         .reasoning_max_tokens
         .or(config.model_config.reasoning_max_tokens);
 

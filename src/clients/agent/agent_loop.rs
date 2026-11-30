@@ -8,8 +8,9 @@ use crate::clients::agent::invocation::{
     CorrectionOutcome, InvocationState, TurnMode, TurnRecovery,
 };
 use crate::clients::agent::{
-    Agent, AttemptIdentity, FixedTokensCache, RequestCapture, TurnResult, record_turn_usage,
+    Agent, FixedTokensCache, RequestCapture, TurnResult, record_turn_usage,
 };
+use crate::clients::agent_runner::AttemptState;
 use crate::clients::agent_state::{RecordProvenance, accumulate_usage};
 use crate::clients::backend::FinalOutputConstraint;
 use crate::clients::compaction::{FixedRequest, MeasuredInput, fixed_request_tokens};
@@ -297,7 +298,15 @@ impl Agent {
         };
         let tools = tool_definitions_for_turn(&self.tools, TurnMode::Normal);
         let request = TurnRequest::new(&self.config, &history, tools, self.tool_choice, None);
-        match self.runner.backend().build_request_json(&request) {
+        let overrides = RequestOverrides::new(
+            self.config.model_config.max_output_tokens,
+            self.config.model_config.reasoning_max_tokens,
+        );
+        match self
+            .runner
+            .backend()
+            .build_request_json(&request, &overrides)
+        {
             Ok(body) => {
                 self.request_capture = Some(RequestCapture {
                     body,
@@ -1004,7 +1013,7 @@ impl Agent {
         &mut self,
         turn_mode: TurnMode,
     ) -> anyhow::Result<TurnResult> {
-        let mut identity = AttemptIdentity::new(
+        let mut attempts = self.runner.new_attempt_state(
             self.session_id,
             self.task_id,
             self.turn_count.saturating_add(1),
@@ -1012,7 +1021,7 @@ impl Agent {
         );
         loop {
             let constraint_attached = self.native_constraint_attached(turn_mode);
-            match self.complete_turn_in_mode(turn_mode, &mut identity).await {
+            match self.complete_turn_in_mode(turn_mode, &mut attempts).await {
                 Ok(turn) => return Ok(turn),
                 Err(error) if constraint_attached && is_native_constraint_rejection(&error) => {
                     self.native_constraint.reject();
@@ -1158,7 +1167,7 @@ impl Agent {
     async fn complete_turn_in_mode(
         &mut self,
         turn_mode: TurnMode,
-        identity: &mut AttemptIdentity,
+        state: &mut AttemptState,
     ) -> anyhow::Result<TurnResult> {
         let tool_definitions = tool_definitions_for_turn(&self.tools, turn_mode);
         let native_constraint_attached = self.native_constraint_attached(turn_mode);
@@ -1226,8 +1235,8 @@ impl Agent {
         );
         let mut turn = runner
             .complete_turn(
-                request,
-                identity,
+                &request,
+                state,
                 health.as_ref(),
                 |event| {
                     if let Some(sink) = &runner_telemetry {
@@ -1280,11 +1289,10 @@ impl Agent {
             reason: RetryReason::SemanticIncomplete,
             detail: "successful provider turn contained no final assistant message".to_string(),
         };
-        let request_overrides = RequestOverrides {
-            max_output_tokens: self.config.model_config.max_output_tokens,
-            reasoning_max_tokens: self.config.model_config.reasoning_max_tokens,
-            context_overflow_retry_used: false,
-        };
+        let request_overrides = RequestOverrides::new(
+            self.config.model_config.max_output_tokens,
+            self.config.model_config.reasoning_max_tokens,
+        );
         self.append_runner_telemetry(AgentRunnerTelemetryEvent::retry_scheduled(
             RetryScheduledTelemetry::from_status(
                 &status,

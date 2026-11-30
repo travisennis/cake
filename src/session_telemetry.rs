@@ -407,7 +407,7 @@ impl From<&RequestOverrides> for RequestOverridesSnapshot {
         Self {
             max_output_tokens: overrides.max_output_tokens,
             reasoning_max_tokens: overrides.reasoning_max_tokens,
-            context_overflow_retry_used: overrides.context_overflow_retry_used,
+            context_overflow_retry_used: overrides.context_overflow_retry_used(),
         }
     }
 }

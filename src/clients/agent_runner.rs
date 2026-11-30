@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use tokio::time::sleep;
 use tracing::debug;
 
-use crate::clients::agent::{AttemptIdentity, TurnResult, TurnUsageSettlement};
+use crate::clients::agent::{AttemptIdentity, AttemptPurpose, TurnResult, TurnUsageSettlement};
 use crate::clients::agent_observer::HealthCallback;
 use crate::clients::backend::Backend;
 use crate::clients::provider_edge::{ProviderAttemptError, TurnRequest, error_is_timeout};
@@ -41,6 +41,87 @@ pub(super) struct AgentRunner {
     stall_window: Duration,
 }
 
+/// Connection-reuse policy for one attempt sequence.
+///
+/// The client is part of the state so the policy cannot disagree with the
+/// client in use. `Disabled` is terminal for the sequence: after a transport
+/// failure, every later attempt uses a client with no pooled connections.
+enum ConnectionReuse {
+    Enabled(reqwest::Client),
+    Disabled(reqwest::Client),
+}
+
+impl ConnectionReuse {
+    const fn enabled(client: reqwest::Client) -> Self {
+        Self::Enabled(client)
+    }
+
+    const fn client(&self) -> &reqwest::Client {
+        match self {
+            Self::Enabled(client) | Self::Disabled(client) => client,
+        }
+    }
+
+    fn disable(&mut self) {
+        if let Self::Enabled(_) = self {
+            *self = Self::Disabled(build_http_client(true));
+        }
+    }
+}
+
+/// Where one provider attempt is in its telemetry lifecycle.
+///
+/// `Finished` is set by the terminal record path, so `Drop` reports a
+/// cancellation only while a phase is still active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttemptPhase {
+    Idle,
+    AwaitingHeaders,
+    ReadingBody,
+    Finished,
+}
+
+impl AttemptPhase {
+    const fn active(self) -> Option<ApiAttemptPhase> {
+        match self {
+            Self::AwaitingHeaders => Some(ApiAttemptPhase::AwaitingHeaders),
+            Self::ReadingBody => Some(ApiAttemptPhase::ReadingBody),
+            Self::Idle | Self::Finished => None,
+        }
+    }
+}
+
+/// One explicit owner of a provider attempt sequence.
+///
+/// Holds the identity and attempt number, the request overrides that retries
+/// mutate, the connection-reuse policy and its client, and the in-flight
+/// telemetry phase. The same state is reused across native-constraint fallback;
+/// [`Self::begin_turn`] resets per-request retry state without resetting the
+/// attempt number. Image-drop and pressure recovery create a new state, which
+/// intentionally restarts attempt numbering at 1.
+pub(super) struct AttemptState {
+    identity: AttemptIdentity,
+    overrides: RequestOverrides,
+    connection: ConnectionReuse,
+    phase: AttemptPhase,
+}
+
+impl AttemptState {
+    /// Reset per-request retry state on entry to one `complete_turn` call.
+    ///
+    /// The attempt number and identity stay with the sequence, so
+    /// native-constraint fallback continues numbering. A connection-reuse
+    /// disable is terminal only for the call that incurred it.
+    fn begin_turn(&mut self, config: &ResolvedModelConfig, client: reqwest::Client) {
+        self.overrides = RequestOverrides::new(
+            config.model_config.max_output_tokens,
+            config.model_config.reasoning_max_tokens,
+        );
+        self.connection = ConnectionReuse::enabled(client);
+        self.phase = AttemptPhase::Idle;
+    }
+}
+
 /// Outcome of one provider attempt, driving the bounded retry loop.
 enum AttemptResult {
     /// The turn completed; return the `TurnResult`.
@@ -69,11 +150,10 @@ struct InFlightAttempt<'a, F: FnMut(AgentRunnerTelemetryEvent)> {
     request_start: Instant,
     request_ms: Option<u64>,
     parse_start: Option<Instant>,
-    phase: ApiAttemptPhase,
+    phase: &'a mut AttemptPhase,
     status_code: Option<u16>,
     history_items: usize,
     request_overrides: RequestOverridesSnapshot,
-    closed: bool,
 }
 
 impl<'a, F: FnMut(AgentRunnerTelemetryEvent)> InFlightAttempt<'a, F> {
@@ -83,6 +163,7 @@ impl<'a, F: FnMut(AgentRunnerTelemetryEvent)> InFlightAttempt<'a, F> {
         identity: &AttemptIdentity,
         history_items: usize,
         request_overrides: &RequestOverrides,
+        phase: &'a mut AttemptPhase,
     ) -> Self {
         let started_at = Utc::now();
         let total_start = Instant::now();
@@ -98,12 +179,12 @@ impl<'a, F: FnMut(AgentRunnerTelemetryEvent)> InFlightAttempt<'a, F> {
             request_start,
             request_ms: None,
             parse_start: None,
-            phase: ApiAttemptPhase::AwaitingHeaders,
+            phase,
             status_code: None,
             history_items,
             request_overrides: RequestOverridesSnapshot::from(request_overrides),
-            closed: false,
         };
+        *attempt.phase = AttemptPhase::AwaitingHeaders;
         attempt.report_in_flight();
         let operation_start = Instant::now();
         attempt.total_start = operation_start;
@@ -120,7 +201,10 @@ impl<'a, F: FnMut(AgentRunnerTelemetryEvent)> InFlightAttempt<'a, F> {
                 provider: self.provider,
                 model: self.model.clone(),
                 started_at: self.started_at,
-                phase: self.phase,
+                phase: self
+                    .phase
+                    .active()
+                    .unwrap_or(ApiAttemptPhase::AwaitingHeaders),
                 status_code: self.status_code,
             },
         ));
@@ -129,7 +213,7 @@ impl<'a, F: FnMut(AgentRunnerTelemetryEvent)> InFlightAttempt<'a, F> {
     fn headers_received(&mut self, status_code: u16, request_ms: u64) {
         self.request_ms = Some(request_ms);
         self.status_code = Some(status_code);
-        self.phase = ApiAttemptPhase::ReadingBody;
+        *self.phase = AttemptPhase::ReadingBody;
         let telemetry_start = Instant::now();
         self.report_in_flight();
         if let Some(total_start) = self.total_start.checked_add(telemetry_start.elapsed()) {
@@ -151,8 +235,9 @@ impl<'a, F: FnMut(AgentRunnerTelemetryEvent)> InFlightAttempt<'a, F> {
         elapsed_ms(self.total_start)
     }
 
-    fn finish(&mut self, attempt: ApiAttemptTelemetry) {
-        self.closed = true;
+    fn finish(&mut self, mut attempt: ApiAttemptTelemetry) {
+        attempt.phase = (*self.phase).active();
+        *self.phase = AttemptPhase::Finished;
         (self.reporter)(AgentRunnerTelemetryEvent::ApiAttempt(attempt));
     }
 
@@ -173,11 +258,10 @@ impl<'a, F: FnMut(AgentRunnerTelemetryEvent)> InFlightAttempt<'a, F> {
 
 impl<F: FnMut(AgentRunnerTelemetryEvent)> Drop for InFlightAttempt<'_, F> {
     fn drop(&mut self) {
-        if self.closed {
+        let Some(phase) = (*self.phase).active() else {
             return;
-        }
+        };
 
-        let phase = self.phase;
         let request_ms = self.request_ms();
         let parse_ms = self.parse_ms();
         let total_ms = self.total_ms();
@@ -185,7 +269,7 @@ impl<F: FnMut(AgentRunnerTelemetryEvent)> Drop for InFlightAttempt<'_, F> {
         let status_code = self.status_code;
         let request_overrides = self.request_overrides.clone();
         let (purpose, compaction_id, summary_step) = self.purpose_fields();
-        self.closed = true;
+        *self.phase = AttemptPhase::Finished;
         (self.reporter)(AgentRunnerTelemetryEvent::ApiAttempt(ApiAttemptTelemetry {
             turn_index: self.identity.turn_index,
             attempt: self.identity.attempt,
@@ -228,6 +312,24 @@ impl AgentRunner {
 
     pub(super) const fn backend(&self) -> Backend {
         self.backend
+    }
+
+    /// Start a provider attempt sequence for one recovery boundary.
+    pub(super) fn new_attempt_state(
+        &self,
+        session_id: uuid::Uuid,
+        task_id: uuid::Uuid,
+        turn_index: u32,
+        purpose: Option<AttemptPurpose>,
+    ) -> AttemptState {
+        AttemptState {
+            identity: AttemptIdentity::new_attempt_sequence(
+                session_id, task_id, turn_index, purpose,
+            ),
+            overrides: RequestOverrides::default(),
+            connection: ConnectionReuse::enabled(self.client.clone()),
+            phase: AttemptPhase::Idle,
+        }
     }
 
     /// Send one prebuilt request body and parse its response.
@@ -294,10 +396,12 @@ impl AgentRunner {
         client: &reqwest::Client,
         session_id: uuid::Uuid,
         request: &TurnRequest<'_>,
+        overrides: &RequestOverrides,
     ) -> anyhow::Result<reqwest::Response> {
         match tokio::time::timeout(
             self.stall_window,
-            self.backend.send_request(client, session_id, request),
+            self.backend
+                .send_request(client, session_id, request, overrides),
         )
         .await
         {
@@ -314,28 +418,34 @@ impl AgentRunner {
 
     pub(super) async fn complete_turn(
         &self,
-        mut request: TurnRequest<'_>,
-        identity: &mut AttemptIdentity,
+        request: &TurnRequest<'_>,
+        state: &mut AttemptState,
         before_attempt: Option<&HealthCallback>,
         mut report_telemetry: impl FnMut(AgentRunnerTelemetryEvent),
         mut settle_usage: impl FnMut(TurnUsageSettlement),
     ) -> anyhow::Result<TurnResult> {
-        let mut disable_connection_reuse = false;
-        let mut client = self.client.clone();
+        state.begin_turn(request.config, self.client.clone());
 
         loop {
             if let Some(check) = before_attempt {
                 check()?;
             }
+            let session_id = state.identity.session_id;
             let mut in_flight = InFlightAttempt::new(
                 &mut report_telemetry,
                 request.config,
-                identity,
+                &state.identity,
                 request.history.len(),
-                &request.overrides,
+                &state.overrides,
+                &mut state.phase,
             );
             let request_result = self
-                .send_with_stall_deadline(&client, identity.session_id, &request)
+                .send_with_stall_deadline(
+                    state.connection.client(),
+                    session_id,
+                    request,
+                    &state.overrides,
+                )
                 .await;
             let request_ms = in_flight.request_ms();
 
@@ -346,18 +456,19 @@ impl AgentRunner {
                     if response.status().is_success() {
                         self.handle_success_response(
                             response,
-                            &mut request,
+                            request,
                             &mut in_flight,
-                            &mut client,
-                            &mut disable_connection_reuse,
+                            &mut state.connection,
+                            &mut state.overrides,
                             &mut settle_usage,
                         )
                         .await
                     } else {
                         self.handle_http_failure(
                             response,
-                            &mut request,
+                            request,
                             &mut in_flight,
+                            &mut state.overrides,
                             &mut settle_usage,
                         )
                         .await
@@ -367,22 +478,22 @@ impl AgentRunner {
                     self.handle_transport_error(
                         error,
                         &mut in_flight,
-                        &mut client,
-                        &mut disable_connection_reuse,
-                        &mut request.overrides,
+                        &mut state.connection,
+                        &mut state.overrides,
                     )
                     .await
                 },
             };
 
+            drop(in_flight);
             match outcome {
                 AttemptResult::Completed(turn) => {
-                    identity.advance();
+                    state.identity.advance();
                     return Ok(turn);
                 },
-                AttemptResult::RetryNeeded => identity.advance(),
+                AttemptResult::RetryNeeded => state.identity.advance(),
                 AttemptResult::Terminal(error) => {
-                    identity.advance();
+                    state.identity.advance();
                     return Err(error);
                 },
             }
@@ -400,10 +511,10 @@ impl AgentRunner {
     async fn handle_success_response<F>(
         &self,
         response: reqwest::Response,
-        request: &mut TurnRequest<'_>,
+        request: &TurnRequest<'_>,
         in_flight: &mut InFlightAttempt<'_, F>,
-        client: &mut reqwest::Client,
-        disable_connection_reuse: &mut bool,
+        connection: &mut ConnectionReuse,
+        request_overrides: &mut RequestOverrides,
         settle_usage: &mut impl FnMut(TurnUsageSettlement),
     ) -> AttemptResult
     where
@@ -455,7 +566,6 @@ impl AgentRunner {
         let attempt = in_flight.identity.attempt;
         let request_ms = in_flight.request_ms();
         let status_code = in_flight.status_code;
-        let phase = Some(in_flight.phase);
 
         let settled_model = in_flight.model.clone();
         let settled_provider_request_id = provider_request_id.clone();
@@ -480,8 +590,8 @@ impl AgentRunner {
             terminal_class: Some(terminal_class),
             provider_request_id,
             responses_failed,
-            phase,
-            request_overrides: RequestOverridesSnapshot::from(&request.overrides),
+            phase: None,
+            request_overrides: RequestOverridesSnapshot::from(&*request_overrides),
             purpose,
             compaction_id: compaction_id.clone(),
             summary_step,
@@ -504,14 +614,13 @@ impl AgentRunner {
                 self.schedule_transport_retry(
                     parse_error.into_error(),
                     in_flight,
-                    client,
-                    disable_connection_reuse,
-                    &mut request.overrides,
+                    connection,
+                    request_overrides,
                 )
                 .await
             },
             Err(parse_error) => match self
-                .recover_response_failed(parse_error, in_flight, &request.overrides)
+                .recover_response_failed(parse_error, in_flight, request_overrides)
                 .await
             {
                 Ok(()) => AttemptResult::RetryNeeded,
@@ -595,8 +704,9 @@ impl AgentRunner {
     async fn handle_http_failure<F>(
         &self,
         response: reqwest::Response,
-        request: &mut TurnRequest<'_>,
+        request: &TurnRequest<'_>,
         in_flight: &mut InFlightAttempt<'_, F>,
+        request_overrides: &mut RequestOverrides,
         settle_usage: &mut impl FnMut(TurnUsageSettlement),
     ) -> AttemptResult
     where
@@ -639,8 +749,8 @@ impl AgentRunner {
             terminal_class: Some(terminal_class),
             provider_request_id: None,
             responses_failed: None,
-            phase: Some(in_flight.phase),
-            request_overrides: RequestOverridesSnapshot::from(&request.overrides),
+            phase: None,
+            request_overrides: RequestOverridesSnapshot::from(&*request_overrides),
             purpose,
             compaction_id: compaction_id.clone(),
             summary_step,
@@ -661,7 +771,7 @@ impl AgentRunner {
             &failure,
             attempt,
             in_flight.identity.session_id,
-            &request.overrides,
+            request_overrides,
         ) {
             retry::RetryDecision::Retry { status } => {
                 in_flight.report(AgentRunnerTelemetryEvent::retry_scheduled(
@@ -669,7 +779,7 @@ impl AgentRunner {
                         &status,
                         turn_index,
                         false,
-                        &request.overrides,
+                        request_overrides,
                     ),
                 ));
                 in_flight.report(AgentRunnerTelemetryEvent::retry_wait(
@@ -684,7 +794,7 @@ impl AgentRunner {
                 in_flight.report(AgentRunnerTelemetryEvent::Compensation(
                     CompensationEventTelemetry::new(CompensationKind::ContextOverflowRetry, None),
                 ));
-                request.overrides = overrides;
+                *request_overrides = overrides;
                 in_flight.report(AgentRunnerTelemetryEvent::retry_wait(
                     wait_for_retry(&status, turn_index).await,
                 ));
@@ -706,8 +816,7 @@ impl AgentRunner {
         &self,
         error: anyhow::Error,
         in_flight: &mut InFlightAttempt<'_, F>,
-        client: &mut reqwest::Client,
-        disable_connection_reuse: &mut bool,
+        connection: &mut ConnectionReuse,
         request_overrides: &mut RequestOverrides,
     ) -> AttemptResult
     where
@@ -746,21 +855,15 @@ impl AgentRunner {
             terminal_class: Some(terminal_class),
             provider_request_id: None,
             responses_failed: None,
-            phase: Some(in_flight.phase),
+            phase: None,
             request_overrides: RequestOverridesSnapshot::from(&*request_overrides),
             purpose,
             compaction_id,
             summary_step,
         });
 
-        self.schedule_transport_retry(
-            error,
-            in_flight,
-            client,
-            disable_connection_reuse,
-            request_overrides,
-        )
-        .await
+        self.schedule_transport_retry(error, in_flight, connection, request_overrides)
+            .await
     }
 
     /// Schedule the bounded retry for a transient transport failure, or
@@ -776,8 +879,7 @@ impl AgentRunner {
         &self,
         error: anyhow::Error,
         in_flight: &mut InFlightAttempt<'_, F>,
-        client: &mut reqwest::Client,
-        disable_connection_reuse: &mut bool,
+        connection: &mut ConnectionReuse,
         request_overrides: &mut RequestOverrides,
     ) -> AttemptResult
     where
@@ -791,9 +893,8 @@ impl AgentRunner {
             in_flight.identity.session_id,
         ) {
             retry::RetryDecision::Retry { status } => {
-                if retry::should_disable_connection_reuse(&error) && !*disable_connection_reuse {
-                    *client = build_http_client(true);
-                    *disable_connection_reuse = true;
+                if retry::should_disable_connection_reuse(&error) {
+                    connection.disable();
                 }
                 in_flight.report(AgentRunnerTelemetryEvent::retry_scheduled(
                     RetryScheduledTelemetry::from_status(

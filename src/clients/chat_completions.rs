@@ -12,6 +12,7 @@ use crate::clients::image_budget::verify_request_images;
 use crate::clients::provider_edge::{TurnRequest, map_usage, reported_usage};
 use crate::clients::provider_strategy::ProviderStrategy;
 use crate::clients::response_stall::{BodyReadOutcome, read_body};
+use crate::clients::retry::RequestOverrides;
 use crate::clients::tools::Tool;
 use crate::session_telemetry::{ProviderTermination, TerminationClassification};
 use crate::types::{ConversationItem, ImagePart, ReasoningContentKind, Role};
@@ -26,7 +27,10 @@ use crate::types::{ConversationItem, ImagePart, ReasoningContentKind, Role};
 /// `serde_json::Value` would promote each `f32` to an `f64` (for example
 /// turning `0.9` into `0.8999999761581421`) on the wire. Diagnostics parse
 /// these bytes rather than re-serializing a promoted value.
-pub(super) fn build_request_json(request: &TurnRequest<'_>) -> anyhow::Result<Vec<u8>> {
+pub(super) fn build_request_json(
+    request: &TurnRequest<'_>,
+    overrides: &RequestOverrides,
+) -> anyhow::Result<Vec<u8>> {
     let config = request.config;
     let tools = request.tools;
     if config.model_config.supports_images {
@@ -42,8 +46,7 @@ pub(super) fn build_request_json(request: &TurnRequest<'_>) -> anyhow::Result<Ve
         temperature: config.model_config.temperature,
         top_p: config.model_config.top_p,
         top_k: config.model_config.top_k,
-        max_completion_tokens: request
-            .overrides
+        max_completion_tokens: overrides
             .max_output_tokens
             .or(config.model_config.max_output_tokens),
         tools: if chat_tools.is_empty() {

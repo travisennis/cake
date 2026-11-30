@@ -24,7 +24,7 @@ use anyhow::bail;
 use chrono::Utc;
 use uuid::Uuid;
 
-use crate::clients::agent::{AttemptIdentity, AttemptPurpose, TurnUsageSettlement};
+use crate::clients::agent::{AttemptPurpose, TurnUsageSettlement};
 use crate::clients::agent_observer::HealthCallback;
 use crate::clients::agent_runner::AgentRunner;
 use crate::clients::backend::Backend;
@@ -2464,11 +2464,13 @@ impl SummaryCaller for AgentSummaryCaller<'_> {
             settle,
             ..
         } = self;
-        let mut identity = AttemptIdentity::new(*session_id, *task_id, request.step, Some(purpose));
+        let mut state =
+            runner.new_attempt_state(*session_id, *task_id, request.step, Some(purpose));
+        let turn_request = TurnRequest::new(&config, request.history, &[], None, None);
         let turn = runner
             .complete_turn(
-                TurnRequest::new(&config, request.history, &[], None, None),
-                &mut identity,
+                &turn_request,
+                &mut state,
                 health.as_ref(),
                 telemetry,
                 |settlement| {
