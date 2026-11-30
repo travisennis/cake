@@ -1349,8 +1349,8 @@ impl Agent {
         !turn_mode.tools_disabled() && self.tools.has(READ_TOOL_OUTPUT_NAME)
     }
 
-    /// Replace retired history with a validated checkpoint and invalidate the
-    /// measurement that described the pre-checkpoint request.
+    /// Replace retired history with a validated checkpoint and invalidate both
+    /// request measurements that described the pre-checkpoint projection.
     ///
     /// # Errors
     ///
@@ -1361,6 +1361,7 @@ impl Agent {
     ) -> anyhow::Result<()> {
         self.conversation.activate_checkpoint(checkpoint)?;
         self.last_measurement = None;
+        self.last_usage = None;
         Ok(())
     }
 
