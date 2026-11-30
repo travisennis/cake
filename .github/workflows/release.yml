@@ -44,6 +44,12 @@ jobs:
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
 
+      - name: Smoke test
+        if: runner.os == 'Linux'
+        run: |
+          ./target/${{ matrix.target }}/release/cake --version
+          ./target/${{ matrix.target }}/release/cake --help >/dev/null
+
       - name: Prepare artifact
         run: |
           mv target/${{ matrix.target }}/release/cake ${{ matrix.artifact }}

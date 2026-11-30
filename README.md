@@ -125,7 +125,7 @@ Configuration and precedence are in [Configuration](docs/configuration.md); exte
 
 ## Platform support
 
-Cake is developed and primarily validated on macOS. Linux builds include Landlock support, and CI keeps Linux at compile level.
+Cake is developed and primarily validated on macOS. Linux x86_64 release builds include Landlock support and are built and smoke-tested in CI; macOS remains the primary development and validation platform.
 
 ## License
 

@@ -130,6 +130,10 @@ agent  cli  config  extensions  prompts  providers  sandbox  session  tools
 
 The vocabulary names the architecture domain that owns the change; the file or tool belongs in the subject. It is coarser than the PR `area:*` labels, and cross-cutting changes stay unscoped. Adding a scope is a vocabulary change proposed in the change that updates the allowlist; history predates the allowlist, so `cog check` is not a gate, and amended messages must comply.
 
+## Release
+
+`.github/workflows/release.yml` runs on a `v*` tag. It builds `x86_64-unknown-linux-gnu`, `x86_64-apple-darwin`, and `aarch64-apple-darwin`, smoke-tests the Linux binary with `--version` and `--help`, and publishes the raw binaries. Bump `Cargo.toml` before tagging; `cake --version` reads the crate version. `workflow_dispatch` builds the artifacts but does not publish, because the release job is tag-gated. The Linux binary targets the `ubuntu-latest` runner's glibc baseline.
+
 ## Integration and pull requests
 
 Maintainers integrate locally. Commit on `master` for a small change, or use a local branch for isolation, then fast-forward or squash-merge it into `master`, push, and delete the branch. Do not open a GitHub pull request unless the user explicitly asks for one.
