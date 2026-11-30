@@ -10,9 +10,9 @@
 //! lines, and yields a positioned [`FramedSessionLine`]. [`SessionHeader`]
 //! decodes the first record and enforces the `session_meta` and format-version
 //! contract once. [`append_json_record`] owns the serialize-newline-flush
-//! sequence. [`read_unterminated_tail`] owns the backward scan; each writer
-//! keeps its own recovery policy because session and telemetry crash edges
-//! differ deliberately.
+//! sequence. [`FileTail`] owns the backward scan and classifies the final
+//! unterminated bytes; each writer keeps its own repair policy because session
+//! and telemetry crash edges differ deliberately.
 //!
 //! Framing is byte-oriented so an interrupted writer that stops inside a
 //! multibyte character cannot be mistaken for a corrupt session. A
@@ -284,6 +284,63 @@ pub enum JsonlWriteError {
     Flush(#[source] std::io::Error),
 }
 
+/// The final, unterminated bytes of a JSONL file.
+///
+/// A newline-terminated line is never a tail: even a malformed one is a framed
+/// record that readers report separately. The variants describe only the bytes
+/// after the last newline, including the whole file when it has no newline.
+///
+/// Classification does not choose a repair policy. Session append keeps a
+/// [`Self::CompleteObject`] by adding its missing newline but truncates both
+/// partial variants; the telemetry sidecar truncates every unterminated tail,
+/// including a complete object, because a telemetry record is not committed
+/// until its newline is written. Callers must handle every variant explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileTail {
+    /// The file is empty or ends immediately after a newline.
+    AtBoundary,
+    /// The tail is valid UTF-8 and parses as a JSON object, but its newline was
+    /// not written.
+    CompleteObject { len: u64 },
+    /// The tail is valid UTF-8 but is not a complete JSON object.
+    Partial { len: u64 },
+    /// The tail ends inside a multibyte UTF-8 character.
+    PartialUtf8 { len: u64 },
+}
+
+impl FileTail {
+    /// Classify the bytes after the last newline of `file`.
+    ///
+    /// The backward boundary scan is fixed-size. Only the final fragment is
+    /// allocated whole, because deciding whether it is a complete object
+    /// requires its bytes; a caller that only needs the length can ignore the
+    /// classification.
+    pub fn read(file: &File, len: u64) -> Result<Self> {
+        let Some(bytes) = read_unterminated_tail(file, len)? else {
+            return Ok(Self::AtBoundary);
+        };
+        let tail_len = u64::try_from(bytes.len())
+            .map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
+        if std::str::from_utf8(&bytes).is_err() {
+            return Ok(Self::PartialUtf8 { len: tail_len });
+        }
+        if serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|value| value.is_object())
+        {
+            return Ok(Self::CompleteObject { len: tail_len });
+        }
+        Ok(Self::Partial { len: tail_len })
+    }
+
+    /// Number of bytes after the last newline, or zero at a record boundary.
+    #[must_use]
+    pub const fn unterminated_len(self) -> u64 {
+        match self {
+            Self::AtBoundary => 0,
+            Self::CompleteObject { len } | Self::Partial { len } | Self::PartialUtf8 { len } => len,
+        }
+    }
+}
+
 /// Bytes inspected per backward window when locating a final record boundary.
 const TAIL_WINDOW_BYTES: u64 = 8 * 1024;
 
@@ -292,7 +349,7 @@ const TAIL_WINDOW_BYTES: u64 = 8 * 1024;
 /// Returns `None` when the file is empty or already ends at a record boundary.
 /// The scan reads backwards in fixed-size windows, so memory use is bounded
 /// regardless of file size or the length of an unterminated segment.
-pub fn unterminated_tail_offset(file: &File, len: u64) -> Result<Option<u64>> {
+fn unterminated_tail_offset(file: &File, len: u64) -> Result<Option<u64>> {
     if len == 0 {
         return Ok(None);
     }
@@ -322,8 +379,8 @@ pub fn unterminated_tail_offset(file: &File, len: u64) -> Result<Option<u64>> {
 ///
 /// Returns `None` when the file is empty or already ends at a record boundary.
 /// The boundary scan is fixed-size; only the returned fragment is allocated
-/// whole because callers apply their own recovery policy to it.
-pub fn read_unterminated_tail(file: &File, len: u64) -> Result<Option<Vec<u8>>> {
+/// whole because [`FileTail`] classifies it.
+fn read_unterminated_tail(file: &File, len: u64) -> Result<Option<Vec<u8>>> {
     let Some(offset) = unterminated_tail_offset(file, len)? else {
         return Ok(None);
     };

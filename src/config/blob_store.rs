@@ -142,6 +142,160 @@ enum RootState {
     Missing,
 }
 
+/// One blob's progress from an absent digest to a referenced content id.
+///
+/// `Absent` is the initial state. `Temporary` owns the synced `.tmp-*` file;
+/// `Published` owns the same file after its digest name is hard-linked; and
+/// `Referenced` is terminal after the temporary file is removed and the id is
+/// returned to the caller. An existing digest skips the temporary states after
+/// it verifies. A newly published digest is verified by construction: its id
+/// was computed from the bytes, the temporary file was synced before linking,
+/// and the hard link cannot replace an existing digest. Readers still verify
+/// every hydrated blob.
+///
+/// Dropping a temporary or published state removes the temporary file on a
+/// best-effort basis, so an error before `Referenced` does not leave a stale
+/// download behind.
+enum BlobPublication<'a> {
+    Absent {
+        store: &'a BlobStore,
+        root: PathBuf,
+        id: ContentId,
+    },
+    Temporary {
+        store: &'a BlobStore,
+        root: PathBuf,
+        id: ContentId,
+        temp: TemporaryBlob,
+    },
+    Published {
+        id: ContentId,
+        temp: TemporaryBlob,
+    },
+    Referenced {
+        id: ContentId,
+    },
+}
+
+impl<'a> BlobPublication<'a> {
+    const fn absent(store: &'a BlobStore, root: PathBuf, id: ContentId) -> Self {
+        Self::Absent { store, root, id }
+    }
+
+    /// Verify an existing digest, or remain absent for a new publication.
+    fn claim_existing(self) -> anyhow::Result<Self> {
+        match self {
+            Self::Absent { store, root, id } => {
+                let final_path = root.join(id.as_str());
+                if store.existing_blob_verified(&final_path, &id)? {
+                    Ok(Self::Referenced { id })
+                } else {
+                    Ok(Self::Absent { store, root, id })
+                }
+            },
+            publication => Ok(publication),
+        }
+    }
+
+    /// Write and sync the temporary blob for an absent digest.
+    fn stage(self, bytes: &[u8]) -> anyhow::Result<Self> {
+        match self {
+            Self::Absent { store, root, id } => {
+                let temp_path = write_temp_blob(&root, bytes)?;
+                Ok(Self::Temporary {
+                    store,
+                    root,
+                    id,
+                    temp: TemporaryBlob::new(temp_path),
+                })
+            },
+            _ => anyhow::bail!("blob publication is not absent"),
+        }
+    }
+
+    /// Hard-link the temporary blob under its digest without replacing a file.
+    fn publish(self) -> anyhow::Result<Self> {
+        match self {
+            Self::Temporary {
+                store,
+                root,
+                id,
+                temp,
+            } => {
+                let final_path = root.join(id.as_str());
+                store.publish_temp_blob(&root, temp.path()?, &final_path, &id)?;
+                Ok(Self::Published { id, temp })
+            },
+            _ => anyhow::bail!("blob publication is not temporary"),
+        }
+    }
+
+    /// Remove the temporary file and return the published content id.
+    fn reference(self) -> anyhow::Result<ContentId> {
+        match self {
+            Self::Published { id, mut temp } => {
+                let temp_path = temp.path()?.to_path_buf();
+                temp.remove().with_context(|| {
+                    format!(
+                        "published blob '{}' but failed to remove temporary file '{}'",
+                        id,
+                        temp_path.display()
+                    )
+                })?;
+                Ok(id)
+            },
+            _ => anyhow::bail!("blob publication is not published"),
+        }
+    }
+}
+
+/// A `.tmp-*` path that removes itself unless publication takes ownership.
+#[derive(Debug)]
+struct TemporaryBlob {
+    path: Option<PathBuf>,
+}
+
+impl TemporaryBlob {
+    const fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> anyhow::Result<&Path> {
+        self.path
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("temporary blob path was already removed"))
+    }
+
+    fn remove(&mut self) -> std::io::Result<()> {
+        let Some(path) = self.path.take() else {
+            return Ok(());
+        };
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => {
+                self.path = Some(path);
+                Err(error)
+            },
+        }
+    }
+}
+
+impl Drop for TemporaryBlob {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take()
+            && let Err(error) = fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                target: "cake",
+                "failed to remove temporary blob '{}': {error}",
+                path.display()
+            );
+        }
+    }
+}
+
 /// What one append-time recovery pass removed.
 #[derive(Debug, Default)]
 pub struct RecoveryReport {
@@ -289,6 +443,10 @@ impl BlobStore {
     ///
     /// The blob is published under its digest without replacing an existing
     /// file. If that digest already exists, its bytes are verified instead.
+    /// A new digest moves through [`BlobPublication::Absent`] ->
+    /// [`BlobPublication::Temporary`] -> [`BlobPublication::Published`] ->
+    /// [`BlobPublication::Referenced`], so a failure cannot leave a record
+    /// pointing at an unpublished payload or silently keep a temporary file.
     ///
     /// # Errors
     ///
@@ -297,24 +455,13 @@ impl BlobStore {
     pub fn put(&self, bytes: &[u8]) -> anyhow::Result<ContentId> {
         let id = ContentId::from_bytes(bytes);
         let root = self.ensure_root_for_write()?;
-        let final_path = root.join(id.as_str());
-        if self.existing_blob_verified(&final_path, &id)? {
-            return Ok(id);
-        }
+        let publication = BlobPublication::absent(self, root, id).claim_existing()?;
+        let publication = match publication {
+            BlobPublication::Referenced { id } => return Ok(id),
+            publication => publication,
+        };
 
-        let temp_path = write_temp_blob(&root, bytes)?;
-        let publish_result = self.publish_temp_blob(&root, &temp_path, &final_path, &id);
-        let cleanup_result = fs::remove_file(&temp_path);
-        publish_result?;
-        cleanup_result.with_context(|| {
-            format!(
-                "published blob '{}' but failed to remove temporary file '{}'",
-                id,
-                temp_path.display()
-            )
-        })?;
-
-        Ok(id)
+        publication.stage(bytes)?.publish()?.reference()
     }
 
     fn existing_blob_verified(&self, final_path: &Path, id: &ContentId) -> anyhow::Result<bool> {

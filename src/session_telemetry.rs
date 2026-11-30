@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::OutputFormat;
 use crate::clients::retry::{RequestOverrides, RetryReason, RetryStatus};
 use crate::config::model::{ApiType, ModelProvider, ReasoningEffort};
+use crate::config::session_jsonl::FileTail;
 use crate::types::ProviderIdentity;
 use crate::types::provider_identity::ProviderRequestShape;
 use crate::types::{ApiAttemptTerminalClass, TurnUsagePurpose, Usage, UsagePresence};
@@ -951,12 +952,12 @@ impl SessionTelemetryWriter {
 /// Restore an NDJSON record boundary in a sidecar whose last write was
 /// interrupted.
 ///
-/// The only recoverable framing failure is an unterminated final segment: the
-/// bytes after the last newline, or the whole file when it has no newline. That
-/// segment may be a record the previous writer never finished, so it is
-/// truncated before the file is reopened for append. A framed record is one
-/// terminated by a newline; an unterminated segment is therefore never counted
-/// as complete, even when its bytes happen to parse.
+/// A telemetry record is framed only by its newline, so every unterminated tail
+/// is truncated: the bytes after the last newline, or the whole file when it
+/// has no newline. That includes a tail that parses as a complete JSON object;
+/// keeping it would expose an uncommitted record to consumers. This differs
+/// deliberately from session append, which keeps a complete object missing only
+/// its newline.
 ///
 /// A newline-terminated line is a complete record whatever its contents. A
 /// malformed one is left byte-for-byte untouched and reported by consumers,
@@ -964,8 +965,7 @@ impl SessionTelemetryWriter {
 /// could discard a framed record.
 fn truncate_unterminated_tail(file: &File, path: &Path) -> anyhow::Result<()> {
     let len = file.metadata()?.len();
-    let tail_len = crate::config::session_jsonl::unterminated_tail_offset(file, len)?
-        .map_or(0, |offset| len - offset);
+    let tail_len = FileTail::read(file, len)?.unterminated_len();
     if tail_len == 0 {
         return Ok(());
     }

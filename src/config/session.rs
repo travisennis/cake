@@ -11,8 +11,7 @@ use std::{
 use crate::config::{
     BlobStore, owner_only,
     session_jsonl::{
-        HeaderError, JsonlWriteError, SessionFramer, SessionHeader, append_json_record,
-        read_unterminated_tail,
+        FileTail, HeaderError, JsonlWriteError, SessionFramer, SessionHeader, append_json_record,
     },
     session_paths::{validate_session_parent, validate_session_target},
 };
@@ -46,43 +45,81 @@ use crate::types::{
 /// drop-time flush and keeps the locked file until every owner drops.
 #[derive(Clone)]
 pub struct SessionWriter {
-    inner: Arc<Mutex<WriterState>>,
+    inner: Arc<Mutex<SessionAppend>>,
     /// The owning session's payload store. Every non-checkpoint append
     /// externalizes a clone of the record against this store before writing.
     blobs: Arc<BlobStore>,
 }
 
-struct WriterState {
-    /// The buffered append handle, present until a write fails terminally.
-    buffer: Option<BufWriter<File>>,
-    /// The advisory-locked handle retained after a terminal failure, so the
-    /// lock outlives every clone's ability to append.
-    locked_file: Option<File>,
-    /// The first append/flush/sync failure, preserved as the primary cause
-    /// later writers are rejected with.
-    failure: Option<String>,
+/// The shared writer's durable append state.
+///
+/// `Healthy` owns the buffered file handle. `Failed` owns the first error and
+/// retains the same locked handle, so no clone can append after a partial
+/// write and the advisory lock outlives every owner. There is no closed
+/// state: a writer is created healthy and can only move to failed.
+enum SessionAppend {
+    Healthy {
+        buffer: BufWriter<File>,
+    },
+    Failed {
+        cause: String,
+        /// The locked append handle retained for the writer's lifetime.
+        ///
+        /// This is `None` only inside [`Self::fail`] while the handle moves out
+        /// of the buffer; every observable failed state has it populated.
+        #[expect(
+            dead_code,
+            reason = "the handle is held only to keep the advisory lock alive"
+        )]
+        locked_file: Option<File>,
+    },
 }
 
-impl WriterState {
-    /// Borrow the append handle, rejecting a closed or terminally failed writer.
-    fn open_buffer(&mut self) -> anyhow::Result<&mut BufWriter<File>> {
-        if let Some(cause) = &self.failure {
-            anyhow::bail!(
-                "Session writer is permanently failed after an earlier write error: {cause}"
-            );
+impl SessionAppend {
+    fn new(file: File) -> Self {
+        Self::Healthy {
+            buffer: BufWriter::new(file),
         }
-        self.buffer
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("Session writer is already closed"))
+    }
+
+    /// Borrow the append handle, rejecting a terminally failed writer.
+    fn buffer(&mut self) -> anyhow::Result<&mut BufWriter<File>> {
+        match self {
+            Self::Healthy { buffer } => Ok(buffer),
+            Self::Failed { cause, .. } => anyhow::bail!(
+                "Session writer is permanently failed after an earlier write error: {cause}"
+            ),
+        }
+    }
+
+    /// Return the preserved cause when the writer has failed terminally.
+    fn failure(&self) -> Option<&str> {
+        match self {
+            Self::Healthy { .. } => None,
+            Self::Failed { cause, .. } => Some(cause),
+        }
     }
 
     /// Move to the terminal failed state without flushing unwritten bytes.
     fn fail(&mut self, error: &anyhow::Error) {
-        self.failure.get_or_insert_with(|| format!("{error:#}"));
-        if let Some(buffer) = self.buffer.take() {
-            let (file, unwritten) = buffer.into_parts();
-            drop(unwritten);
-            self.locked_file = Some(file);
+        let cause = format!("{error:#}");
+        let previous = std::mem::replace(
+            self,
+            Self::Failed {
+                cause: cause.clone(),
+                locked_file: None,
+            },
+        );
+        match previous {
+            Self::Healthy { buffer } => {
+                let (file, unwritten) = buffer.into_parts();
+                drop(unwritten);
+                *self = Self::Failed {
+                    cause,
+                    locked_file: Some(file),
+                };
+            },
+            failed @ Self::Failed { .. } => *self = failed,
         }
     }
 }
@@ -91,11 +128,7 @@ impl SessionWriter {
     /// Create a writer that owns the locked append handle and payload store.
     pub fn new(file: File, blobs: Arc<BlobStore>) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(WriterState {
-                buffer: Some(BufWriter::new(file)),
-                locked_file: None,
-                failure: None,
-            })),
+            inner: Arc::new(Mutex::new(SessionAppend::new(file))),
             blobs,
         }
     }
@@ -153,7 +186,7 @@ impl SessionWriter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let result = {
-            let buffer = state.open_buffer()?;
+            let buffer = state.buffer()?;
             append(buffer)
         };
         if let Err(error) = result {
@@ -172,8 +205,8 @@ impl SessionWriter {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .failure
-            .clone()
+            .failure()
+            .map(str::to_owned)
     }
 
     /// Reject a terminal writer failure before another append or provider call.
@@ -587,54 +620,56 @@ impl Session {
 /// read. This runs under the writer lock, before the append handle is used, and
 /// it touches only the unterminated final line:
 ///
-/// - A final line that is already a complete JSON object lost only its
-///   terminating newline, so the newline is appended and the record is kept.
-/// - Any other unterminated tail is an incomplete fragment and is truncated.
+/// - A [`FileTail::CompleteObject`] lost only its terminating newline, so the
+///   newline is appended and the record is kept.
+/// - A [`FileTail::Partial`] or [`FileTail::PartialUtf8`] is an incomplete
+///   fragment and is truncated. The latter is the shape left when the writer
+///   stopped inside a multibyte character.
 ///
-/// Complete records are never modified, and a file that already ends at a
-/// record boundary is left byte-for-byte unchanged. A malformed line that is
-/// terminated by a newline, wherever it appears, is never treated as a
-/// recoverable tail: the repair cannot tell where the writer meant to stop, so
-/// loading reports it instead.
+/// Complete records are never modified, and a [`FileTail::AtBoundary`] leaves
+/// the file byte-for-byte unchanged. A malformed line that is terminated by a
+/// newline, wherever it appears, is never treated as a recoverable tail: the
+/// repair cannot tell where the writer meant to stop, so loading reports it
+/// instead. The telemetry sidecar deliberately has the opposite policy for a
+/// complete unterminated object: it truncates every unterminated tail because
+/// a telemetry record is not committed until its newline is written.
 fn repair_partial_tail(file: &File, path: &Path) -> anyhow::Result<()> {
     let len = file
         .metadata()
         .with_context(|| format!("Failed to inspect session file: {}", path.display()))?
         .len();
-    let Some(tail) = read_unterminated_tail(file, len)
-        .with_context(|| format!("Failed to read session file: {}", path.display()))?
-    else {
-        return Ok(());
-    };
-    let tail_len = tail.len() as u64;
-    let is_complete_record =
-        serde_json::from_slice::<serde_json::Value>(&tail).is_ok_and(|value| value.is_object());
+    let tail = FileTail::read(file, len)
+        .with_context(|| format!("Failed to read session file: {}", path.display()))?;
 
     let mut handle = file;
-    if is_complete_record {
-        tracing::warn!(
-            "Session file {} ends with a complete record missing its trailing newline; terminating the record",
-            path.display()
-        );
-        return handle
-            .write_all(b"\n")
-            .with_context(|| format!("Failed to repair session file: {}", path.display()));
-    }
+    match tail {
+        FileTail::AtBoundary => Ok(()),
+        FileTail::CompleteObject { .. } => {
+            tracing::warn!(
+                "Session file {} ends with a complete record missing its trailing newline; terminating the record",
+                path.display()
+            );
+            handle
+                .write_all(b"\n")
+                .with_context(|| format!("Failed to repair session file: {}", path.display()))
+        },
+        FileTail::Partial { len: tail_len } | FileTail::PartialUtf8 { len: tail_len } => {
+            if tail_len == len {
+                anyhow::bail!(
+                    "Session file {} has no complete record to recover; the first record was never written",
+                    path.display()
+                );
+            }
 
-    if tail_len == len {
-        anyhow::bail!(
-            "Session file {} has no complete record to recover; the first record was never written",
-            path.display()
-        );
+            tracing::warn!(
+                "Truncating {tail_len} incomplete byte(s) from the final record of session file {}",
+                path.display()
+            );
+            handle
+                .set_len(len - tail_len)
+                .with_context(|| format!("Failed to repair session file: {}", path.display()))
+        },
     }
-
-    tracing::warn!(
-        "Truncating {tail_len} incomplete byte(s) from the final record of session file {}",
-        path.display()
-    );
-    handle
-        .set_len(len - tail_len)
-        .with_context(|| format!("Failed to repair session file: {}", path.display()))
 }
 
 fn header_error(error: HeaderError, path: &Path) -> anyhow::Error {
