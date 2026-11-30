@@ -19,48 +19,72 @@ permissions:
 
 jobs:
   build:
-    name: Build ${{ matrix.target }}
+    name: Build ${{ matrix.name }}
     strategy:
       matrix:
         include:
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            artifact: cake-linux-x86_64
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            artifact: cake-macos-x86_64
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact: cake-macos-aarch64
+          - name: Linux
+            os: ubuntu-22.04
+            targets: x86_64-unknown-linux-gnu
+            cache_key: ubuntu-22.04-linux
+          - name: macOS
+            os: macos-latest
+            targets: x86_64-apple-darwin,aarch64-apple-darwin
+            cache_key: macos-universal
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.99.1
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.os }}-${{ matrix.target }}
+          key: ${{ matrix.cache_key }}
 
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          for target in $(echo "${{ matrix.targets }}" | tr ',' ' '); do
+            cargo build --release --target "$target"
+          done
 
       - name: Smoke test
         if: runner.os == 'Linux'
         run: |
-          ./target/${{ matrix.target }}/release/cake --version
-          ./target/${{ matrix.target }}/release/cake --help >/dev/null
+          ./target/x86_64-unknown-linux-gnu/release/cake --version
+          ./target/x86_64-unknown-linux-gnu/release/cake --help >/dev/null
 
-      - name: Prepare artifact
+      - name: Prepare artifacts
         run: |
-          mv target/${{ matrix.target }}/release/cake ${{ matrix.artifact }}
+          set -euo pipefail
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            mv target/x86_64-unknown-linux-gnu/release/cake cake-linux-x86_64
+          else
+            mv target/x86_64-apple-darwin/release/cake cake-macos-x86_64
+            mv target/aarch64-apple-darwin/release/cake cake-macos-aarch64
+          fi
 
-      - name: Upload artifact
+      - name: Upload Linux artifact
+        if: runner.os == 'Linux'
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.artifact }}
-          path: ${{ matrix.artifact }}
+          name: cake-linux-x86_64
+          path: cake-linux-x86_64
+
+      - name: Upload macOS x86_64 artifact
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v7
+        with:
+          name: cake-macos-x86_64
+          path: cake-macos-x86_64
+
+      - name: Upload macOS arm64 artifact
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v7
+        with:
+          name: cake-macos-aarch64
+          path: cake-macos-aarch64
 
   release:
     name: Create Release
