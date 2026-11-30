@@ -18,6 +18,7 @@ package() {
 
     mkdir -p "$stage"
     cp "$artifacts/$src/$src" "$stage/cake"
+    chmod 755 "$stage/cake"
     cp LICENSE README.md "$stage/"
     tar -C "$stage" -czf "$out/cake_${version}_${os}_${arch}.tar.gz" \
         cake LICENSE README.md
