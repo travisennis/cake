@@ -15,7 +15,7 @@ on:
         required: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -23,7 +23,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             artifact: cake-linux-x86_64
           - os: macos-latest
@@ -65,12 +65,32 @@ jobs:
     needs: build
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           path: artifacts
 
+      - name: Package archives
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          sh scripts/package-release.sh "$version" artifacts dist
+          cat dist/checksums.txt
+
+      - name: Smoke test Linux archive
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p /tmp/cake-release-smoke
+          tar -xzf "dist/cake_${version}_linux_amd64.tar.gz" -C /tmp/cake-release-smoke
+          /tmp/cake-release-smoke/cake --version
+          /tmp/cake-release-smoke/cake --help >/dev/null
+
       - name: Create Release
         uses: softprops/action-gh-release@v3
         with:
-          files: artifacts/*/*
+          files: dist/*
+          generate_release_notes: true

@@ -194,6 +194,16 @@ binary-size-baseline: build
 changelog range="":
     @cog changelog {{ range }} 2>/dev/null
 
+# Verify release archive packaging and checksums with the local release binary.
+release-check: build
+    rm -rf target/release-check
+    mkdir -p target/release-check/artifacts/cake-linux-x86_64 target/release-check/artifacts/cake-macos-x86_64 target/release-check/artifacts/cake-macos-aarch64
+    cp target/release/cake target/release-check/artifacts/cake-linux-x86_64/cake-linux-x86_64
+    cp target/release/cake target/release-check/artifacts/cake-macos-x86_64/cake-macos-x86_64
+    cp target/release/cake target/release-check/artifacts/cake-macos-aarch64/cake-macos-aarch64
+    sh scripts/package-release.sh 0.0.0 target/release-check/artifacts target/release-check/dist
+    cd target/release-check/dist && if command -v shasum >/dev/null 2>&1; then shasum -a 256 -c checksums.txt; else sha256sum -c checksums.txt; fi
+
 update-dependencies:
     cargo upgrade -i allow && cargo update
 

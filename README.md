@@ -6,7 +6,30 @@ Cake supports OpenAI-compatible Chat Completions and Responses APIs, sandboxed t
 
 ## Install
 
-Cake requires a current Rust toolchain:
+Prebuilt binaries are published on the [releases page](https://github.com/travisennis/cake/releases). Each `v*` release ships macOS archives for `amd64` and `arm64`, and a Linux archive for `amd64`, plus `checksums.txt`. The Linux binary is built on Ubuntu 22.04 and requires glibc 2.35 or newer.
+
+```bash
+version=v0.1.0
+os=$(uname -s | tr '[:upper:]' '[:lower:]')
+arch=$(uname -m)
+[ "$arch" = x86_64 ] && arch=amd64
+[ "$arch" = aarch64 ] && arch=arm64
+if [ "$os" = linux ] && [ "$arch" != amd64 ]; then
+  echo "no prebuilt Linux $arch binary; build from source" >&2
+  exit 1
+fi
+base="https://github.com/travisennis/cake/releases/download/$version"
+archive="cake_${version#v}_${os}_${arch}.tar.gz"
+curl -fsSLO "$base/$archive"
+curl -fsSLO "$base/checksums.txt"
+grep -F "  $archive" checksums.txt | shasum -a 256 -c -   # macOS
+# Linux: grep -F "  $archive" checksums.txt | sha256sum -c -
+mkdir -p "$HOME/.local/bin"
+tar -xzf "$archive"
+install -m 755 cake "$HOME/.local/bin/cake"
+```
+
+From source, with a current Rust toolchain:
 
 ```bash
 git clone https://github.com/travisennis/cake.git

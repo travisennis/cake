@@ -132,7 +132,7 @@ The vocabulary names the architecture domain that owns the change; the file or t
 
 ## Release
 
-`.github/workflows/release.yml` runs on a `v*` tag. It builds `x86_64-unknown-linux-gnu`, `x86_64-apple-darwin`, and `aarch64-apple-darwin`, smoke-tests the Linux binary with `--version` and `--help`, and publishes the raw binaries. Bump `Cargo.toml` before tagging; `cake --version` reads the crate version. `workflow_dispatch` builds the artifacts but does not publish, because the release job is tag-gated. The Linux binary targets the `ubuntu-latest` runner's glibc baseline.
+`.github/workflows/release.yml` runs on a `v*` tag. It builds `x86_64-unknown-linux-gnu` on Ubuntu 22.04 (glibc 2.35+), `x86_64-apple-darwin`, and `aarch64-apple-darwin`, smoke-tests the Linux binary with `--version` and `--help`, then packages each binary with `LICENSE` and `README.md` into `cake_<version>_<os>_<arch>.tar.gz`, writes `checksums.txt`, smoke-tests the Linux archive, and publishes the archives. Bump `Cargo.toml` before tagging; `cake --version` reads the crate version. `workflow_dispatch` builds the artifacts but does not publish, because the release job is tag-gated. The workflow asks GitHub to generate release notes; `just changelog <previous>..HEAD` prints the project's conventional-commit view. Verify a published release from the assets, not the workflow: download one archive, check it against `checksums.txt`, and run `cake --version`. `just release-check` verifies the packaging and checksums locally with the current release binary.
 
 ## Integration and pull requests
 
