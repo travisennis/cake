@@ -128,74 +128,317 @@ pub(super) struct PreparationSource {
     pub(super) image_consumption: Vec<ImageConsumption>,
 }
 
+/// Raw conversation items with the two side tables indexed by the same position.
+///
+/// History can grow only through [`Self::append`], which pushes one provenance
+/// entry and one projection slot for each item. Projections are replaced as a
+/// whole from the current item list, so the three vectors cannot desynchronize.
+#[derive(Debug)]
+struct ConversationRecords {
+    items: Vec<ConversationItem>,
+    provenance: Vec<RecordProvenance>,
+    projections: Vec<Option<ToolOutputProjection>>,
+}
+
+impl ConversationRecords {
+    fn new(initial_messages: &[(Role, String)]) -> Self {
+        let timestamp = chrono::Utc::now();
+        let items: Vec<ConversationItem> = initial_messages
+            .iter()
+            .map(|(role, content)| ConversationItem::Message {
+                role: *role,
+                content: content.clone(),
+                id: None,
+                status: None,
+                timestamp: Some(timestamp),
+                images: Vec::new(),
+            })
+            .collect();
+        let provenance = items
+            .iter()
+            .map(|_| RecordProvenance::consumed(None))
+            .collect();
+        let projections = vec![None; items.len()];
+        Self {
+            items,
+            provenance,
+            projections,
+        }
+    }
+
+    const fn history_len(&self) -> usize {
+        self.items.len()
+    }
+
+    fn items(&self) -> &[ConversationItem] {
+        &self.items
+    }
+
+    fn provenance(&self) -> &[RecordProvenance] {
+        &self.provenance
+    }
+
+    fn projections(&self) -> &[Option<ToolOutputProjection>] {
+        &self.projections
+    }
+
+    fn projection(&self, index: usize) -> Option<&ToolOutputProjection> {
+        self.projections.get(index).and_then(Option::as_ref)
+    }
+
+    fn entries(&self) -> Vec<ToolOutputEntry> {
+        tool_output::entries_for(&self.items, &self.projections)
+    }
+
+    fn append(
+        &mut self,
+        item: ConversationItem,
+        provenance: RecordProvenance,
+        projection: Option<ToolOutputProjection>,
+    ) {
+        self.items.push(item);
+        self.provenance.push(provenance);
+        self.projections.push(projection);
+    }
+
+    fn append_all(
+        &mut self,
+        records: impl IntoIterator<Item = (ConversationItem, RecordProvenance)>,
+    ) {
+        for (item, provenance) in records {
+            self.append(item, provenance, None);
+        }
+    }
+
+    fn refresh_projections(&mut self) {
+        self.projections = tool_output::project_history(&self.items);
+    }
+
+    fn replace_prompt(&mut self, prompt_len: usize, messages: &[(Role, String)]) {
+        let timestamp = chrono::Utc::now();
+        for (item, (role, content)) in self.items.iter_mut().zip(messages) {
+            *item = ConversationItem::Message {
+                role: *role,
+                content: content.clone(),
+                id: None,
+                status: None,
+                timestamp: Some(timestamp),
+                images: Vec::new(),
+            };
+        }
+        for provenance in &mut self.provenance[..prompt_len] {
+            *provenance = RecordProvenance::consumed(None);
+        }
+    }
+
+    fn mark_image_consumed(&mut self, index: usize) {
+        if let Some(provenance) = self.provenance.get_mut(index) {
+            provenance.image_consumption = ImageConsumption::Consumed;
+        }
+    }
+
+    fn drop_images(&mut self) -> usize {
+        let mut dropped = 0;
+        for (item, provenance) in self.items.iter_mut().zip(&mut self.provenance) {
+            let images = match item {
+                ConversationItem::Message { images, .. }
+                | ConversationItem::FunctionCallOutput { images, .. } => images,
+                ConversationItem::FunctionCall { .. } | ConversationItem::Reasoning { .. } => {
+                    continue;
+                },
+            };
+            if images.is_empty() {
+                continue;
+            }
+            dropped += images.len();
+            images.clear();
+            provenance.image_consumption = ImageConsumption::Consumed;
+        }
+        dropped
+    }
+}
+
+/// The active checkpoint plus per-retained-record projection and image state.
+///
+/// The retained table is built from `checkpoint.retained` and is never extended
+/// on its own, so its indices are the checkpoint's indices.
+#[derive(Debug)]
+struct ActiveCheckpoint {
+    checkpoint: CompactionData,
+    boundary: usize,
+    retained: Vec<RetainedRecordState>,
+}
+
+#[derive(Debug)]
+struct RetainedRecordState {
+    projection: Option<ToolOutputProjection>,
+    image_consumption: ImageConsumption,
+}
+
+impl ActiveCheckpoint {
+    fn new(
+        checkpoint: CompactionData,
+        boundary: usize,
+        records: &ConversationRecords,
+    ) -> anyhow::Result<Self> {
+        checkpoint.validate_structure()?;
+        anyhow::ensure!(
+            boundary <= records.history_len(),
+            "checkpoint boundary {boundary} exceeds the {} raw records",
+            records.history_len()
+        );
+        let mut raw: HashMap<(&str, Option<i64>, [u8; 32]), &ToolOutputProjection> = HashMap::new();
+        for (item, projection) in records.items().iter().zip(records.projections()) {
+            let ConversationItem::FunctionCallOutput {
+                call_id, timestamp, ..
+            } = item
+            else {
+                continue;
+            };
+            let Some(projection) = projection else {
+                continue;
+            };
+            raw.insert(
+                (
+                    call_id.as_str(),
+                    timestamp.as_ref().map(chrono::DateTime::timestamp_millis),
+                    projection.output_digest,
+                ),
+                projection,
+            );
+        }
+        let retained = checkpoint
+            .retained
+            .iter()
+            .map(|record| {
+                let projection = match &record.record {
+                    RetainedConversationRecord::FunctionCallOutput(data) => {
+                        let digest = tool_output::output_digest(
+                            &data.call_id,
+                            data.timestamp.as_ref(),
+                            &data.output,
+                        );
+                        raw.get(&(
+                            data.call_id.as_str(),
+                            data.timestamp
+                                .as_ref()
+                                .map(chrono::DateTime::timestamp_millis),
+                            digest,
+                        ))
+                        .map(|projection| (*projection).clone())
+                    },
+                    RetainedConversationRecord::Message(_)
+                    | RetainedConversationRecord::Reasoning(_)
+                    | RetainedConversationRecord::FunctionCall(_) => None,
+                };
+                RetainedRecordState {
+                    projection,
+                    image_consumption: retained_image_consumption(record),
+                }
+            })
+            .collect();
+        Ok(Self {
+            checkpoint,
+            boundary,
+            retained,
+        })
+    }
+
+    const fn checkpoint(&self) -> &CompactionData {
+        &self.checkpoint
+    }
+
+    const fn boundary(&self) -> usize {
+        self.boundary
+    }
+
+    const fn retained_len(&self) -> usize {
+        self.checkpoint.retained.len()
+    }
+
+    fn retained_records(&self) -> &[RetainedRecord] {
+        &self.checkpoint.retained
+    }
+
+    fn retained_source(&self, index: usize) -> Option<(RetainedRecord, ImageConsumption)> {
+        let record = self.checkpoint.retained.get(index)?;
+        let state = self.retained.get(index)?;
+        Some((record.clone(), state.image_consumption))
+    }
+
+    fn projection(&self, index: usize) -> Option<&ToolOutputProjection> {
+        self.retained
+            .get(index)
+            .and_then(|state| state.projection.as_ref())
+    }
+
+    fn mark_image_consumed(&mut self, index: usize) {
+        if let Some(state) = self.retained.get_mut(index) {
+            state.image_consumption = ImageConsumption::Consumed;
+        }
+        if let Some(record) = self.checkpoint.retained.get_mut(index)
+            && record.pin == Some(PinReason::UnconsumedImage)
+        {
+            record.pin = None;
+        }
+    }
+
+    fn drop_images(&mut self) -> usize {
+        let mut dropped = 0;
+        for (record, state) in self.checkpoint.retained.iter_mut().zip(&mut self.retained) {
+            let images = match &mut record.record {
+                RetainedConversationRecord::Message(data) => &mut data.images,
+                RetainedConversationRecord::FunctionCallOutput(data) => &mut data.images,
+                RetainedConversationRecord::Reasoning(_)
+                | RetainedConversationRecord::FunctionCall(_) => continue,
+            };
+            if images.is_empty() {
+                continue;
+            }
+            dropped += images.len();
+            images.clear();
+            state.image_consumption = ImageConsumption::Consumed;
+            if record.pin == Some(PinReason::UnconsumedImage) {
+                record.pin = None;
+            }
+        }
+        dropped
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct ConversationState {
-    history: Vec<ConversationItem>,
-    /// Provenance aligned one-to-one with `history` by raw index.
-    provenance: Vec<RecordProvenance>,
+    /// Raw history plus its two same-index side tables, appended only together.
+    records: ConversationRecords,
     /// Repair outputs synthesized by [`Self::with_restored_context`] that have
     /// not yet been streamed and persisted.
     pending_repairs: Vec<ConversationItem>,
     /// The validated checkpoint that replaces retired history in requests.
-    checkpoint: Option<CompactionData>,
-    /// Image-consumption evidence aligned with `checkpoint.retained`.
-    ///
-    /// Activation seeds this from the checkpoint's pins; later accepted
-    /// requests and image recovery update it without rewriting the checkpoint.
-    retained_image_consumption: Vec<ImageConsumption>,
-    /// Raw-history index of the active checkpoint's positional boundary:
-    /// `history[..checkpoint_boundary]` is represented by `checkpoint`.
-    checkpoint_boundary: usize,
-    /// Cached request summaries aligned one-to-one with `history`.
-    ///
-    /// An entry exists only for a phase-one output that was text-only when the
-    /// record was created. Later image recovery cannot make a result projected
-    /// that resume would leave inline.
-    projections: Vec<Option<ToolOutputProjection>>,
+    checkpoint: Option<ActiveCheckpoint>,
     /// Full-text bytes counted against the session's retained-output budget.
     /// Restored from canonical history and extended only when an oversized
     /// result is admitted at its full size.
     retained_tool_output_bytes: usize,
-    /// Cached request summaries aligned with `checkpoint.retained`.
-    retained_projections: Vec<Option<ToolOutputProjection>>,
 }
 
 impl ConversationState {
     pub(super) fn new(initial_messages: &[(Role, String)]) -> Self {
-        let timestamp = chrono::Utc::now();
         Self {
-            history: initial_messages
-                .iter()
-                .map(|(role, content)| ConversationItem::Message {
-                    role: *role,
-                    content: content.clone(),
-                    id: None,
-                    status: None,
-                    timestamp: Some(timestamp),
-                    images: Vec::new(),
-                })
-                .collect(),
-            provenance: initial_messages
-                .iter()
-                .map(|_| RecordProvenance::consumed(None))
-                .collect(),
+            records: ConversationRecords::new(initial_messages),
             pending_repairs: Vec::new(),
             checkpoint: None,
-            retained_image_consumption: Vec::new(),
-            checkpoint_boundary: 0,
-            projections: vec![None; initial_messages.len()],
             retained_tool_output_bytes: 0,
-            retained_projections: Vec::new(),
         }
     }
 
     pub(super) fn history(&self) -> &[ConversationItem] {
-        &self.history
+        self.records.items()
     }
 
     /// The leading System and Developer messages that form the prompt prefix.
     pub(super) fn leading_prompt_messages(&self) -> Vec<(Role, String)> {
-        self.history
+        self.records
+            .items()
             .iter()
             .take_while(|item| {
                 matches!(
@@ -215,7 +458,8 @@ impl ConversationState {
 
     /// Number of leading Developer messages in the prompt prefix.
     pub(super) fn leading_developer_count(&self) -> usize {
-        self.history
+        self.records
+            .items()
             .iter()
             .take_while(|item| {
                 matches!(
@@ -244,7 +488,7 @@ impl ConversationState {
         &mut self,
         messages: &[(Role, String)],
     ) -> anyhow::Result<()> {
-        let prompt_len = prompt_context_prefix_len(&self.history);
+        let prompt_len = prompt_context_prefix_len(self.records.items());
         anyhow::ensure!(
             prompt_len == messages.len(),
             "replacement prompt has {} messages but the current prefix has {prompt_len}",
@@ -262,21 +506,7 @@ impl ConversationState {
                 .all(|(role, _)| matches!(role, Role::System | Role::Developer)),
             "replacement prompt may contain only system and developer messages"
         );
-        let timestamp = chrono::Utc::now();
-        for (item, (role, content)) in self.history.iter_mut().zip(messages) {
-            *item = ConversationItem::Message {
-                role: *role,
-                content: content.clone(),
-                id: None,
-                status: None,
-                timestamp: Some(timestamp),
-                images: Vec::new(),
-            };
-        }
-        for provenance in &mut self.provenance[..prompt_len] {
-            *provenance = RecordProvenance::consumed(None);
-        }
-        self.assert_provenance_aligned();
+        self.records.replace_prompt(prompt_len, messages);
         Ok(())
     }
 
@@ -319,12 +549,12 @@ impl ConversationState {
 
     fn base_request_context(&self) -> Cow<'_, [ConversationItem]> {
         self.checkpoint.as_ref().map_or_else(
-            || Cow::Borrowed(self.history.as_slice()),
+            || Cow::Borrowed(self.records.items()),
             |checkpoint| {
                 Cow::Owned(project_context(
-                    &self.history,
-                    Some(checkpoint),
-                    self.checkpoint_boundary,
+                    self.records.items(),
+                    Some(checkpoint.checkpoint()),
+                    checkpoint.boundary(),
                 ))
             },
         )
@@ -334,16 +564,16 @@ impl ConversationState {
         match source_ref {
             SourceRef::Prompt | SourceRef::Summary => None,
             SourceRef::Retained(index) => self
-                .retained_projections
-                .get(index)
-                .and_then(Option::as_ref),
-            SourceRef::Raw(index) => self.projections.get(index).and_then(Option::as_ref),
+                .checkpoint
+                .as_ref()
+                .and_then(|checkpoint| checkpoint.projection(index)),
+            SourceRef::Raw(index) => self.records.projection(index),
         }
     }
 
     /// The canonical oversized tool outputs in this session's retrieval index.
     pub(super) fn tool_output_entries(&self) -> Vec<ToolOutputEntry> {
-        tool_output::entries_for(&self.history, &self.projections)
+        self.records.entries()
     }
 
     /// Source refs aligned with [`Self::request_context`].
@@ -387,7 +617,7 @@ impl ConversationState {
         Ok(PreparationSource {
             records,
             projections,
-            prompt_prefix_len: prompt_context_prefix_len(&self.history),
+            prompt_prefix_len: prompt_context_prefix_len(self.records.items()),
             current_user_input: Some(current_user_input),
             invocation_pins,
             image_consumption,
@@ -401,68 +631,17 @@ impl ConversationState {
     /// protected copies are the checkpoint's retained records. The serialized
     /// ceiling belongs to the externalized write, not this hydrated copy.
     pub(super) fn activate_checkpoint(&mut self, checkpoint: CompactionData) -> anyhow::Result<()> {
-        checkpoint.validate_structure()?;
-        let retained_projections = self.retained_projections_for(&checkpoint);
-        self.retained_image_consumption = checkpoint_image_consumption(&checkpoint);
-        self.checkpoint_boundary = self.history.len();
-        self.checkpoint = Some(checkpoint);
-        self.retained_projections = retained_projections;
-        self.assert_provenance_aligned();
-        Ok(())
+        self.install_checkpoint(checkpoint, self.records.history_len())
     }
 
-    /// Carry one raw projection into every retained copy of the same output.
-    ///
-    /// A checkpoint retains canonical records, which may still carry images
-    /// that an in-memory image recovery dropped. Reusing the cached raw
-    /// projection keeps eligibility and preview bytes identical across the
-    /// activation, a later resume, and a fork.
-    fn retained_projections_for(
-        &self,
-        checkpoint: &CompactionData,
-    ) -> Vec<Option<ToolOutputProjection>> {
-        let mut raw: HashMap<(&str, Option<i64>, [u8; 32]), &ToolOutputProjection> = HashMap::new();
-        for (item, projection) in self.history.iter().zip(&self.projections) {
-            let ConversationItem::FunctionCallOutput {
-                call_id, timestamp, ..
-            } = item
-            else {
-                continue;
-            };
-            let Some(projection) = projection else {
-                continue;
-            };
-            raw.insert(
-                (
-                    call_id.as_str(),
-                    timestamp.as_ref().map(chrono::DateTime::timestamp_millis),
-                    projection.output_digest,
-                ),
-                projection,
-            );
-        }
-        checkpoint
-            .retained
-            .iter()
-            .map(|record| {
-                let RetainedConversationRecord::FunctionCallOutput(data) = &record.record else {
-                    return None;
-                };
-                let digest = tool_output::output_digest(
-                    &data.call_id,
-                    data.timestamp.as_ref(),
-                    &data.output,
-                );
-                raw.get(&(
-                    data.call_id.as_str(),
-                    data.timestamp
-                        .as_ref()
-                        .map(chrono::DateTime::timestamp_millis),
-                    digest,
-                ))
-                .map(|projection| (*projection).clone())
-            })
-            .collect()
+    fn install_checkpoint(
+        &mut self,
+        checkpoint: CompactionData,
+        boundary: usize,
+    ) -> anyhow::Result<()> {
+        let checkpoint = ActiveCheckpoint::new(checkpoint, boundary, &self.records)?;
+        self.checkpoint = Some(checkpoint);
+        Ok(())
     }
 
     /// Mark every source record whose images reached an accepted main request.
@@ -473,22 +652,10 @@ impl ConversationState {
         for source_ref in refs {
             match *source_ref {
                 SourceRef::Prompt | SourceRef::Summary => {},
-                SourceRef::Raw(raw_index) => {
-                    if let Some(provenance) = self.provenance.get_mut(raw_index) {
-                        provenance.image_consumption = ImageConsumption::Consumed;
-                    }
-                },
+                SourceRef::Raw(raw_index) => self.records.mark_image_consumed(raw_index),
                 SourceRef::Retained(index) => {
-                    if let Some(consumption) = self.retained_image_consumption.get_mut(index) {
-                        *consumption = ImageConsumption::Consumed;
-                    }
-                    if let Some(record) = self
-                        .checkpoint
-                        .as_mut()
-                        .and_then(|checkpoint| checkpoint.retained.get_mut(index))
-                        && record.pin == Some(PinReason::UnconsumedImage)
-                    {
-                        record.pin = None;
+                    if let Some(checkpoint) = self.checkpoint.as_mut() {
+                        checkpoint.mark_image_consumed(index);
                     }
                 },
             }
@@ -500,21 +667,23 @@ impl ConversationState {
         current_user_raw: usize,
         invocation_start: usize,
     ) -> anyhow::Result<()> {
+        let items = self.records.items();
+        let provenance = self.records.provenance();
         anyhow::ensure!(
-            current_user_raw < self.history.len(),
+            current_user_raw < items.len(),
             "current user index {current_user_raw} exceeds the {} raw records",
-            self.history.len()
+            items.len()
         );
         anyhow::ensure!(
             invocation_start <= current_user_raw,
             "invocation start {invocation_start} is after current user index {current_user_raw}"
         );
         anyhow::ensure!(
-            item_role(&self.history[current_user_raw]) == Some(Role::User),
+            item_role(&items[current_user_raw]) == Some(Role::User),
             "current user index {current_user_raw} is not a user message"
         );
         anyhow::ensure!(
-            self.provenance[current_user_raw].origin != Some(MessageOrigin::Synthetic),
+            provenance[current_user_raw].origin != Some(MessageOrigin::Synthetic),
             "current user index {current_user_raw} is synthetic input"
         );
         Ok(())
@@ -541,8 +710,8 @@ impl ConversationState {
             let (record, consumption) = match *source_ref {
                 SourceRef::Prompt => (
                     retained_record_from_source(
-                        &self.history[source_index],
-                        &self.provenance[source_index],
+                        &self.records.items()[source_index],
+                        &self.records.provenance()[source_index],
                     ),
                     ImageConsumption::Consumed,
                 ),
@@ -551,7 +720,7 @@ impl ConversationState {
                         anyhow::anyhow!("summary source has no active checkpoint")
                     })?;
                     (
-                        historical_summary_record(checkpoint),
+                        historical_summary_record(checkpoint.checkpoint()),
                         ImageConsumption::Consumed,
                     )
                 },
@@ -559,25 +728,19 @@ impl ConversationState {
                     let checkpoint = self.checkpoint.as_ref().ok_or_else(|| {
                         anyhow::anyhow!("retained source has no active checkpoint")
                     })?;
-                    let record = checkpoint.retained.get(index).cloned().ok_or_else(|| {
+                    checkpoint.retained_source(index).ok_or_else(|| {
                         anyhow::anyhow!(
                             "retained source index {index} exceeds the {} checkpoint records",
-                            checkpoint.retained.len()
+                            checkpoint.retained_len()
                         )
-                    })?;
-                    let consumption = self
-                        .retained_image_consumption
-                        .get(index)
-                        .copied()
-                        .unwrap_or_else(|| retained_image_consumption(&record));
-                    (record, consumption)
+                    })?
                 },
                 SourceRef::Raw(raw_index) => (
                     retained_record_from_source(
-                        &self.history[raw_index],
-                        &self.provenance[raw_index],
+                        &self.records.items()[raw_index],
+                        &self.records.provenance()[raw_index],
                     ),
-                    self.provenance[raw_index].image_consumption,
+                    self.records.provenance()[raw_index].image_consumption,
                 ),
             };
             let projection = project_tool_outputs
@@ -593,18 +756,16 @@ impl ConversationState {
 
     /// Projection-order source refs shared by preparation and requests.
     fn project_source_refs(&self) -> Vec<SourceRef> {
-        let prompt_len = prompt_context_prefix_len(&self.history);
+        let prompt_len = prompt_context_prefix_len(self.records.items());
         let mut source_refs = vec![SourceRef::Prompt; prompt_len];
         if let Some(checkpoint) = self.checkpoint.as_ref() {
             source_refs.push(SourceRef::Summary);
-            source_refs.extend((0..checkpoint.retained.len()).map(SourceRef::Retained));
+            source_refs.extend((0..checkpoint.retained_len()).map(SourceRef::Retained));
         }
-        let raw_start = if self.checkpoint.is_some() {
-            self.checkpoint_boundary.max(prompt_len)
-        } else {
-            prompt_len
-        };
-        source_refs.extend((raw_start..self.history.len()).map(SourceRef::Raw));
+        let raw_start = self.checkpoint.as_ref().map_or(prompt_len, |checkpoint| {
+            checkpoint.boundary().max(prompt_len)
+        });
+        source_refs.extend((raw_start..self.records.history_len()).map(SourceRef::Raw));
         source_refs
     }
 
@@ -614,10 +775,10 @@ impl ConversationState {
         source_refs: &[SourceRef],
     ) -> anyhow::Result<usize> {
         if let Some(checkpoint) = self.checkpoint.as_ref()
-            && current_user_raw < self.checkpoint_boundary
+            && current_user_raw < checkpoint.boundary()
         {
-            let retained_index = checkpoint
-                .retained
+            let retained_records = checkpoint.retained_records();
+            let retained_index = retained_records
                 .iter()
                 .rposition(|record| record.pin == Some(PinReason::UserInput))
                 .ok_or_else(|| {
@@ -627,7 +788,7 @@ impl ConversationState {
                     )
                 })?;
             anyhow::ensure!(
-                retained_role(&checkpoint.retained[retained_index]) == Some(Role::User),
+                retained_role(&retained_records[retained_index]) == Some(Role::User),
                 "checkpoint user_input pin at retained index {retained_index} is not a user message"
             );
             return source_refs
@@ -696,11 +857,11 @@ impl ConversationState {
         if raw_index == current_user_raw {
             return;
         }
-        let provenance = &self.provenance[raw_index];
+        let provenance = &self.records.provenance()[raw_index];
         if provenance.origin == Some(MessageOrigin::Synthetic) && raw_index >= invocation_start {
             push_pin(pins, source_index, InvocationPinKind::SyntheticInput);
         }
-        if item_role(&self.history[raw_index]) == Some(Role::Developer)
+        if item_role(&self.records.items()[raw_index]) == Some(Role::Developer)
             && provenance.source_task.as_deref() == Some(current_task_id)
         {
             push_pin(pins, source_index, InvocationPinKind::DeveloperContext);
@@ -717,7 +878,7 @@ impl ConversationState {
         let Some(record) = self
             .checkpoint
             .as_ref()
-            .and_then(|checkpoint| checkpoint.retained.get(index))
+            .and_then(|checkpoint| checkpoint.retained_records().get(index))
         else {
             return;
         };
@@ -747,13 +908,13 @@ impl ConversationState {
                 timestamp: Some(timestamp),
                 images: Vec::new(),
             };
-            self.history.push(item.clone());
-            self.projections.push(None);
-            self.provenance
-                .push(RecordProvenance::consumed(source_task.map(str::to_owned)));
+            self.records.append(
+                item.clone(),
+                RecordProvenance::consumed(source_task.map(str::to_owned)),
+                None,
+            );
             items.push(item);
         }
-        self.assert_provenance_aligned();
         items
     }
 
@@ -766,7 +927,7 @@ impl ConversationState {
     /// checkpoint would retire the call and keep its synthetic output.
     pub(super) fn with_restored_context(&mut self, seed: ContextSeed) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !self.history.is_empty(),
+            !self.records.items().is_empty(),
             "with_history requires Agent::new() to have set initial prompt messages"
         );
         anyhow::ensure!(
@@ -801,7 +962,7 @@ impl ConversationState {
             },
             None => None,
         };
-        let prompt_len = self.history.len();
+        let prompt_len = self.records.history_len();
         let first_non_prompt = messages
             .iter()
             .position(|item| {
@@ -830,27 +991,27 @@ impl ConversationState {
             .skip(first_non_prompt)
             .map(|(item, persisted)| RecordProvenance::restored(item, *persisted))
             .collect();
-        self.history
-            .extend(messages.into_iter().skip(first_non_prompt));
-        self.provenance.extend(restored_provenance);
-        self.history.extend(repairs.iter().cloned());
-        self.provenance
-            .extend(repairs.iter().map(|_| RecordProvenance::consumed(None)));
+        self.records.append_all(
+            messages
+                .into_iter()
+                .skip(first_non_prompt)
+                .zip(restored_provenance),
+        );
+        self.records.append_all(
+            repairs
+                .iter()
+                .cloned()
+                .map(|item| (item, RecordProvenance::consumed(None))),
+        );
         self.pending_repairs.extend(repairs);
+        self.records.refresh_projections();
+        self.retained_tool_output_bytes = tool_output::retained_bytes(self.records.items());
         if let (Some(checkpoint), Some(boundary)) = (checkpoint, boundary) {
-            self.retained_image_consumption = checkpoint_image_consumption(&checkpoint);
-            self.checkpoint_boundary = prompt_len + boundary.saturating_sub(first_non_prompt);
-            self.checkpoint = Some(checkpoint);
+            self.install_checkpoint(
+                checkpoint,
+                prompt_len + boundary.saturating_sub(first_non_prompt),
+            )?;
         }
-        self.projections = tool_output::project_history(&self.history);
-        self.retained_tool_output_bytes = tool_output::retained_bytes(&self.history);
-        self.retained_projections = self
-            .checkpoint
-            .as_ref()
-            .map_or_else(Vec::new, |checkpoint| {
-                self.retained_projections_for(checkpoint)
-            });
-        self.assert_provenance_aligned();
         Ok(())
     }
 
@@ -891,33 +1052,24 @@ impl ConversationState {
             timestamp: Some(chrono::Utc::now()),
             images: Vec::new(),
         };
-        self.history.push(item.clone());
-        self.projections.push(None);
-        self.provenance
-            .push(RecordProvenance::consumed(source_task.map(str::to_owned)).with_origin(origin));
-        self.assert_provenance_aligned();
+        self.records.append(
+            item.clone(),
+            RecordProvenance::consumed(source_task.map(str::to_owned)).with_origin(origin),
+            None,
+        );
         item
     }
 
-    /// Append assistant-turn items with the exact provenance captured for each.
+    /// Append assistant-turn items paired with the exact provenance captured
+    /// for each.
     ///
     /// Provider-authored items carry no cached tool-output projection; tool
     /// outputs enter through [`Self::push_tool_output`].
     pub(super) fn extend_turn_items_with_provenance(
         &mut self,
-        items: Vec<ConversationItem>,
-        provenance: Vec<RecordProvenance>,
+        items: impl IntoIterator<Item = (ConversationItem, RecordProvenance)>,
     ) {
-        assert_eq!(
-            items.len(),
-            provenance.len(),
-            "every appended turn item needs one provenance entry"
-        );
-        self.projections
-            .extend(std::iter::repeat_n(None, items.len()));
-        self.history.extend(items);
-        self.provenance.extend(provenance);
-        self.assert_provenance_aligned();
+        self.records.append_all(items);
     }
 
     /// Remove every inline image from the conversation, returning how many were
@@ -931,58 +1083,11 @@ impl ConversationState {
     /// cleared too, but the persisted checkpoint is not rewritten, so a resumed
     /// session may see the same rejected image until later recovery work.
     pub(super) fn drop_images(&mut self) -> usize {
-        let dropped = self.drop_raw_images() + self.drop_retained_images();
-        self.assert_provenance_aligned();
-        dropped
-    }
-
-    fn drop_raw_images(&mut self) -> usize {
-        let mut dropped = 0;
-        for (item, provenance) in self.history.iter_mut().zip(&mut self.provenance) {
-            let images = match item {
-                ConversationItem::Message { images, .. }
-                | ConversationItem::FunctionCallOutput { images, .. } => images,
-                ConversationItem::FunctionCall { .. } | ConversationItem::Reasoning { .. } => {
-                    continue;
-                },
-            };
-            if images.is_empty() {
-                continue;
-            }
-            dropped += images.len();
-            images.clear();
-            provenance.image_consumption = ImageConsumption::Consumed;
-        }
-        dropped
-    }
-
-    fn drop_retained_images(&mut self) -> usize {
-        let Some(checkpoint) = self.checkpoint.as_mut() else {
-            return 0;
-        };
-        let mut dropped = 0;
-        for (record, consumption) in checkpoint
-            .retained
-            .iter_mut()
-            .zip(&mut self.retained_image_consumption)
-        {
-            let images = match &mut record.record {
-                RetainedConversationRecord::Message(data) => &mut data.images,
-                RetainedConversationRecord::FunctionCallOutput(data) => &mut data.images,
-                RetainedConversationRecord::Reasoning(_)
-                | RetainedConversationRecord::FunctionCall(_) => continue,
-            };
-            if images.is_empty() {
-                continue;
-            }
-            dropped += images.len();
-            images.clear();
-            *consumption = ImageConsumption::Consumed;
-            if record.pin == Some(PinReason::UnconsumedImage) {
-                record.pin = None;
-            }
-        }
-        dropped
+        self.records.drop_images()
+            + self
+                .checkpoint
+                .as_mut()
+                .map_or(0, ActiveCheckpoint::drop_images)
     }
 
     pub(super) fn push_tool_output(
@@ -1013,10 +1118,7 @@ impl ConversationState {
         let entry = projection
             .as_ref()
             .and_then(|projection| tool_output::entry_for(&item, projection));
-        self.history.push(item.clone());
-        self.projections.push(projection);
-        self.provenance.push(provenance);
-        self.assert_provenance_aligned();
+        self.records.append(item.clone(), provenance, projection);
         (item, entry)
     }
 
@@ -1025,20 +1127,7 @@ impl ConversationState {
     /// Scoping to the current turn keeps a resumed or multi-turn history's
     /// earlier assistant messages from masking a cut-off in the current turn.
     pub(super) fn resolve_assistant_message_from(&self, start: usize) -> Option<String> {
-        resolve_assistant_message(self.history.get(start..).unwrap_or_default())
-    }
-
-    fn assert_provenance_aligned(&self) {
-        debug_assert_eq!(
-            self.provenance.len(),
-            self.history.len(),
-            "provenance must stay aligned with raw history"
-        );
-        debug_assert_eq!(
-            self.projections.len(),
-            self.history.len(),
-            "projections must stay aligned with raw history"
-        );
+        resolve_assistant_message(self.records.items().get(start..).unwrap_or_default())
     }
 }
 
@@ -1131,14 +1220,6 @@ const fn retained_role(record: &RetainedRecord) -> Option<Role> {
         | RetainedConversationRecord::FunctionCall(_)
         | RetainedConversationRecord::FunctionCallOutput(_) => None,
     }
-}
-
-fn checkpoint_image_consumption(checkpoint: &CompactionData) -> Vec<ImageConsumption> {
-    checkpoint
-        .retained
-        .iter()
-        .map(retained_image_consumption)
-        .collect()
 }
 
 fn retained_image_consumption(record: &RetainedRecord) -> ImageConsumption {

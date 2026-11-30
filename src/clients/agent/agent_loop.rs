@@ -438,7 +438,7 @@ impl Agent {
             .collect();
         self.stream_turn_items(&items, replay_eligible)?;
         self.conversation
-            .extend_turn_items_with_provenance(items, provenance);
+            .extend_turn_items_with_provenance(items.into_iter().zip(provenance));
         Ok(function_calls)
     }
 
