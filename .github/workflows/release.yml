@@ -1,6 +1,10 @@
 # Release build workflow
 # Only runs on version tags or manual dispatch
 # Includes expensive multi-platform builds (macOS = 10x minutes)
+#
+# macOS builds use the Intel image: GitHub's macOS arm64 pool is
+# capacity-constrained and cancels a job that waits 15 minutes for a runner.
+# The Intel image cross-compiles both Apple targets in one job.
 
 name: Release Build
 
@@ -28,9 +32,9 @@ jobs:
             targets: x86_64-unknown-linux-gnu
             cache_key: ubuntu-22.04-linux
           - name: macOS
-            os: macos-latest
+            os: macos-15-intel
             targets: x86_64-apple-darwin,aarch64-apple-darwin
-            cache_key: macos-universal
+            cache_key: macos-intel-universal
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7

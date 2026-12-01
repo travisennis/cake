@@ -12,15 +12,17 @@ Job `name:` values are the check names GitHub reports. `Clippy (all-features)` c
 
 Cake's sandbox is platform-specific, so the runner label decides which enforcement path CI actually executes.
 
-`Format`, `Clippy (all-features)`, `Complexity`, `Docs`, and `Build` run on `macos-latest`, so the Seatbelt path in `src/clients/tools/sandbox/` is the one compiled and linked there. `sandbox-exec` behavior and profile handling vary across macOS releases, so a `macos-latest` migration to a new image family can change sandbox behavior with no change to Cake. When investigating a sandbox failure, check whether the runner image moved before looking for a regression; use the `debugging-cake-sandbox` skill.
+`Clippy (all-features)`, `Complexity`, `Docs`, and `Build` run on `macos-15-intel`, so the Seatbelt path in `src/clients/tools/sandbox/` is the one compiled and linked there. `sandbox-exec` behavior and profile handling vary across macOS releases, so a macOS image change can alter sandbox behavior with no change to Cake. When investigating a sandbox failure, check whether the runner image moved before looking for a regression; use the `debugging-cake-sandbox` skill.
 
-The Linux side runs `cargo check --all-features` (`Linux Check`) and the no-compile `Static Checks` job on `ubuntu-latest`. `Linux Check` compiles the Landlock path but does not execute it, so verify Landlock behavior by hand on Linux when a change touches that path. `Static Checks` runs the layer, Rust-toolchain-pin, and comment gates.
+These jobs deliberately target the Intel image. GitHub's macOS arm64 pool is capacity-constrained; `macos-latest` is a macOS 26 arm64 image, and a job that cannot acquire an arm64 runner within 15 minutes is cancelled with `The job was not acquired by Runner of type hosted even after multiple attempts`. The Intel image has a separate pool and cross-compiles both Apple targets, so the same job still covers `x86_64-apple-darwin` and `aarch64-apple-darwin`. Do not change these labels back to `macos-latest` without checking capacity.
+
+`Format` is platform-neutral and runs on `ubuntu-latest`; it neither compiles nor executes platform-specific code. The Linux side also runs `cargo check --all-features` (`Linux Check`) and the no-compile `Static Checks` job on `ubuntu-latest`. `Linux Check` compiles the Landlock path but does not execute it, so verify Landlock behavior by hand on Linux when a change touches that path. `Static Checks` runs the layer, Rust-toolchain-pin, and comment gates.
 
 ## Release runners are a compatibility decision
 
-`.github/workflows/release.yml` builds published artifacts. The Linux artifact is built on `ubuntu-latest`, which determines the glibc version the released binary links against and therefore the oldest Linux distribution that can run it.
+`.github/workflows/release.yml` builds published artifacts. The Linux artifact is built on `ubuntu-22.04`, which determines the glibc version the released binary links against and therefore the oldest Linux distribution that can run it.
 
-Changing that label is a compatibility change to a published artifact, not runner maintenance. Decide the intended glibc floor first and record it; do not adjust the release matrix as part of a mechanical runner-label pass. The macOS release targets are cross-compiled from one runner and are less sensitive, but the same rule applies to dropping or adding a target.
+Changing that label is a compatibility change to a published artifact, not runner maintenance. Decide the intended glibc floor first and record it; do not adjust the release matrix as part of a mechanical runner-label pass. The macOS release targets build in one `macos-15-intel` job, which cross-compiles `x86_64-apple-darwin` and `aarch64-apple-darwin`; the Intel pool avoids the arm64 queue. The same rule applies to dropping or adding a target.
 
 ## Validation
 

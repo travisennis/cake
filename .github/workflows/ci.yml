@@ -2,7 +2,8 @@
 #
 # macOS is the primary development and validation platform for cake. Linux is
 # currently an aspirational compatibility target, so CI keeps Linux at compile
-# level and runs the remaining checks on macOS.
+# level. macOS compilation runs on an Intel image because GitHub's arm64 macOS
+# pool is capacity-constrained; `Format` is platform-neutral and stays on Linux.
 
 name: CI
 
@@ -73,7 +74,7 @@ jobs:
   fmt:
     name: Format
     needs: linux-check
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -85,7 +86,7 @@ jobs:
   clippy:
     name: Clippy (all-features)
     needs: linux-check
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -115,7 +116,7 @@ jobs:
   complexity:
     name: Complexity
     needs: linux-check
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -130,7 +131,7 @@ jobs:
   docs:
     name: Docs
     needs: linux-check
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
       - name: Check domain glossary anchors
@@ -152,7 +153,7 @@ jobs:
   build:
     name: Build
     needs: linux-check
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
