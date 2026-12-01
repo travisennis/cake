@@ -16,7 +16,7 @@ use crate::clients::agent_runner::AgentRunner;
 use crate::clients::agent_state::{ConversationState, SourceRef, accumulate_usage};
 use crate::clients::backend::{Backend, ToolChoice};
 use crate::clients::compaction::MeasuredInput;
-use crate::clients::mcp::{LazyMcpRuntime, McpClient, McpServer, McpTool};
+use crate::clients::mcp::{LazyMcpRuntime, McpClient, McpServer, McpTool, McpToolState};
 use crate::clients::tool_output::{READ_TOOL_OUTPUT_NAME, ToolOutputStore};
 use crate::clients::tools::{
     SKILL_SEARCH_NAME, SandboxPolicy, SkillSearchEntry, TOOL_SEARCH_NAME, ToolContext,
@@ -238,14 +238,6 @@ struct AgentTelemetry {
     writer: Arc<SharedSessionTelemetryWriter>,
 }
 
-/// One MCP tool kept out of the registry until `ToolSearch` selects it.
-#[derive(Clone)]
-struct DeferredMcpTool {
-    server: String,
-    tool: McpTool,
-    client: Arc<McpClient>,
-}
-
 /// Orchestrates conversation loops, tool execution, and API communication.
 ///
 /// The `Agent` manages the conversation history, executes tool calls from the
@@ -267,21 +259,15 @@ pub struct Agent {
     /// Optional exact-name selection applied to tools added after the initial
     /// registry is filtered.
     enabled_tool_names: Option<Vec<String>>,
-    /// MCP tools that are searchable but not registered yet.
-    deferred_mcp_tools: Vec<DeferredMcpTool>,
-    /// Connected MCP servers and their latest advertised tool snapshots.
+    /// MCP servers and their latest advertised tool snapshots.
     mcp_servers: Vec<McpServer>,
     /// Deferred MCP servers that connect on the first search or restored call.
     lazy_mcp: Option<Arc<LazyMcpRuntime>>,
-    /// Restored MCP tool names waiting for their lazy server to connect.
-    pending_restored_mcp_tools: Vec<String>,
     /// Last tool-change generation observed for each connected server.
     mcp_tool_generations: HashMap<String, u64>,
-    /// Registered names selected by `ToolSearch` during the current tool batch.
-    pending_tool_activations: Arc<Mutex<Vec<String>>>,
-    /// Deferred tools already added to the registry. Shared with `ToolSearch`
-    /// so a later search can distinguish active tools from new matches.
-    active_mcp_tools: Arc<Mutex<HashSet<String>>>,
+    /// Deferred tool catalog and its single activation latch, shared with
+    /// `ToolSearch`.
+    mcp_tools: Arc<Mutex<McpToolState>>,
     /// Whether this agent installed the `ToolSearch` entry.
     tool_search_installed: bool,
     /// Whether this agent installed the `SkillSearch` entry.
@@ -403,13 +389,10 @@ impl Agent {
             scoped_agents_loaded: HashSet::new(),
             tools,
             enabled_tool_names: None,
-            deferred_mcp_tools: Vec::new(),
             mcp_servers: Vec::new(),
             lazy_mcp: None,
-            pending_restored_mcp_tools: Vec::new(),
             mcp_tool_generations: HashMap::new(),
-            pending_tool_activations: Arc::new(Mutex::new(Vec::new())),
-            active_mcp_tools: Arc::new(Mutex::new(HashSet::new())),
+            mcp_tools: Arc::new(Mutex::new(McpToolState::default())),
             tool_search_installed: false,
             skill_search_installed: false,
             tool_context,
@@ -639,11 +622,10 @@ impl Agent {
                         );
                     },
                     crate::config::mcp::McpExposure::Deferred => {
-                        self.deferred_mcp_tools.push(DeferredMcpTool {
-                            server: server_name.clone(),
-                            tool: tool.clone(),
-                            client: Arc::clone(&client),
-                        });
+                        self.mcp_tools
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .upsert(&server_name, tool, Arc::clone(&client));
                     },
                     crate::config::mcp::McpExposure::Hidden => {},
                 }
@@ -697,8 +679,26 @@ impl Agent {
             self.tools.remove_by_name(TOOL_SEARCH_NAME);
             self.tool_search_installed = false;
         }
+        let (catalog_is_empty, entries) = {
+            let state = self
+                .mcp_tools
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entries: Vec<ToolSearchEntry> = state
+                .catalog()
+                .iter()
+                .filter(|entry| self.mcp_tool_enabled(&entry.tool.registered_name))
+                .map(|entry| ToolSearchEntry {
+                    server: entry.server.clone(),
+                    registered_name: entry.tool.registered_name.clone(),
+                    description: entry.tool.description.clone(),
+                    input_schema: entry.tool.input_schema.clone(),
+                })
+                .collect();
+            (state.is_empty(), entries)
+        };
         let has_lazy = self.lazy_mcp.as_ref().is_some_and(|lazy| !lazy.is_empty());
-        if self.deferred_mcp_tools.is_empty() && !has_lazy {
+        if catalog_is_empty && !has_lazy {
             return;
         }
         if !tool_search_enabled(self.enabled_tool_names.as_deref()) {
@@ -714,25 +714,15 @@ impl Agent {
             self.register_deferred_tools_direct();
             return;
         }
-        let entries: Vec<ToolSearchEntry> = self
-            .deferred_mcp_tools
-            .iter()
-            .filter(|deferred| self.mcp_tool_enabled(&deferred.tool.registered_name))
-            .map(|deferred| ToolSearchEntry {
-                server: deferred.server.clone(),
-                registered_name: deferred.tool.registered_name.clone(),
-                description: deferred.tool.description.clone(),
-                input_schema: deferred.tool.input_schema.clone(),
-            })
-            .collect();
         if entries.is_empty() && !has_lazy {
             return;
         }
-        self.tools.push_entry(tool_search_entry(
-            Arc::new(ToolSearchCatalog::new(entries, self.lazy_mcp.clone())),
-            Arc::clone(&self.pending_tool_activations),
-            Arc::clone(&self.active_mcp_tools),
-        ));
+        self.tools
+            .push_entry(tool_search_entry(Arc::new(ToolSearchCatalog::new(
+                entries,
+                self.lazy_mcp.clone(),
+                Arc::clone(&self.mcp_tools),
+            ))));
         self.tool_search_installed = true;
     }
 
@@ -748,7 +738,12 @@ impl Agent {
     /// names already in the registry are skipped.
     fn register_deferred_tools_direct(&mut self) {
         let supports_images = self.config.model_config.supports_images;
-        let deferred = self.deferred_mcp_tools.clone();
+        let deferred = self
+            .mcp_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .catalog()
+            .to_vec();
         for deferred in deferred {
             if !self.mcp_tool_enabled(&deferred.tool.registered_name) {
                 continue;
@@ -865,13 +860,10 @@ impl Agent {
     /// Remove one tool from every model-visible surface.
     fn remove_mcp_tool(&mut self, server: &str, tool: &McpTool) {
         self.tools.remove_by_name(&tool.registered_name);
-        self.active_mcp_tools
+        self.mcp_tools
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&tool.registered_name);
-        self.deferred_mcp_tools.retain(|deferred| {
-            deferred.server != server || deferred.tool.registered_name != tool.registered_name
-        });
+            .remove(server, &tool.registered_name);
     }
 
     /// Apply one added or changed tool according to the server's exposure.
@@ -905,40 +897,34 @@ impl Agent {
     /// registry entry.
     fn reconcile_deferred_mcp_tool(&mut self, server: &McpServer, tool: &McpTool, enabled: bool) {
         let active = self
-            .active_mcp_tools
+            .mcp_tools
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&tool.registered_name);
-        self.deferred_mcp_tools.retain(|deferred| {
-            deferred.server != server.name || deferred.tool.registered_name != tool.registered_name
-        });
+            .is_active(&tool.registered_name);
         if !enabled {
-            if active {
-                self.remove_mcp_tool(&server.name, tool);
-            }
-            return;
-        }
-        self.deferred_mcp_tools.push(DeferredMcpTool {
-            server: server.name.clone(),
-            tool: tool.clone(),
-            client: Arc::clone(&server.client),
-        });
-        if active {
-            self.active_mcp_tools
+            self.tools.remove_by_name(&tool.registered_name);
+            self.mcp_tools
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&tool.registered_name);
+                .remove(&server.name, &tool.registered_name);
+            return;
+        }
+        self.mcp_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .upsert(&server.name, tool, Arc::clone(&server.client));
+        if active {
             self.tools.remove_by_name(&tool.registered_name);
-            if self.register_mcp_tool(
+            if !self.register_mcp_tool(
                 &server.name,
                 tool,
                 Arc::clone(&server.client),
                 self.config.model_config.supports_images,
             ) {
-                self.active_mcp_tools
+                self.mcp_tools
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(tool.registered_name.clone());
+                    .deactivate(&tool.registered_name);
             }
         } else if self.tools.has(&tool.registered_name) {
             self.tools.remove_by_name(&tool.registered_name);
@@ -985,17 +971,19 @@ impl Agent {
             return;
         }
         if self.tools.has(&name) {
-            self.active_mcp_tools
+            self.mcp_tools
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(name);
+                .activate(&name);
             return;
         }
-        if self
-            .deferred_mcp_tools
-            .iter()
-            .any(|deferred| deferred.tool.registered_name == name)
-        {
+        let cataloged = self
+            .mcp_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&name)
+            .is_some();
+        if cataloged {
             _ = self.activate_restored_mcp_tool(&name);
             return;
         }
@@ -1004,7 +992,10 @@ impl Agent {
             .as_ref()
             .is_some_and(|lazy| lazy.owns_tool(&name))
         {
-            self.pending_restored_mcp_tools.push(name);
+            self.mcp_tools
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .queue_restore(name);
             return;
         }
         tracing::debug!(
@@ -1018,9 +1009,10 @@ impl Agent {
             return false;
         }
         let Some(deferred) = self
-            .deferred_mcp_tools
-            .iter()
-            .find(|deferred| deferred.tool.registered_name == name)
+            .mcp_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name)
             .cloned()
         else {
             return false;
@@ -1033,25 +1025,27 @@ impl Agent {
         ) {
             return false;
         }
-        self.active_mcp_tools
+        self.mcp_tools
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(name.to_string());
-        true
+            .activate(name)
     }
 
     /// Connect the lazy servers that own restored active tools, then register
     /// those tools before the first provider request.
     pub(super) async fn restore_pending_mcp_tools(&mut self) {
-        if self.pending_restored_mcp_tools.is_empty() {
+        let pending = self
+            .mcp_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_restored();
+        if pending.is_empty() {
             return;
         }
         if let Some(lazy) = self.lazy_mcp.clone() {
-            lazy.connect_for_tools(&self.pending_restored_mcp_tools)
-                .await;
+            lazy.connect_for_tools(&pending).await;
             self.sync_lazy_mcp_servers();
         }
-        let pending = std::mem::take(&mut self.pending_restored_mcp_tools);
         for name in pending {
             if self.activate_restored_mcp_tool(&name) {
                 tracing::info!(target: "cake", "Restored MCP tool '{name}'");
@@ -1082,13 +1076,11 @@ impl Agent {
     /// A successful batch is appended to the session so resume can restore it.
     fn activate_pending_mcp_tools(&mut self) -> anyhow::Result<()> {
         self.sync_lazy_mcp_servers();
-        let selected = {
-            let mut pending = self
-                .pending_tool_activations
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::take(&mut *pending)
-        };
+        let selected = self
+            .mcp_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_activations();
         if selected.is_empty() {
             return Ok(());
         }
@@ -1099,17 +1091,18 @@ impl Agent {
                 continue;
             }
             let already_active = self
-                .active_mcp_tools
+                .mcp_tools
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(&name);
+                .is_active(&name);
             if already_active {
                 continue;
             }
             let Some(deferred) = self
-                .deferred_mcp_tools
-                .iter()
-                .find(|deferred| deferred.tool.registered_name == name)
+                .mcp_tools
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&name)
                 .cloned()
             else {
                 continue;
@@ -1122,10 +1115,10 @@ impl Agent {
             ) {
                 continue;
             }
-            self.active_mcp_tools
+            self.mcp_tools
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(name.clone());
+                .activate(&name);
             activated.push(name);
         }
         if activated.is_empty() {
@@ -1145,6 +1138,10 @@ impl Agent {
     /// leaves the registry unchanged; an empty selection removes every tool.
     pub fn with_enabled_tools(mut self, enabled_tools: Option<&[String]>) -> Self {
         self.enabled_tool_names = enabled_tools.map(<[String]>::to_vec);
+        self.mcp_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .deactivate_disallowed(enabled_tools);
         if let Some(enabled_tools) = enabled_tools {
             self.tools.retain_enabled_tools(enabled_tools);
         }

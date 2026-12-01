@@ -1,35 +1,122 @@
 //! On-demand connections for deferred MCP servers.
 //!
 //! A deferred server is configured but not started until `ToolSearch` needs
-//! its catalog. Each server's first connection is memoized, so concurrent
-//! searches share one process and a failed start is not retried within the
-//! run.
+//! its catalog. Each server has one connection state: a first connection is
+//! shared by concurrent searches, a connected server can be refreshed, and a
+//! failed start is terminal for the run.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
-use tokio::sync::OnceCell;
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::clients::mcp::{McpServer, connect_server};
 use crate::concurrency::MAX_CONCURRENT_AGENT_OPERATIONS;
 use crate::config::mcp::{McpServerConfig, registered_server_prefix};
 
-type Connection = OnceCell<Result<McpServer, String>>;
+/// One deferred server's connection lifecycle.
+#[derive(Clone)]
+pub enum McpConnectionState {
+    /// The server has never been started.
+    Unconnected,
+    /// A connection is in flight. A cancelled attempt leaves this state, and
+    /// the next caller retries instead of waiting forever.
+    Connecting,
+    /// The server is connected and can be refreshed by a tool-list change.
+    Connected(Arc<McpServer>),
+    /// The first connection attempt failed; this is terminal for the run.
+    Failed(String),
+}
 
-/// Deferred MCP servers and their memoized connections.
+impl McpConnectionState {
+    const fn is_settled(&self) -> bool {
+        matches!(self, Self::Connected(_) | Self::Failed(_))
+    }
+}
+
+impl std::fmt::Debug for McpConnectionState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unconnected => formatter.write_str("Unconnected"),
+            Self::Connecting => formatter.write_str("Connecting"),
+            Self::Connected(server) => formatter.debug_tuple("Connected").field(server).finish(),
+            Self::Failed(error) => formatter.debug_tuple("Failed").field(error).finish(),
+        }
+    }
+}
+
+struct McpConnection {
+    state: Mutex<McpConnectionState>,
+    gate: AsyncMutex<()>,
+}
+
+impl McpConnection {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(McpConnectionState::Unconnected),
+            gate: AsyncMutex::new(()),
+        }
+    }
+
+    fn state(&self) -> McpConnectionState {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_state(&self, state: McpConnectionState) {
+        *self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
+    }
+
+    fn update(&self, server: McpServer) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(&*state, McpConnectionState::Connected(_)) {
+            *state = McpConnectionState::Connected(Arc::new(server));
+        }
+    }
+
+    async fn ensure(&self, config: &McpServerConfig, cwd: &std::path::Path) -> McpConnectionState {
+        let _gate = self.gate.lock().await;
+        let current = self.state();
+        if current.is_settled() {
+            return current;
+        }
+        self.set_state(McpConnectionState::Connecting);
+        let next = match connect_server(config, cwd).await {
+            Ok(server) => McpConnectionState::Connected(Arc::new(server)),
+            Err(error) => {
+                eprintln!(
+                    "warning: skipping deferred MCP server '{}': {error}",
+                    config.name
+                );
+                McpConnectionState::Failed(error)
+            },
+        };
+        self.set_state(next.clone());
+        next
+    }
+}
+
+/// Deferred MCP servers and their connection states.
 #[derive(Clone)]
 pub struct LazyMcpRuntime {
     cwd: PathBuf,
     servers: Arc<Vec<LazyMcpServer>>,
-    connected: Arc<RwLock<HashMap<String, McpServer>>>,
     enabled_tools: Option<Arc<Vec<String>>>,
 }
 
 struct LazyMcpServer {
     config: McpServerConfig,
-    state: Arc<Connection>,
+    connection: Arc<McpConnection>,
 }
 
 /// Servers available after one connection attempt and the ones that failed.
@@ -53,13 +140,12 @@ impl LazyMcpRuntime {
             .into_iter()
             .map(|config| LazyMcpServer {
                 config,
-                state: Arc::new(OnceCell::new()),
+                connection: Arc::new(McpConnection::new()),
             })
             .collect();
         Self {
             cwd,
             servers: Arc::new(servers),
-            connected: Arc::new(RwLock::new(HashMap::new())),
             enabled_tools: enabled_tools.map(|names| Arc::new(names.to_vec())),
         }
     }
@@ -104,27 +190,29 @@ impl LazyMcpRuntime {
     /// Every lazy server already connected in this run.
     #[must_use]
     pub fn connected_servers(&self) -> Vec<McpServer> {
-        let connected = self
-            .connected
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.servers
             .iter()
-            .filter_map(|server| connected.get(&server.config.name).cloned())
+            .filter_map(|server| match server.connection.state() {
+                McpConnectionState::Connected(connected) => Some((*connected).clone()),
+                _ => None,
+            })
             .collect()
     }
 
     /// Replace one connected server's snapshot after a tool-list refresh.
     pub fn update_server(&self, server: McpServer) {
-        self.connected
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(server.name.clone(), server);
+        if let Some(entry) = self
+            .servers
+            .iter()
+            .find(|entry| entry.config.name == server.name)
+        {
+            entry.connection.update(server);
+        }
     }
 
     /// Connect the named server, or every deferred server when unnamed.
     ///
-    /// A server that is already connected is not started again.
+    /// A server that is already connected or failed is not started again.
     pub async fn connect(&self, server: Option<&str>) -> LazyConnectOutcome {
         self.ensure(|entry| {
             server.is_none_or(|name| entry.config.name.eq_ignore_ascii_case(name.trim()))
@@ -152,44 +240,17 @@ impl LazyMcpRuntime {
         F: FnMut(&LazyMcpServer) -> bool,
     {
         let cwd = self.cwd.clone();
-        let connected = Arc::clone(&self.connected);
-        let targets: Vec<(McpServerConfig, Arc<Connection>)> = self
+        let targets: Vec<(McpServerConfig, Arc<McpConnection>)> = self
             .servers
             .iter()
             .filter(|server| selected(server))
-            .map(|server| (server.config.clone(), Arc::clone(&server.state)))
+            .map(|server| (server.config.clone(), Arc::clone(&server.connection)))
             .collect();
-        let results = futures::stream::iter(targets.into_iter().map(|(config, state)| {
+        let results = futures::stream::iter(targets.into_iter().map(|(config, connection)| {
             let cwd = cwd.clone();
-            let connected = Arc::clone(&connected);
             async move {
-                let result = state
-                    .get_or_init(|| {
-                        let config = config.clone();
-                        let cwd = cwd.clone();
-                        async move {
-                            match connect_server(&config, &cwd).await {
-                                Ok(server) => Ok(server),
-                                Err(error) => {
-                                    eprintln!(
-                                        "warning: skipping deferred MCP server '{}': {error}",
-                                        config.name
-                                    );
-                                    Err(error)
-                                },
-                            }
-                        }
-                    })
-                    .await;
-                let available = if let Ok(server) = result {
-                    connected
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(config.name.clone(), server.clone());
-                    true
-                } else {
-                    false
-                };
+                let state = connection.ensure(&config, &cwd).await;
+                let available = matches!(state, McpConnectionState::Connected(_));
                 (config.name, available)
             }
         }))

@@ -16,6 +16,7 @@
 //! Servers are trusted executables configured by the user. They run outside
 //! the Bash sandbox, with Cake's ambient authority.
 
+mod activation;
 mod client;
 mod lazy;
 
@@ -24,6 +25,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use tracing::warn;
 
+pub use activation::McpToolState;
 pub use client::{McpClient, ToolListChangeMode};
 pub use lazy::LazyMcpRuntime;
 

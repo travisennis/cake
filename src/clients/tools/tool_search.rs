@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::clients::mcp::LazyMcpRuntime;
+use crate::clients::mcp::{LazyMcpRuntime, McpToolState};
 use crate::clients::tools::search_rank::{CaseFold, rank, tokens_of};
 use crate::clients::tools::{Tool, ToolEntry, ToolError, ToolResult, repair_json_args};
 use crate::text::bounded_description;
@@ -46,13 +46,23 @@ pub struct ToolSearchEntry {
 pub struct ToolSearchCatalog {
     entries: Vec<ToolSearchEntry>,
     lazy: Option<Arc<LazyMcpRuntime>>,
+    tools: Arc<Mutex<McpToolState>>,
 }
 
 impl ToolSearchCatalog {
-    /// Build a catalog from already-connected tools and lazy servers.
+    /// Build a catalog from a search snapshot, lazy servers, and activation
+    /// state.
     #[must_use]
-    pub const fn new(entries: Vec<ToolSearchEntry>, lazy: Option<Arc<LazyMcpRuntime>>) -> Self {
-        Self { entries, lazy }
+    pub const fn new(
+        entries: Vec<ToolSearchEntry>,
+        lazy: Option<Arc<LazyMcpRuntime>>,
+        tools: Arc<Mutex<McpToolState>>,
+    ) -> Self {
+        Self {
+            entries,
+            lazy,
+            tools,
+        }
     }
 
     /// Every server a search can reach, sorted for a stable message.
@@ -115,13 +125,9 @@ pub fn tool_search_enabled(enabled_tools: Option<&[String]>) -> bool {
 
 /// Build the `ToolSearch` registry entry.
 ///
-/// `active` is shared with the agent so a later search can report tools that
-/// are already registered instead of claiming they will become available.
-pub fn tool_search_entry(
-    catalog: Arc<ToolSearchCatalog>,
-    pending: Arc<Mutex<Vec<String>>>,
-    active: Arc<Mutex<HashSet<String>>>,
-) -> ToolEntry {
+/// The shared tool state lets a later search report tools that are already
+/// registered instead of claiming they will become available.
+pub fn tool_search_entry(catalog: Arc<ToolSearchCatalog>) -> ToolEntry {
     let definition = Tool {
         type_: "function".to_string(),
         name: TOOL_SEARCH_NAME.to_string(),
@@ -155,9 +161,7 @@ pub fn tool_search_entry(
     };
     ToolEntry::new(definition, move |_context, _call_id, arguments| {
         let catalog = Arc::clone(&catalog);
-        let pending = Arc::clone(&pending);
-        let active = Arc::clone(&active);
-        Box::pin(async move { execute(&catalog, &pending, &active, &arguments).await })
+        Box::pin(async move { execute(&catalog, &arguments).await })
     })
     .tolerates_intent()
     .read_safe()
@@ -174,12 +178,7 @@ struct SearchArguments {
 }
 
 /// Execute one search and record the selected names for activation.
-async fn execute(
-    catalog: &ToolSearchCatalog,
-    pending: &Mutex<Vec<String>>,
-    active: &Mutex<HashSet<String>>,
-    arguments: &str,
-) -> Result<ToolResult, ToolError> {
+async fn execute(catalog: &ToolSearchCatalog, arguments: &str) -> Result<ToolResult, ToolError> {
     let args: SearchArguments = serde_json::from_str(arguments)
         .or_else(|_| serde_json::from_str(&repair_json_args(arguments)))
         .map_err(|error| ToolError::new(format!("Invalid ToolSearch arguments: {error}")))?;
@@ -198,18 +197,20 @@ async fn execute(
             &args.query,
         )));
     }
-    let active_names = active
+    let active_names = catalog
+        .tools
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+        .active_names();
     let (active_matches, new_matches): (Vec<_>, Vec<_>) = matches
         .into_iter()
         .partition(|entry| active_names.contains(&entry.registered_name));
     let new_matches: Vec<_> = new_matches.into_iter().take(limit).collect();
-    pending
+    catalog
+        .tools
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .extend(
+        .queue_activations(
             new_matches
                 .iter()
                 .map(|entry| entry.registered_name.clone()),
