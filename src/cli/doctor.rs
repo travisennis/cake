@@ -99,6 +99,67 @@ impl ConfiguredGrants {
     }
 }
 
+/// The resolved `SSH_AUTH_SOCK` state, without opening the socket.
+#[derive(Clone, Debug, Serialize)]
+struct SshAuthSockFact {
+    status: SshAuthSockStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum SshAuthSockStatus {
+    Unset,
+    Relative,
+    Missing,
+    NotASocket,
+    Unreadable,
+    Socket,
+}
+
+impl SshAuthSockFact {
+    fn from_env() -> Self {
+        let Some(value) = std::env::var_os("SSH_AUTH_SOCK") else {
+            return Self {
+                status: SshAuthSockStatus::Unset,
+                path: None,
+            };
+        };
+        let path = std::path::PathBuf::from(value);
+        let shown = Some(path.display().to_string());
+        if !path.is_absolute() {
+            return Self {
+                status: SshAuthSockStatus::Relative,
+                path: shown,
+            };
+        }
+        let status = match std::fs::metadata(&path) {
+            Ok(metadata) if metadata_is_socket(&metadata) => SshAuthSockStatus::Socket,
+            Ok(_) => SshAuthSockStatus::NotASocket,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                SshAuthSockStatus::Missing
+            },
+            Err(_) => SshAuthSockStatus::Unreadable,
+        };
+        Self {
+            status,
+            path: Some(path.display().to_string()),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn metadata_is_socket(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    metadata.file_type().is_socket()
+}
+
+#[cfg(not(unix))]
+fn metadata_is_socket(_metadata: &std::fs::Metadata) -> bool {
+    false
+}
+
 /// The selected model and, when it is defined, its credential presence.
 struct ModelFact {
     name: Option<String>,
@@ -144,6 +205,7 @@ struct DoctorFacts<'a> {
     project_config_mode: ProjectConfigMode,
     model: ModelFact,
     grants: &'a GrantReport,
+    ssh_auth_sock: SshAuthSockFact,
 }
 
 /// Collected inputs for the settings-load failure report.
@@ -210,6 +272,7 @@ fn run_success(
     let grant_report =
         grants::build_report(None, &[], &load.settings, Vec::new(), current_dir, data_dir);
     let configured = ConfiguredGrants::from_report(&grant_report);
+    let ssh_auth_sock = SshAuthSockFact::from_env();
     let facts = DoctorFacts {
         workspace: current_dir,
         sources,
@@ -218,6 +281,7 @@ fn run_success(
         project_config_mode: options.project_config_mode,
         model: ModelFact::build(&load.settings, options.model),
         grants: &grant_report,
+        ssh_auth_sock,
     };
     let report = checks::build_success(&facts);
     let data = json!({
@@ -225,6 +289,7 @@ fn run_success(
         "profile": options.profile,
         "model": facts.model.name.as_deref(),
         "grants": configured,
+        "ssh_auth_sock": &facts.ssh_auth_sock,
         "project_trust": project_trust_payload(&load.trust),
         "default_model": load.settings.default_model.as_deref(),
         "model_source": facts.model.source,

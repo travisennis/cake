@@ -230,22 +230,50 @@ pub(super) fn bash_tool() -> super::Tool {
     }
 }
 
-/// Detect if a failed sandboxed command looks like a sandbox-related permission failure.
+/// Confidence classification for a failed command's sandbox-permission signal.
 ///
 /// `output` is the combined model-visible stream; `stderr` is kept separate so
 /// the sandbox-initialization marker cannot be confused with command stdout.
-fn is_sandbox_violation(sandbox_applied: bool, success: bool, output: &str, stderr: &str) -> bool {
+/// Seatbelt reports EPERM, which is a confirmed signal. Landlock reports EACCES
+/// for both sandbox denials and ordinary filesystem permissions, so Linux
+/// treats an otherwise unexplained `Permission denied` as suspected rather than
+/// confirmed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SandboxDenialKind {
+    Confirmed,
+    #[cfg(target_os = "linux")]
+    Suspected,
+}
+
+fn sandbox_denial_kind(
+    sandbox_applied: bool,
+    success: bool,
+    output: &str,
+    stderr: &str,
+) -> Option<SandboxDenialKind> {
     if !sandbox_applied || success {
-        return false;
+        return None;
     }
 
     if is_sandbox_initialization_failure(sandbox_applied, stderr) {
-        return false;
+        return None;
     }
 
-    output.contains("Operation not permitted")
+    if output.contains("Operation not permitted")
         || output.contains("os error 1")
         || (output.contains("Permission denied") && output.contains("sandbox"))
+    {
+        return Some(SandboxDenialKind::Confirmed);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if output.contains("Permission denied") {
+            return Some(SandboxDenialKind::Suspected);
+        }
+    }
+
+    None
 }
 
 /// The filesystem operation a path token in a shell command needed, inferred
@@ -401,11 +429,6 @@ fn scan_write_redirection<'a>(
         return None;
     }
     resolve_path_token(target, home, cwd, false, SandboxPathOperation::Write)
-}
-
-/// Format a denied path reference as a bullet line naming the operation.
-fn format_path_ref(r: &SandboxPathRef) -> String {
-    format!("  - {} ({})", r.path.display(), r.operation.as_str())
 }
 
 /// Remove a surrounding layer of shell quotes from a token.
@@ -903,7 +926,7 @@ fn sandbox_denials(
     output: &str,
     stderr: &str,
 ) -> Vec<SandboxPathRef> {
-    if !is_sandbox_violation(sandbox_applied, success, output, stderr) {
+    if sandbox_denial_kind(sandbox_applied, success, output, stderr).is_none() {
         return Vec::new();
     }
     denied_path_refs_in_command(command, cwd, config)
@@ -911,7 +934,7 @@ fn sandbox_denials(
 
 /// Select the model-visible text form of a completed run's combined output:
 /// empty stays empty, a read-cap cut gets a truncation marker, and a failed
-/// sandboxed run that looks like a denial gets the sandbox-restriction notice.
+/// sandboxed run that looks like a denial gets the appropriate sandbox notice.
 fn compose_text_output(
     output: &str,
     stderr: &str,
@@ -919,7 +942,7 @@ fn compose_text_output(
     read_cap: Option<usize>,
     success: bool,
     sandbox_applied: bool,
-    denials: &[String],
+    denials: &[SandboxPathRef],
 ) -> String {
     if output.is_empty() {
         String::new()
@@ -928,35 +951,85 @@ fn compose_text_output(
         format!("{output}\n[... output truncated at {cap} bytes ...]")
     } else if success {
         output.to_owned()
-    } else if is_sandbox_violation(sandbox_applied, success, output, stderr) {
+    } else if let Some(kind) = sandbox_denial_kind(sandbox_applied, success, output, stderr) {
+        let (heading, guidance) = match kind {
+            SandboxDenialKind::Confirmed => (
+                "[Sandbox restriction]: This command was blocked by the filesystem sandbox. \
+                 The sandbox restricts file access to the project directory and standard system paths.",
+                "Do NOT retry with different workarounds — the restriction is intentional. \
+                 Instead, inform the user that this command requires access outside the sandbox \
+                 and suggest they run it directly in their terminal.",
+            ),
+            #[cfg(target_os = "linux")]
+            SandboxDenialKind::Suspected => (
+                "[Possible sandbox restriction]: This command failed with a permission error while \
+                 the filesystem sandbox was active. The sandbox may have denied a path outside the \
+                 project directory or standard system paths.",
+                "If this is a sandbox denial, do not retry with different workarounds. Report the \
+                 path and the suggested grant. If the target has ordinary filesystem permissions, \
+                 report that instead.",
+            ),
+        };
         format!(
-            "{output}\n\n\
-            [Sandbox restriction]: This command was blocked by the filesystem sandbox. \
-            The sandbox restricts file access to the project directory and standard system paths.\
-            {}\n\
-            Do NOT retry with different workarounds — the restriction is intentional. \
-            Instead, inform the user that this command requires access outside the sandbox \
-            and suggest they run it directly in their terminal.",
-            sandbox_denial_detail(denials)
+            "{output}\n\n{heading}{}\n{guidance}{}",
+            sandbox_denial_detail(denials),
+            ssh_sandbox_hint(output)
         )
     } else {
         output.to_owned()
     }
 }
 
-/// Build the denial-detail paragraph appended to a `[Sandbox restriction]`
-/// notice. When one or more denied paths were found, the missing grant is
-/// named so the model reports the specific path instead of guessing.
-fn sandbox_denial_detail(denials: &[String]) -> String {
+/// Build the denial-detail paragraph appended to a sandbox notice. When one or
+/// more denied paths were found, the missing grant is named with advice that
+/// matches the operation the command attempted.
+fn sandbox_denial_detail(denials: &[SandboxPathRef]) -> String {
     if denials.is_empty() {
         return String::new();
     }
-    format!(
-        "\n\nThe following path(s) are outside the allowed directories:\n{}\n\
-        Add each path (or its parent directory) to `directories` in `.cake/settings.toml` \
-        (or pass it with `--add-dir`) to grant that access.",
-        denials.join("\n")
-    )
+    let mut detail = String::from("\n\nPaths outside the sandbox grants:\n");
+    for denial in denials {
+        _ = writeln!(
+            detail,
+            "  - {} ({})",
+            denial.path.display(),
+            denial.operation.as_str()
+        );
+    }
+    if denials
+        .iter()
+        .any(|denial| denial.operation == SandboxPathOperation::Write)
+    {
+        detail.push_str(
+            "\nFor write access, add the directory to `[sandbox].writable` in global settings \
+             or project settings.",
+        );
+    }
+    if denials
+        .iter()
+        .any(|denial| denial.operation != SandboxPathOperation::Write)
+    {
+        detail.push_str(
+            "\nFor read or execute access, add the file or directory to `[sandbox].read_only` \
+             in global settings. `--add-dir` accepts directories only and grants read-only \
+             access; `directories` grants read-write access.",
+        );
+    }
+    detail
+}
+
+fn ssh_sandbox_hint(output: &str) -> &'static str {
+    let ssh_failure = output.contains("Permission denied (publickey)")
+        || (output.contains("Load key") && output.contains("Permission denied"))
+        || output.contains("Could not open a connection to your authentication agent")
+        || output.contains("Host key verification failed");
+    if !ssh_failure {
+        return "";
+    }
+    "\n\nSSH note: sandboxed commands can read `~/.ssh/config` and `~/.ssh/known_hosts` \
+     but cannot read private keys. Load the key into an agent outside Cake \
+     (`ssh-add ~/.ssh/id_ed25519`; verify with `ssh-add -l`), or add that key file to \
+     `[sandbox].read_only` in global settings. Do not grant the whole `~/.ssh` directory."
 }
 
 struct SessionReservation {
@@ -1184,7 +1257,6 @@ fn format_completed(
         output,
         stderr,
     );
-    let denial_details = denials.iter().map(format_path_ref).collect::<Vec<_>>();
     let result = compose_text_output(
         output,
         stderr,
@@ -1192,7 +1264,7 @@ fn format_completed(
         None,
         success,
         meta.sandbox_applied,
-        &denial_details,
+        &denials,
     );
     let mut result = annotate_empty_search_result(meta.command, result, exit_code, stderr);
     if let Some(note) = meta.note {

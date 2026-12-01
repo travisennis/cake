@@ -59,6 +59,9 @@ pub const CHECK_GRANTS_PATH_OK: &str = "grants.path";
 /// Check id for the resolved sandbox policy.
 pub const CHECK_GRANTS_POLICY: &str = "grants.policy";
 
+/// Check id for the resolved SSH agent socket state.
+pub const CHECK_GRANTS_SSH_AGENT: &str = "grants.ssh_agent";
+
 /// Check id for no configured directory, writable, or read-only grant settings.
 pub const CHECK_GRANTS_NONE: &str = "grants.none";
 

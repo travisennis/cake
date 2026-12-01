@@ -326,6 +326,8 @@ impl ResolvedSources {
             &system_read,
         ));
 
+        sources.push(scm_read_source(inputs.home.as_deref()));
+
         let toolchain = inputs.home.as_deref().map_or_else(Vec::new, |home| {
             deduplicated_with_canonical(&PathGrants::toolchain_paths(home))
         });
@@ -360,6 +362,16 @@ impl ResolvedSources {
             skill_dirs,
         }
     }
+}
+
+fn scm_read_source(home: Option<&Path>) -> GrantSourceList {
+    let paths = home.map_or_else(Vec::new, PathGrants::scm_read_paths);
+    path_source(
+        "builtin_scm_read_paths",
+        "Built-in SCM read paths",
+        GrantAccess::ReadOnly,
+        &paths,
+    )
 }
 
 /// Resolve a configured directory list. Missing paths are never created.

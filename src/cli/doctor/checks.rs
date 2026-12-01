@@ -7,14 +7,18 @@ use crate::cli::debug::project_trust_warning_message;
 use crate::cli::{
     CHECK_CONFIG_CREDENTIAL, CHECK_CONFIG_MODEL, CHECK_CONFIG_MODEL_CONFIGURED,
     CHECK_CONFIG_MODEL_MISSING, CHECK_CONFIG_PROJECT_TRUST, CHECK_GRANTS_NONE, CHECK_GRANTS_PATH,
-    CHECK_GRANTS_PATH_OK, CHECK_GRANTS_POLICY, CHECK_SETTINGS_GLOBAL, CHECK_SETTINGS_LOAD_FAILED,
-    CHECK_SETTINGS_PROFILE, CHECK_SETTINGS_PROJECT, CHECK_SETTINGS_UNKNOWN_KEY, DiagnosticFix,
+    CHECK_GRANTS_PATH_OK, CHECK_GRANTS_POLICY, CHECK_GRANTS_SSH_AGENT, CHECK_SETTINGS_GLOBAL,
+    CHECK_SETTINGS_LOAD_FAILED, CHECK_SETTINGS_PROFILE, CHECK_SETTINGS_PROJECT,
+    CHECK_SETTINGS_UNKNOWN_KEY, DiagnosticFix,
 };
 use crate::clients::GrantReport;
 use crate::config::trust::{ProjectTrustReport, TrustState};
 
 use crate::cli::doctor::report::{DoctorCheck, DoctorGroup, DoctorReport, DoctorSummary, GroupId};
-use crate::cli::doctor::{CredentialFact, DoctorFacts, DoctorFailureFacts, SettingsSourceReport};
+use crate::cli::doctor::{
+    CredentialFact, DoctorFacts, DoctorFailureFacts, SettingsSourceReport, SshAuthSockFact,
+    SshAuthSockStatus,
+};
 
 const CONFIGURED_GRANT_SOURCES: [(&str, &str); 3] = [
     ("directories", "Directory grant"),
@@ -193,6 +197,7 @@ fn sandbox_group(facts: &DoctorFacts<'_>) -> DoctorGroup {
         "Policy",
         policy_message(facts),
     ));
+    group.push(ssh_agent_check(&facts.ssh_auth_sock));
     let mut any_configured = false;
     for (id, label) in CONFIGURED_GRANT_SOURCES {
         for source in facts.grants.sources.iter().filter(|source| source.id == id) {
@@ -239,6 +244,45 @@ fn policy_message(facts: &DoctorFacts<'_>) -> String {
         policy.label(),
         facts.grants.policy_source.label()
     )
+}
+
+fn ssh_agent_check(fact: &SshAuthSockFact) -> DoctorCheck {
+    match fact.status {
+        SshAuthSockStatus::Socket => DoctorCheck::ok(
+            CHECK_GRANTS_SSH_AGENT,
+            "SSH agent",
+            "SSH_AUTH_SOCK names a Unix-domain socket",
+        ),
+        SshAuthSockStatus::Unset => DoctorCheck::ok(
+            CHECK_GRANTS_SSH_AGENT,
+            "SSH agent",
+            "SSH_AUTH_SOCK is unset; file-key SSH needs an explicit [sandbox].read_only entry",
+        ),
+        SshAuthSockStatus::Relative => DoctorCheck::warning(
+            CHECK_GRANTS_SSH_AGENT,
+            "SSH agent",
+            "SSH_AUTH_SOCK is relative; sandboxed commands cannot use it",
+            summary_fix("set SSH_AUTH_SOCK to an absolute socket path"),
+        ),
+        SshAuthSockStatus::Missing => DoctorCheck::warning(
+            CHECK_GRANTS_SSH_AGENT,
+            "SSH agent",
+            "SSH_AUTH_SOCK names a missing path",
+            summary_fix("start an SSH agent or unset SSH_AUTH_SOCK"),
+        ),
+        SshAuthSockStatus::NotASocket => DoctorCheck::warning(
+            CHECK_GRANTS_SSH_AGENT,
+            "SSH agent",
+            "SSH_AUTH_SOCK does not name a Unix-domain socket",
+            summary_fix("point SSH_AUTH_SOCK at the agent socket"),
+        ),
+        SshAuthSockStatus::Unreadable => DoctorCheck::warning(
+            CHECK_GRANTS_SSH_AGENT,
+            "SSH agent",
+            "SSH_AUTH_SOCK could not be inspected",
+            summary_fix("make the socket inspectable or unset SSH_AUTH_SOCK"),
+        ),
+    }
 }
 
 fn grant_entry_check(

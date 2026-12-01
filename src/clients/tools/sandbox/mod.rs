@@ -163,6 +163,19 @@ const SCM_CLI_PATHS: &[&str] = &[
     ".local/state/glab-cli",
 ];
 
+/// SCM metadata files the Bash sandbox may read on every supported platform.
+///
+/// These are individual files rather than the `~/.ssh` directory because a
+/// recursive directory grant would expose private keys. They are projected
+/// into the OS-only read set, so the in-process credential deny list continues
+/// to reject `~/.ssh` for `Read` and `ReadImage`.
+const SCM_READ_PATHS: &[&str] = &[
+    ".gitconfig",
+    ".gitignore",
+    ".ssh/config",
+    ".ssh/known_hosts",
+];
+
 /// Credential-bearing paths that the in-process file tools never expose.
 ///
 /// A file entry denies exactly that path; a directory entry denies its
@@ -333,7 +346,14 @@ impl PathGrants {
         }
         let sandbox_writable = deduplicated_with_canonical(&sandbox_writable);
 
-        let (mut read_only, sandbox_only_read) = Self::system_read_paths(home);
+        let (mut read_only, mut sandbox_only_read) = Self::system_read_paths(home);
+        if let Some(home) = home {
+            sandbox_only_read.extend(
+                Self::scm_read_paths(home)
+                    .into_iter()
+                    .filter(|path| path.exists()),
+            );
+        }
         push_dirs_with_canonical(&mut read_only, additional_dirs);
         push_dirs_with_canonical(&mut read_only, skill_dirs);
         read_only.extend(sandbox_writable.iter().cloned());
@@ -436,6 +456,18 @@ impl PathGrants {
         }
 
         (writable, dedup_vec(read_only), Vec::new())
+    }
+
+    /// Return the SCM metadata files the Bash sandbox may read.
+    ///
+    /// The returned paths are not filtered for existence so diagnostics can
+    /// report a missing file that a user expected. The grant builder filters
+    /// them before adding rules.
+    pub(super) fn scm_read_paths(home: &Path) -> Vec<PathBuf> {
+        SCM_READ_PATHS
+            .iter()
+            .map(|relative| home.join(relative))
+            .collect()
     }
 
     /// Split the built-in read paths into the in-process grant set and the

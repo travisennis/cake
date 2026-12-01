@@ -162,17 +162,16 @@ impl MacOsSandbox {
         profile.blank();
     }
 
-    /// Append git configuration read-only rules to the profile
-    fn append_git_rules(profile: &mut SeatbeltProfileBuilder) {
-        profile.comment("Git configuration (read-only)");
+    /// Append the macOS-only SSH directory listing rule.
+    ///
+    /// The Git and SSH metadata files are ordinary read-only grants from the
+    /// shared path projection. Landlock can grant a whole `~/.ssh` subtree but
+    /// cannot grant only its directory entries, and a recursive grant would
+    /// expose private keys, so this listing rule stays macOS-only.
+    fn append_ssh_directory_rule(profile: &mut SeatbeltProfileBuilder) {
+        profile.comment("SSH metadata directory listing (read-only)");
         if let Some(home) = home_dir() {
-            profile.allow_prefix("file-read*", home.join(".gitconfig"));
-            profile.allow_prefix("file-read*", home.join(".gitignore"));
-            profile.allow_subpath("file-read*", home.join(".config/git"));
-            profile.allow_literal("file-read*", home.join(".gitattributes"));
             profile.allow_literal("file-read*", home.join(".ssh"));
-            profile.allow_literal("file-read*", home.join(".ssh/config"));
-            profile.allow_literal("file-read*", home.join(".ssh/known_hosts"));
         }
         profile.blank();
     }
@@ -313,7 +312,7 @@ impl MacOsSandbox {
             profile.blank();
         }
 
-        Self::append_git_rules(&mut profile);
+        Self::append_ssh_directory_rule(&mut profile);
         Self::append_ssh_agent_rules(&mut profile);
         Self::append_keychain_rules(&mut profile, config.policy);
         Self::append_device_rules(&mut profile);
@@ -519,10 +518,6 @@ impl SeatbeltProfileBuilder {
 
     fn allow_literal(&mut self, permissions: &str, path: impl AsRef<Path>) {
         self.allow_path(permissions, "literal", path);
-    }
-
-    fn allow_prefix(&mut self, permissions: &str, path: impl AsRef<Path>) {
-        self.allow_path(permissions, "prefix", path);
     }
 
     fn allow_subpath(&mut self, permissions: &str, path: impl AsRef<Path>) {
