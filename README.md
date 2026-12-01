@@ -9,7 +9,7 @@ Cake supports OpenAI-compatible Chat Completions and Responses APIs, sandboxed t
 Prebuilt binaries are published on the [releases page](https://github.com/travisennis/cake/releases). Each `v*` release ships macOS archives for `amd64` and `arm64`, and a Linux archive for `amd64`, plus `checksums.txt`. The Linux binary is built on Ubuntu 22.04 and requires glibc 2.35 or newer.
 
 ```bash
-version=v0.1.0
+version=v0.1.1
 os=$(uname -s | tr '[:upper:]' '[:lower:]')
 arch=$(uname -m)
 [ "$arch" = x86_64 ] && arch=amd64
