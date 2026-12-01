@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use crate::config::ReasoningEffort;
 use crate::types::{ImagePart, Role};
@@ -163,26 +164,51 @@ pub(super) struct ChatChoice {
     pub(super) finish_reason: Option<String>,
 }
 
-#[derive(Deserialize, Debug)]
+/// A Chat Completions assistant message.
+///
+/// Some OpenAI-compatible gateways emit reasoning text as `reasoning` rather
+/// than `reasoning_content`, some emit both, and some repeat a key. A derived
+/// field cannot accept those shapes, so both names land in `extra` and
+/// [`reasoning_text`] prefers the canonical `reasoning_content`.
+#[derive(Debug)]
 pub(super) struct ChatResponseMessage {
     pub(super) content: Option<String>,
     pub(super) reasoning_content: Option<String>,
-    /// Some OpenAI-compatible gateways emit reasoning text as `reasoning`
-    /// rather than `reasoning_content`, and some emit both. Keeping the keys
-    /// separate avoids serde treating the pair as one duplicated field.
-    pub(super) reasoning: Option<String>,
     pub(super) refusal: Option<String>,
     pub(super) tool_calls: Option<Vec<ChatToolCall>>,
 }
 
-impl ChatResponseMessage {
-    /// The message's reasoning text, preferring the canonical
-    /// `reasoning_content` when a gateway emits both shapes.
-    pub(super) fn reasoning_text(&self) -> Option<&str> {
-        self.reasoning_content
-            .as_deref()
-            .or(self.reasoning.as_deref())
+impl<'de> Deserialize<'de> for ChatResponseMessage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let fields = ChatMessageFields::deserialize(deserializer)?;
+        Ok(Self {
+            content: fields.content,
+            reasoning_content: reasoning_text(&fields.extra),
+            refusal: fields.refusal,
+            tool_calls: fields.tool_calls,
+        })
     }
+}
+
+#[derive(Deserialize)]
+struct ChatMessageFields {
+    content: Option<String>,
+    refusal: Option<String>,
+    tool_calls: Option<Vec<ChatToolCall>>,
+    #[serde(flatten)]
+    extra: HashMap<String, serde_json::Value>,
+}
+
+fn reasoning_text(extra: &HashMap<String, serde_json::Value>) -> Option<String> {
+    ["reasoning_content", "reasoning"]
+        .into_iter()
+        .filter_map(|key| extra.get(key))
+        .filter_map(serde_json::Value::as_str)
+        .find(|text| !text.is_empty())
+        .map(str::to_owned)
 }
 
 /// Owned tool call type for response deserialization.

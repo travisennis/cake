@@ -452,14 +452,14 @@ fn parse_choices(response: &ChatResponse) -> anyhow::Result<Vec<ConversationItem
     let message = &choice.message;
     let timestamp = chrono::Utc::now();
 
-    if let Some(reasoning_text) = message.reasoning_text() {
+    if let Some(reasoning_content) = &message.reasoning_content {
         items.push(ConversationItem::Reasoning {
             id: response_id.clone(),
             summary: None,
             encrypted_content: None,
             content: Some(vec![crate::types::ReasoningContent {
                 content_type: ReasoningContentKind::ReasoningText,
-                text: Some(reasoning_text.to_owned()),
+                text: Some(reasoning_content.clone()),
             }]),
             timestamp: Some(timestamp),
         });
