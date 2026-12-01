@@ -33,6 +33,7 @@ mod tools;
 pub use agent::Agent;
 #[doc(inline)]
 pub use backend::ToolChoice;
+pub use tls::set_interactive_trust;
 pub use tls::validate_environment as validate_tls_environment;
 pub use tools::ToolContext;
 pub use tools::format_tool_list_section_with_mcp_and_skill_search;

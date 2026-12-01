@@ -382,7 +382,10 @@ impl Agent {
             ToolContext::from_current_process().with_tool_outputs(Arc::clone(&tool_outputs)),
         );
         Self {
-            runner: AgentRunner::new(Backend::from_api_type(config.model_config.api_type)),
+            runner: AgentRunner::new(
+                Backend::from_api_type(config.model_config.api_type),
+                &config,
+            ),
             config,
             observer: AgentObserver::default(),
             conversation: ConversationState::new(initial_messages),

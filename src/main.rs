@@ -18,6 +18,7 @@ mod time_format;
 mod types;
 
 use std::collections::{HashMap, HashSet};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -3391,6 +3392,13 @@ fn finish_run(result: anyhow::Result<()>) -> std::process::ExitCode {
     }
 }
 
+fn tls_prompt_enabled(output_format: OutputFormat) -> bool {
+    output_format == OutputFormat::Text
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && std::io::stderr().is_terminal()
+}
+
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     let args = match CodingAssistant::try_parse() {
@@ -3409,6 +3417,8 @@ async fn main() -> std::process::ExitCode {
             return exit;
         },
     };
+
+    crate::clients::set_interactive_trust(tls_prompt_enabled(args.output_format));
 
     let data_dir = match DataDir::new() {
         Ok(d) => d,

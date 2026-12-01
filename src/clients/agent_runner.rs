@@ -22,9 +22,13 @@ use crate::session_telemetry::{
 };
 use crate::types::{ApiAttemptTerminalClass, ReportedUsage, UsagePresence};
 
-pub(super) fn build_http_client(disable_connection_reuse: bool) -> reqwest::Client {
+pub(super) fn build_http_client(
+    config: &ResolvedModelConfig,
+    disable_connection_reuse: bool,
+) -> reqwest::Client {
     let mut builder = crate::clients::tls::apply_root_certificates(
         reqwest::Client::builder().connect_timeout(Duration::from_secs(10)),
+        &config.model_config.base_url,
     );
 
     if disable_connection_reuse {
@@ -38,7 +42,7 @@ pub(super) fn build_http_client(disable_connection_reuse: bool) -> reqwest::Clie
 
 pub(super) struct AgentRunner {
     backend: Backend,
-    client: reqwest::Client,
+    client: std::sync::RwLock<reqwest::Client>,
     retry_policy: RetryPolicy,
     stall_window: Duration,
 }
@@ -64,9 +68,9 @@ impl ConnectionReuse {
         }
     }
 
-    fn disable(&mut self) {
+    fn disable(&mut self, config: &ResolvedModelConfig) {
         if let Self::Enabled(_) = self {
-            *self = Self::Disabled(build_http_client(true));
+            *self = Self::Disabled(build_http_client(config, true));
         }
     }
 }
@@ -303,12 +307,26 @@ impl<F: FnMut(AgentRunnerTelemetryEvent)> Drop for InFlightAttempt<'_, F> {
 }
 
 impl AgentRunner {
-    pub(super) fn new(backend: Backend) -> Self {
+    pub(super) fn new(backend: Backend, config: &ResolvedModelConfig) -> Self {
         Self {
             backend,
-            client: build_http_client(false),
+            client: std::sync::RwLock::new(build_http_client(config, false)),
             retry_policy: RetryPolicy::default(),
             stall_window: STALL_WINDOW,
+        }
+    }
+
+    fn http_client(&self) -> reqwest::Client {
+        match self.client.read() {
+            Ok(client) => client.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    fn replace_http_client(&self, client: reqwest::Client) {
+        match self.client.write() {
+            Ok(mut current) => *current = client,
+            Err(poisoned) => *poisoned.into_inner() = client,
         }
     }
 
@@ -329,39 +347,63 @@ impl AgentRunner {
                 session_id, task_id, turn_index, purpose,
             ),
             overrides: RequestOverrides::default(),
-            connection: ConnectionReuse::enabled(self.client.clone()),
+            connection: ConnectionReuse::enabled(self.http_client()),
             phase: AttemptPhase::Idle,
+        }
+    }
+
+    async fn send_fixed_once(
+        &self,
+        client: &reqwest::Client,
+        config: &ResolvedModelConfig,
+        session_id: uuid::Uuid,
+        request: Vec<u8>,
+    ) -> anyhow::Result<reqwest::Response> {
+        match tokio::time::timeout(
+            self.stall_window,
+            self.backend
+                .send_request_json(client, config, session_id, request),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_elapsed) => Err(ResponseStall::new(
+                config.model_config.model.clone(),
+                StallPhase::Connect,
+                self.stall_window,
+                0,
+            )
+            .into()),
         }
     }
 
     /// Send one prebuilt request body and parse its response.
     ///
     /// This path is for request reuse, where the body must stay byte-for-byte
-    /// as captured. It deliberately has no retry loop: a failed suggestion call
-    /// falls back to the normal resume path at the caller.
+    /// as captured. It has no retry loop, except that a user-approved TLS
+    /// trust save permits one retry with the rebuilt client.
     pub(super) async fn fixed_turn(
         &self,
         config: &ResolvedModelConfig,
         session_id: uuid::Uuid,
         request: Vec<u8>,
     ) -> anyhow::Result<TurnResult> {
-        let response = match tokio::time::timeout(
-            self.stall_window,
-            self.backend
-                .send_request_json(&self.client, config, session_id, request),
-        )
-        .await
+        let mut client = self.http_client();
+        let response = match self
+            .send_fixed_once(&client, config, session_id, request.clone())
+            .await
         {
-            Ok(result) => result?,
-            Err(_elapsed) => {
-                return Err(ResponseStall::new(
-                    config.model_config.model.clone(),
-                    StallPhase::Connect,
-                    self.stall_window,
-                    0,
-                )
-                .into());
+            Ok(response) => response,
+            Err(error) if crate::clients::tls::is_untrusted_error(&error) => {
+                if !crate::clients::tls::offer_trust(&config.model_config.base_url).await? {
+                    return Err(error);
+                }
+                client = build_http_client(config, false);
+                self.replace_http_client(client.clone());
+                self.send_fixed_once(&client, config, session_id, request)
+                    .await?
             },
+            Err(error) => return Err(error),
         };
         let status = response.status();
         if status.is_success() {
@@ -426,7 +468,7 @@ impl AgentRunner {
         mut report_telemetry: impl FnMut(AgentRunnerTelemetryEvent),
         mut settle_usage: impl FnMut(TurnUsageSettlement),
     ) -> anyhow::Result<TurnResult> {
-        state.begin_turn(request.config, self.client.clone());
+        state.begin_turn(request.config, self.http_client());
 
         loop {
             if let Some(check) = before_attempt {
@@ -479,6 +521,7 @@ impl AgentRunner {
                 Err(error) => {
                     self.handle_transport_error(
                         error,
+                        request.config,
                         &mut in_flight,
                         &mut state.connection,
                         &mut state.overrides,
@@ -615,6 +658,7 @@ impl AgentRunner {
             Err(parse_error) if body_read_transport => {
                 self.schedule_transport_retry(
                     parse_error.into_error(),
+                    request.config,
                     in_flight,
                     connection,
                     request_overrides,
@@ -812,11 +856,13 @@ impl AgentRunner {
     }
 
     /// Handle a request-phase transport error: record attempt telemetry, then
-    /// classify a retryable transport failure (swapping in a no-reuse client)
-    /// or return the error as terminal.
+    /// offer to pin an untrusted certificate, classify a retryable transport
+    /// failure (swapping in a no-reuse client), or return the error as
+    /// terminal.
     async fn handle_transport_error<F>(
         &self,
         error: anyhow::Error,
+        config: &ResolvedModelConfig,
         in_flight: &mut InFlightAttempt<'_, F>,
         connection: &mut ConnectionReuse,
         request_overrides: &mut RequestOverrides,
@@ -864,7 +910,25 @@ impl AgentRunner {
             summary_step,
         });
 
-        self.schedule_transport_retry(error, in_flight, connection, request_overrides)
+        if crate::clients::tls::is_verification_error(&error) {
+            if crate::clients::tls::is_untrusted_error(&error) {
+                match crate::clients::tls::offer_trust(&config.model_config.base_url).await {
+                    Ok(true) => {
+                        let client = build_http_client(config, false);
+                        self.replace_http_client(client.clone());
+                        *connection = ConnectionReuse::enabled(client);
+                        return AttemptResult::RetryNeeded;
+                    },
+                    Ok(false) => {},
+                    Err(trust_error) => {
+                        eprintln!("warning: could not save TLS trust: {trust_error}");
+                    },
+                }
+            }
+            return AttemptResult::Terminal(error);
+        }
+
+        self.schedule_transport_retry(error, config, in_flight, connection, request_overrides)
             .await
     }
 
@@ -880,6 +944,7 @@ impl AgentRunner {
     async fn schedule_transport_retry<F>(
         &self,
         error: anyhow::Error,
+        config: &ResolvedModelConfig,
         in_flight: &mut InFlightAttempt<'_, F>,
         connection: &mut ConnectionReuse,
         request_overrides: &mut RequestOverrides,
@@ -896,7 +961,7 @@ impl AgentRunner {
         ) {
             retry::RetryDecision::Retry { status } => {
                 if retry::should_disable_connection_reuse(&error) {
-                    connection.disable();
+                    connection.disable(config);
                 }
                 in_flight.report(AgentRunnerTelemetryEvent::retry_scheduled(
                     RetryScheduledTelemetry::from_status(

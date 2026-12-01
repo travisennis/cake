@@ -2453,7 +2453,10 @@ impl SummaryCaller for AgentSummaryCaller<'_> {
 
     async fn call(&mut self, request: SummaryCallRequest<'_>) -> anyhow::Result<SummaryTurn> {
         let config = summary_config(&self.config, request.max_output_tokens);
-        let runner = AgentRunner::new(Backend::from_api_type(config.model_config.api_type));
+        let runner = AgentRunner::new(
+            Backend::from_api_type(config.model_config.api_type),
+            &config,
+        );
         let purpose = AttemptPurpose::compaction(request.checkpoint_id, request.step);
         let mut attempts = Vec::new();
         let Self {
