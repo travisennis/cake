@@ -166,12 +166,23 @@ pub(super) struct ChatChoice {
 #[derive(Deserialize, Debug)]
 pub(super) struct ChatResponseMessage {
     pub(super) content: Option<String>,
-    /// Some OpenAI-compatible gateways emit reasoning text as `reasoning`
-    /// rather than `reasoning_content`.
-    #[serde(alias = "reasoning")]
     pub(super) reasoning_content: Option<String>,
+    /// Some OpenAI-compatible gateways emit reasoning text as `reasoning`
+    /// rather than `reasoning_content`, and some emit both. Keeping the keys
+    /// separate avoids serde treating the pair as one duplicated field.
+    pub(super) reasoning: Option<String>,
     pub(super) refusal: Option<String>,
     pub(super) tool_calls: Option<Vec<ChatToolCall>>,
+}
+
+impl ChatResponseMessage {
+    /// The message's reasoning text, preferring the canonical
+    /// `reasoning_content` when a gateway emits both shapes.
+    pub(super) fn reasoning_text(&self) -> Option<&str> {
+        self.reasoning_content
+            .as_deref()
+            .or(self.reasoning.as_deref())
+    }
 }
 
 /// Owned tool call type for response deserialization.
