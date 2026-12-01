@@ -43,6 +43,9 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 /// Deadline for the forceful phase after a cooperative signal.
 const KILL_WAIT: Duration = Duration::from_secs(1);
 
+type GateExchangeResult =
+    Result<Result<Result<DecisionFrame, GateFailure>, GateFailure>, tokio::time::error::Elapsed>;
+
 /// How to launch one gate executable.
 #[derive(Debug, Clone)]
 pub struct GateProcessSpec {
@@ -115,20 +118,46 @@ impl GateCheckFailure {
     }
 }
 
+#[derive(Debug)]
 struct GateChild {
     child: SupervisedChild,
     stdin: ChildStdin,
     stdout: BufReader<tokio::process::ChildStdout>,
 }
 
+/// The cached frames and failure count for one started gate session.
+#[derive(Debug)]
+struct GateSession {
+    describe: Box<Describe>,
+    init: InitFrame,
+    consecutive_failures: u8,
+}
+
+/// A live child plus the session data that can restart it.
+#[derive(Debug)]
+struct LiveGate {
+    session: Box<GateSession>,
+    child: Box<GateChild>,
+}
+
+/// One gate process lifecycle.
+#[derive(Debug, Default)]
+enum GateProcessState {
+    #[default]
+    New,
+    Described(Box<Describe>),
+    Ready(LiveGate),
+    Restartable(Box<GateSession>),
+    Disabled {
+        failure: GateFailure,
+    },
+    Shutdown,
+}
+
 /// One gate process, its cached `describe`, and its breaker state.
 pub struct GateProcess {
     spec: GateProcessSpec,
-    describe: Option<Describe>,
-    init: Option<InitFrame>,
-    child: Option<GateChild>,
-    consecutive_process_failures: u8,
-    disabled_failure: Option<GateFailure>,
+    state: GateProcessState,
 }
 
 impl std::fmt::Debug for GateProcess {
@@ -136,13 +165,7 @@ impl std::fmt::Debug for GateProcess {
         formatter
             .debug_struct("GateProcess")
             .field("spec", &self.spec)
-            .field("describe", &self.describe)
-            .field("child", &self.child.is_some())
-            .field(
-                "consecutive_process_failures",
-                &self.consecutive_process_failures,
-            )
-            .field("disabled_failure", &self.disabled_failure)
+            .field("state", &self.state)
             .finish_non_exhaustive()
     }
 }
@@ -151,20 +174,42 @@ impl GateProcess {
     pub const fn new(spec: GateProcessSpec) -> Self {
         Self {
             spec,
-            describe: None,
-            init: None,
-            child: None,
-            consecutive_process_failures: 0,
-            disabled_failure: None,
+            state: GateProcessState::New,
         }
     }
 
     /// Run `describe` once per gate per run. Nonzero exit, timeout, extra
     /// stdout, or an invalid object is a startup failure.
     pub async fn describe(&mut self) -> Result<Describe, GateFailure> {
-        if let Some(describe) = &self.describe {
+        if let Some(describe) = self.cached_describe() {
             return Ok(describe.clone());
         }
+        self.ensure_describable()?;
+        self.run_describe().await
+    }
+
+    fn cached_describe(&self) -> Option<&Describe> {
+        match &self.state {
+            GateProcessState::Described(describe) => Some(describe),
+            GateProcessState::Ready(live) => Some(live.session.describe.as_ref()),
+            GateProcessState::Restartable(session) => Some(session.describe.as_ref()),
+            GateProcessState::New
+            | GateProcessState::Disabled { .. }
+            | GateProcessState::Shutdown => None,
+        }
+    }
+
+    fn ensure_describable(&self) -> Result<(), GateFailure> {
+        match &self.state {
+            GateProcessState::Disabled { .. } => {
+                Err(GateFailure::config("gate process is disabled"))
+            },
+            GateProcessState::Shutdown => Err(GateFailure::config("gate process was shut down")),
+            _ => Ok(()),
+        }
+    }
+
+    async fn run_describe(&mut self) -> Result<Describe, GateFailure> {
         let mut command = self.base_command("describe");
         command.stdin(Stdio::null());
         let mut child = SupervisedChild::spawn(command).map_err(|error| {
@@ -194,7 +239,7 @@ impl GateProcess {
         match timeout(deadline, read).await {
             Ok(Ok(describe)) => {
                 child.terminate(KILL_WAIT, KILL_WAIT).await;
-                self.describe = Some(describe.clone());
+                self.state = GateProcessState::Described(Box::new(describe.clone()));
                 Ok(describe)
             },
             Ok(Err(failure)) => {
@@ -213,11 +258,10 @@ impl GateProcess {
 
     /// Spawn `serve` and complete the `init`/`ready` handshake.
     pub async fn start(&mut self, init: InitFrame) -> Result<ReadyFrame, GateFailure> {
-        let Some(describe) = self.describe.clone() else {
-            return Err(GateFailure::config("describe must run before start"));
-        };
+        let describe = self.describe_for_start()?;
         validate_init(&init)?;
-        self.init = Some(init.clone());
+        let failures = self.failure_count();
+        self.begin_start(&init, &describe, failures);
         let mut command = self.base_command("serve");
         command.stdin(Stdio::piped());
         let mut child = SupervisedChild::spawn(command).map_err(|error| {
@@ -239,10 +283,13 @@ impl GateProcess {
         };
         match timeout(deadline, handshake).await {
             Ok(Ok(ready)) => {
-                self.child = Some(GateChild {
-                    child,
-                    stdin,
-                    stdout,
+                self.state = GateProcessState::Ready(LiveGate {
+                    session: self.take_restartable_session()?,
+                    child: Box::new(GateChild {
+                        child,
+                        stdin,
+                        stdout,
+                    }),
                 });
                 Ok(ready)
             },
@@ -260,58 +307,142 @@ impl GateProcess {
         }
     }
 
-    /// Run one check. The process is restarted after a process-level failure;
-    /// two consecutive process-level failures disable the gate for the run.
-    pub async fn check(&mut self, frame: CheckFrame) -> Result<DecisionFrame, GateCheckFailure> {
-        if let Some(failure) = &self.disabled_failure {
-            return Err(GateCheckFailure::Disabled {
-                failure: failure.clone(),
-            });
+    fn describe_for_start(&self) -> Result<Describe, GateFailure> {
+        match &self.state {
+            GateProcessState::New => Err(GateFailure::config("describe must run before start")),
+            GateProcessState::Described(describe) => Ok((**describe).clone()),
+            GateProcessState::Restartable(session) => Ok((*session.describe).clone()),
+            GateProcessState::Ready(_) => {
+                Err(GateFailure::config("gate process is already started"))
+            },
+            GateProcessState::Disabled { .. } => {
+                Err(GateFailure::config("gate process is disabled"))
+            },
+            GateProcessState::Shutdown => Err(GateFailure::config("gate process was shut down")),
         }
-        if self.child.is_none() {
-            let Some(init) = self.init.clone() else {
-                return Err(self.process_failure(GateFailure::config(
+    }
+
+    fn failure_count(&self) -> u8 {
+        match &self.state {
+            GateProcessState::Restartable(session) => session.consecutive_failures,
+            _ => 0,
+        }
+    }
+
+    fn begin_start(&mut self, init: &InitFrame, describe: &Describe, failures: u8) {
+        self.state = GateProcessState::Restartable(Box::new(GateSession {
+            describe: Box::new(describe.clone()),
+            init: init.clone(),
+            consecutive_failures: failures,
+        }));
+    }
+
+    fn take_restartable_session(&mut self) -> Result<Box<GateSession>, GateFailure> {
+        let GateProcessState::Restartable(session) =
+            std::mem::replace(&mut self.state, GateProcessState::Shutdown)
+        else {
+            return Err(GateFailure::config(
+                "gate process state changed during start",
+            ));
+        };
+        Ok(session)
+    }
+
+    /// Run one check. A child lost to a process failure or a oneshot teardown
+    /// is started again from the cached session; two consecutive process-level
+    /// failures disable the gate for the run.
+    pub async fn check(&mut self, frame: CheckFrame) -> Result<DecisionFrame, GateCheckFailure> {
+        self.ensure_ready().await?;
+        self.exchange(&frame).await
+    }
+
+    async fn ensure_ready(&mut self) -> Result<(), GateCheckFailure> {
+        match &self.state {
+            GateProcessState::Disabled { failure } => Err(GateCheckFailure::Disabled {
+                failure: failure.clone(),
+            }),
+            GateProcessState::Shutdown => Err(GateCheckFailure::Failure(GateFailure::config(
+                "gate process was shut down",
+            ))),
+            GateProcessState::New | GateProcessState::Described(_) => {
+                Err(GateCheckFailure::Failure(GateFailure::config(
                     "gate process is not started and has no init frame",
+                )))
+            },
+            GateProcessState::Restartable(session) => {
+                let init = session.init.clone();
+                if let Err(failure) = self.start(init).await {
+                    return Err(self.process_failure(failure));
+                }
+                Ok(())
+            },
+            GateProcessState::Ready(_) => Ok(()),
+        }
+    }
+
+    async fn exchange(&mut self, frame: &CheckFrame) -> Result<DecisionFrame, GateCheckFailure> {
+        let deadline = self.spec.check_timeout;
+        let exchange_result = {
+            let GateProcessState::Ready(live) = &mut self.state else {
+                return Err(self.process_failure(GateFailure::config(
+                    "gate process disappeared before the check",
                 )));
             };
-            if let Err(failure) = self.start(init).await {
-                return Err(self.process_failure(failure));
-            }
-        }
-        let Some(child) = self.child.as_mut() else {
-            return Err(self.process_failure(GateFailure::config(
-                "gate process disappeared before the check",
-            )));
+            let exchange = async {
+                write_frame(&mut live.child.stdin, frame).await?;
+                read_check_frame(&mut live.child.stdout, &frame.id).await
+            };
+            timeout(deadline, exchange).await
         };
-        let deadline = self.spec.check_timeout;
-        let exchange = async {
-            write_frame(&mut child.stdin, &frame).await?;
-            read_check_frame(&mut child.stdout, &frame.id).await
-        };
-        match timeout(deadline, exchange).await {
+        self.finish_exchange(exchange_result, deadline, &frame.id)
+    }
+
+    fn finish_exchange(
+        &mut self,
+        result: GateExchangeResult,
+        deadline: Duration,
+        frame_id: &str,
+    ) -> Result<DecisionFrame, GateCheckFailure> {
+        match result {
             Ok(Ok(Ok(decision))) => {
-                self.consecutive_process_failures = 0;
+                self.reset_process_failures();
                 Ok(decision)
             },
             Ok(Ok(Err(failure))) => {
-                self.consecutive_process_failures = 0;
+                self.reset_process_failures();
                 Err(GateCheckFailure::Failure(failure))
             },
             Ok(Err(failure)) => Err(self.process_failure(failure)),
             Err(_) => Err(self.process_failure(GateFailure::timeout(format!(
-                "check '{}' exceeded {}ms",
-                frame.id,
+                "check '{frame_id}' exceeded {}ms",
                 deadline.as_millis()
             )))),
         }
     }
 
     /// Send `shutdown`, close stdin, wait briefly, then terminate the process
-    /// group. Shutdown is best effort and never changes an outcome.
+    /// group. Shutdown is terminal for this process.
     pub async fn shutdown(&mut self) {
-        let Some(mut gate_child) = self.child.take() else {
-            return;
-        };
+        let previous = std::mem::replace(&mut self.state, GateProcessState::Shutdown);
+        if let GateProcessState::Ready(live) = previous {
+            Self::terminate_child(*live.child).await;
+        }
+    }
+
+    /// Tear down a oneshot child after one check while retaining the frames the
+    /// next check needs to start a fresh process.
+    async fn recycle(&mut self) {
+        let previous = std::mem::replace(&mut self.state, GateProcessState::Shutdown);
+        match previous {
+            GateProcessState::Ready(live) => {
+                Self::terminate_child(*live.child).await;
+                self.state = GateProcessState::Restartable(live.session);
+            },
+            other => self.state = other,
+        }
+    }
+
+    async fn terminate_child(mut gate_child: GateChild) {
         let frame = ShutdownFrame::new();
         drop(
             timeout(
@@ -357,24 +488,52 @@ impl GateProcess {
     }
 
     fn process_failure(&mut self, failure: GateFailure) -> GateCheckFailure {
-        self.consecutive_process_failures = self.consecutive_process_failures.saturating_add(1);
-        self.kill_child_now();
-        if self.consecutive_process_failures >= 2 {
-            self.disabled_failure = Some(failure.clone());
-        }
+        let state = std::mem::replace(&mut self.state, GateProcessState::Shutdown);
+        self.state = Self::record_process_failure(state, failure.clone());
         GateCheckFailure::Failure(failure)
     }
 
-    fn kill_child_now(&mut self) {
-        if let Some(mut gate_child) = self.child.take() {
-            gate_child.child.kill_now();
+    fn record_process_failure(state: GateProcessState, failure: GateFailure) -> GateProcessState {
+        match state {
+            GateProcessState::Ready(mut live) => {
+                live.child.child.kill_now();
+                live.session.consecutive_failures =
+                    live.session.consecutive_failures.saturating_add(1);
+                Self::after_process_failure(*live.session, failure)
+            },
+            GateProcessState::Restartable(mut session) => {
+                session.consecutive_failures = session.consecutive_failures.saturating_add(1);
+                Self::after_process_failure(*session, failure)
+            },
+            other => other,
+        }
+    }
+
+    fn after_process_failure(session: GateSession, failure: GateFailure) -> GateProcessState {
+        if session.consecutive_failures >= 2 {
+            GateProcessState::Disabled { failure }
+        } else {
+            GateProcessState::Restartable(Box::new(session))
+        }
+    }
+
+    fn reset_process_failures(&mut self) {
+        match &mut self.state {
+            GateProcessState::Ready(live) => live.session.consecutive_failures = 0,
+            GateProcessState::Restartable(session) => session.consecutive_failures = 0,
+            GateProcessState::New
+            | GateProcessState::Described(_)
+            | GateProcessState::Disabled { .. }
+            | GateProcessState::Shutdown => {},
         }
     }
 }
 
 impl Drop for GateProcess {
     fn drop(&mut self) {
-        self.kill_child_now();
+        if let GateProcessState::Ready(live) = &mut self.state {
+            live.child.child.kill_now();
+        }
     }
 }
 
@@ -707,7 +866,7 @@ impl crate::gates::composer::Gate for ProcessGate {
             let mut process = self.process.lock().await;
             let result = process.check(frame).await;
             if self.oneshot {
-                process.shutdown().await;
+                process.recycle().await;
             }
             drop(process);
             match result {

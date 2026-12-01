@@ -653,6 +653,8 @@ Cake runs the gates listed by `[tools.bash] gates` in order for `pre_tool` + `ba
 - If every enforce gate abstains or is allowlisted through, the command runs. That is a deliberate no-opinion allow: `data.gate` is `null`, and an enforce gate that always abstains is indistinguishable from no policy. A gate that cannot evaluate must send an error frame, never `abstain`. A chain with no enforce gate is not a chain: `bash.exec` has no decision, so Bash is disabled under the no-gate rule.
 - `mode = "shadow"` gates run beside the enforce chain and record their would-be decisions. A shadow decision, annotation, failure, or allowlist override never changes authorization and never short-circuits. Shadow gates still run when an enforce gate has already blocked, so the observation is available.
 
+The enforce chain resolves in one fixed order: a closed failure ends the check, then block, then the first warn, then the first allow, and otherwise no opinion.
+
 A gate cannot widen another gate's decision. A later allow cannot undo an earlier block; a gate's allowlist overrides only its own block; and only Cake applies an override.
 
 ### Lifecycle and framing
@@ -661,9 +663,9 @@ A gate cannot widen another gate's decision. A later allow cannot undo an earlie
 
 Requests may be concurrent: Cake may keep up to eight checks in flight for one gate. A gate may process them serially, but it must answer each with the matching `id`; responses may arrive out of order. A duplicate or unknown `id`, an unknown frame type, a protocol mismatch, a frame over the limit, stdout noise, or an early exit is a protocol failure for the gate process. Cake kills the process group and fails every in-flight check closed.
 
-On a per-check timeout, crash, or protocol failure, Cake kills the process group and fails that check closed unless the gate is `fail = "open"`. The next check starts a fresh process and repeats `init`. Two consecutive process-level failures disable the gate for the rest of the run; later checks follow the gate's `fail` mode, so an open gate records `failed_open` and continues while a closed gate fails immediately with the recorded class. A successful `ready` or completed check resets the count. `describe` is not repeated within the run. A `describe` or `init` failure is a startup failure: Cake writes a `gate_startup` failure record and follows the startup row in Configuration; it is not a per-check failure and `fail` does not apply.
+On a per-check timeout, crash, or protocol failure, Cake kills the process group and fails that check closed unless the gate is `fail = "open"`. The next check starts a fresh process and repeats `init`. Two consecutive process-level failures disable the gate for the rest of the run; later checks follow the gate's `fail` mode, so an open gate records `failed_open` and continues while a closed gate fails immediately with the recorded class. A completed check, whether it returns a decision or a gate error frame, resets the count; restarting the process does not. `describe` is not repeated within the run. A `describe` or `init` failure is a startup failure: Cake writes a `gate_startup` failure record and follows the startup row in Configuration; it is not a per-check failure and `fail` does not apply.
 
-At session end Cake sends `{"protocol":"cake-gate/1","type":"shutdown","id":"shutdown"}`, closes stdin, waits two seconds, then sends SIGTERM and finally kills the process group. A gate should exit `0` after flushing. Shutdown is best effort and never changes a task outcome.
+At session end Cake sends `{"protocol":"cake-gate/1","type":"shutdown","id":"shutdown"}`, closes stdin, waits two seconds, then sends SIGTERM and finally kills the process group. A gate should exit `0` after flushing. Shutdown is best effort and never changes a task outcome. End-of-session shutdown is terminal for a stdio gate: a later check fails instead of starting a new process. A oneshot gate uses the same teardown after each check and starts a fresh process for the next check.
 
 ### Telemetry
 

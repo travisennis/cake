@@ -708,71 +708,61 @@ fn base_decision_record(
     }
 }
 
-/// Internal composer state. It is intentionally free of I/O so the composition
-/// matrix can be tested without spawning a gate.
-struct Composer {
-    configs: Vec<GateStageConfig>,
-    command: String,
-    stages: Vec<StageOutcome>,
-    annotations: Vec<String>,
-    first_warn: Option<usize>,
-    first_allow: Option<usize>,
-    blocking: Option<usize>,
-    closed_failure: Option<(usize, GateFailure)>,
-    enforce_stopped: bool,
+/// Where the enforce chain stopped, or whether it is still running.
+#[derive(Debug, Default)]
+enum EnforceChain {
+    #[default]
+    Running,
+    Blocked {
+        index: usize,
+    },
+    ClosedFailure {
+        index: usize,
+        failure: GateFailure,
+    },
+    ShortCircuited,
 }
 
-impl Composer {
-    const fn new(configs: Vec<GateStageConfig>, command: String) -> Self {
-        Self {
-            configs,
-            command,
-            stages: Vec::new(),
-            annotations: Vec::new(),
-            first_warn: None,
-            first_allow: None,
-            blocking: None,
-            closed_failure: None,
-            enforce_stopped: false,
-        }
-    }
+/// The accumulator's final decision after applying composition precedence.
+#[derive(Debug)]
+enum CompositionDecision {
+    ClosedFailure { index: usize, failure: GateFailure },
+    Block { index: usize },
+    Warn { index: usize },
+    Allow { index: usize },
+    NoOpinion,
+}
 
+#[derive(Debug)]
+struct ComposerResolution {
+    decision: CompositionDecision,
+    annotations: Vec<String>,
+}
+
+/// The cross-stage state one composition accumulates.
+#[derive(Debug, Default)]
+struct ComposerAccumulator {
+    first_warn: Option<usize>,
+    first_allow: Option<usize>,
+    annotations: Vec<String>,
+    enforce_chain: EnforceChain,
+}
+
+impl ComposerAccumulator {
     const fn enforce_stopped(&self) -> bool {
-        self.enforce_stopped
+        !matches!(self.enforce_chain, EnforceChain::Running)
     }
 
-    fn last_stage(&self) -> Option<&StageOutcome> {
-        self.stages.last()
-    }
-
-    fn record(&mut self, config: &GateStageConfig, mut stage: StageOutcome) {
-        if config.mode == GateMode::Enforce && self.enforce_stopped {
+    fn record(&mut self, config: &GateStageConfig, stage: &mut StageOutcome, index: usize) {
+        if self.record_failure(config, stage, index) {
             return;
         }
-        let index = self.stages.len();
-        self.apply_override(config, &mut stage);
-        if config.mode == GateMode::Enforce {
-            if self.record_failure(config, &mut stage, index) {
-                self.push_stage(stage);
-                return;
-            }
-            if let Some(decision) = stage.decision {
-                self.apply_decision(config, &stage, index, decision);
-            }
-        }
-        self.push_stage(stage);
+        let Some(decision) = stage.decision else {
+            return;
+        };
+        self.record_decision(config, stage, index, decision);
     }
 
-    fn apply_override(&self, config: &GateStageConfig, stage: &mut StageOutcome) {
-        if stage.decision == Some(GateDecision::Block)
-            && config.allowlist.iter().any(|entry| entry == &self.command)
-        {
-            stage.overridden = true;
-        }
-    }
-
-    /// Record a failure. Returns true when the failure is closed and the chain
-    /// must stop; an open failure stays on the stage and the chain continues.
     fn record_failure(
         &mut self,
         config: &GateStageConfig,
@@ -786,12 +776,11 @@ impl Composer {
             stage.failed_open = true;
             return false;
         }
-        self.closed_failure = Some((index, failure));
-        self.enforce_stopped = true;
+        self.enforce_chain = EnforceChain::ClosedFailure { index, failure };
         true
     }
 
-    fn apply_decision(
+    fn record_decision(
         &mut self,
         config: &GateStageConfig,
         stage: &StageOutcome,
@@ -804,7 +793,7 @@ impl Composer {
                 self.first_allow.get_or_insert(index);
                 self.annotations.extend(stage.annotations.iter().cloned());
                 if config.short_circuit_on_allow && stage.short_circuit {
-                    self.enforce_stopped = true;
+                    self.enforce_chain = EnforceChain::ShortCircuited;
                 }
             },
             GateDecision::Warn => {
@@ -818,73 +807,151 @@ impl Composer {
             },
             GateDecision::Block if stage.overridden => {},
             GateDecision::Block => {
-                self.blocking = Some(index);
-                self.enforce_stopped = true;
+                self.enforce_chain = EnforceChain::Blocked { index };
             },
         }
     }
 
-    fn push_stage(&mut self, stage: StageOutcome) {
+    /// Resolve in fixed order: closed failure, block, first warn, first allow,
+    /// then no opinion.
+    fn resolve(self) -> ComposerResolution {
+        let Self {
+            first_warn,
+            first_allow,
+            annotations,
+            enforce_chain,
+        } = self;
+        let decision = match enforce_chain {
+            EnforceChain::ClosedFailure { index, failure } => {
+                CompositionDecision::ClosedFailure { index, failure }
+            },
+            EnforceChain::Blocked { index } => CompositionDecision::Block { index },
+            EnforceChain::Running | EnforceChain::ShortCircuited => match (first_warn, first_allow)
+            {
+                (Some(index), _) => CompositionDecision::Warn { index },
+                (None, Some(index)) => CompositionDecision::Allow { index },
+                (None, None) => CompositionDecision::NoOpinion,
+            },
+        };
+        ComposerResolution {
+            decision,
+            annotations,
+        }
+    }
+}
+
+/// Internal composer state. It is intentionally free of I/O so the composition
+/// matrix can be tested without spawning a gate.
+struct Composer {
+    configs: Vec<GateStageConfig>,
+    command: String,
+    stages: Vec<StageOutcome>,
+    accumulator: ComposerAccumulator,
+}
+
+impl Composer {
+    fn new(configs: Vec<GateStageConfig>, command: String) -> Self {
+        Self {
+            configs,
+            command,
+            stages: Vec::new(),
+            accumulator: ComposerAccumulator::default(),
+        }
+    }
+
+    const fn enforce_stopped(&self) -> bool {
+        self.accumulator.enforce_stopped()
+    }
+
+    fn last_stage(&self) -> Option<&StageOutcome> {
+        self.stages.last()
+    }
+
+    fn record(&mut self, config: &GateStageConfig, mut stage: StageOutcome) {
+        if config.mode == GateMode::Enforce && self.accumulator.enforce_stopped() {
+            return;
+        }
+        let index = self.stages.len();
+        self.apply_override(config, &mut stage);
+        if config.mode == GateMode::Enforce {
+            self.accumulator.record(config, &mut stage, index);
+        }
         self.stages.push(stage);
     }
 
+    fn apply_override(&self, config: &GateStageConfig, stage: &mut StageOutcome) {
+        if stage.decision == Some(GateDecision::Block)
+            && config.allowlist.iter().any(|entry| entry == &self.command)
+        {
+            stage.overridden = true;
+        }
+    }
+
     fn finish(self) -> Result<PipelineOutcome, GatePipelineError> {
-        if !self
-            .configs
+        let Self {
+            configs,
+            stages,
+            accumulator,
+            ..
+        } = self;
+        if !configs
             .iter()
             .any(|config| config.mode == GateMode::Enforce)
         {
             return Err(GatePipelineError::NoEnforceGate);
         }
-        if let Some((index, failure)) = self.closed_failure {
-            let gate = self
-                .configs
-                .get(index)
-                .map_or_else(|| "unknown".to_string(), |config| config.name.clone());
-            return Err(GatePipelineError::Check {
-                gate,
-                failure,
-                stages: self.stages,
-            });
-        }
-        let (authorization, verdict, deciding_index) = if let Some(index) = self.blocking {
-            let message = self
-                .stages
-                .get(index)
-                .map_or_else(String::new, |stage| sanitize_model_text(&stage.message));
-            (
-                PipelineAuthorization::Block { message },
-                Some(GateDecision::Block),
-                Some(index),
-            )
-        } else if let Some(index) = self.first_warn {
-            (
+        let ComposerResolution {
+            decision,
+            annotations,
+        } = accumulator.resolve();
+        let (authorization, verdict, deciding_index) = match decision {
+            CompositionDecision::ClosedFailure { index, failure } => {
+                let gate = configs
+                    .get(index)
+                    .map_or_else(|| "unknown".to_string(), |config| config.name.clone());
+                return Err(GatePipelineError::Check {
+                    gate,
+                    failure,
+                    stages,
+                });
+            },
+            CompositionDecision::Block { index } => {
+                let message = stages
+                    .get(index)
+                    .map_or_else(String::new, |stage| sanitize_model_text(&stage.message));
+                (
+                    PipelineAuthorization::Block { message },
+                    Some(GateDecision::Block),
+                    Some(index),
+                )
+            },
+            CompositionDecision::Warn { index } => (
                 PipelineAuthorization::Run,
                 Some(GateDecision::Warn),
                 Some(index),
-            )
-        } else {
-            (
+            ),
+            CompositionDecision::Allow { index } => (
                 PipelineAuthorization::Run,
-                self.first_allow.map(|_| GateDecision::Allow),
-                self.first_allow,
-            )
+                Some(GateDecision::Allow),
+                Some(index),
+            ),
+            CompositionDecision::NoOpinion => (PipelineAuthorization::Run, None, None),
         };
         let deciding_gate = deciding_index
-            .and_then(|index| self.stages.get(index))
+            .and_then(|index| stages.get(index))
             .map(|stage| stage.gate.clone());
-        let latency = self.stages.iter().fold(Duration::ZERO, |total, stage| {
+        let latency = stages.iter().fold(Duration::ZERO, |total, stage| {
             total.saturating_add(stage.latency)
         });
-        let overridden = self.stages.iter().any(|stage| stage.overridden);
+        let overridden = stages.iter().any(|stage| stage.overridden);
         Ok(PipelineOutcome {
             bypassed: false,
             authorization,
             verdict,
-            annotations: self.annotations,
+            annotations,
             overridden,
             latency,
-            stages: self.stages,
+            stages,
             deciding_gate,
         })
     }
