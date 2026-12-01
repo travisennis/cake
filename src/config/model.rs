@@ -86,6 +86,21 @@ pub enum ReasoningEffort {
 }
 
 impl ReasoningEffort {
+    /// Every effort level in provider order.
+    ///
+    /// A base model definition that omits `reasoning_efforts` expands this
+    /// full set into selectable variants. A definition that needs no variants
+    /// sets `reasoning_efforts = []`; one that needs a subset lists only that
+    /// subset.
+    pub const ALL: [Self; 6] = [
+        Self::None,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Xhigh,
+        Self::Max,
+    ];
+
     /// Wire vocabulary shared by identity snapshots and diagnostics.
     #[must_use]
     pub const fn as_str(self) -> &'static str {

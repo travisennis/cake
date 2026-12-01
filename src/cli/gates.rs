@@ -11,7 +11,7 @@ use crate::cli::{
     CHECK_SETTINGS_LOAD_FAILED, CmdRunner, CommandRunOptions, DiagnosticDocument, report_failure,
     settings_warnings,
 };
-use crate::config::gates::GateSettings;
+use crate::config::gates::{GateSettings, command_on_path};
 use crate::config::settings::{LoadedSettings, SettingsLoad};
 use crate::config::trust::{ProjectTrustReport, TrustState};
 use crate::config::{DataDir, SettingsLoader};
@@ -164,9 +164,14 @@ fn render_list_text(bypassed: bool, gates: &[GateListing]) -> String {
     for gate in gates {
         writeln!(
             output,
-            "  {}: command={} mode={} transport={} phases=pre_tool actions=bash.exec",
+            "  {}: command={} status={} mode={} transport={} phases=pre_tool actions=bash.exec",
             gate.name,
             gate.command.as_deref().unwrap_or("<missing>"),
+            if gate.available {
+                "available"
+            } else {
+                "missing"
+            },
             gate.mode,
             gate.transport
         )
@@ -178,6 +183,7 @@ fn render_list_text(bypassed: bool, gates: &[GateListing]) -> String {
 async fn run_doctor(json_output: bool, options: &CommandRunOptions<'_>) -> anyhow::Result<()> {
     let (load, cwd) = load_settings("gates doctor", json_output, options)?;
     let loaded = load.settings;
+    let implicit_unavailable = loaded.gates.implicit_gate_unavailable();
     let model = super::bash::selected_model(&loaded, options.model);
     let pipeline = crate::gates::runtime::start(
         &loaded.gates,
@@ -194,10 +200,16 @@ async fn run_doctor(json_output: bool, options: &CommandRunOptions<'_>) -> anyho
     pipeline.shutdown().await;
 
     if json_output {
-        print!("{}", render_doctor_json(&loaded, bypassed, &records)?);
+        print!(
+            "{}",
+            render_doctor_json(&loaded, bypassed, implicit_unavailable, &records)?
+        );
     } else {
         loaded.print_warnings();
-        print!("{}", render_doctor_text(bypassed, &records));
+        print!(
+            "{}",
+            render_doctor_text(bypassed, implicit_unavailable, &records)
+        );
     }
     Ok(())
 }
@@ -205,21 +217,38 @@ async fn run_doctor(json_output: bool, options: &CommandRunOptions<'_>) -> anyho
 fn render_doctor_json(
     loaded: &LoadedSettings,
     bypassed: bool,
+    implicit_unavailable: bool,
     records: &[crate::session_telemetry::GateStartupTelemetry],
 ) -> anyhow::Result<String> {
     DiagnosticDocument::new(
         "gates doctor",
         json!({ "count": records.len(), "bypassed": bypassed }),
         settings_warnings(&loaded.warnings),
-        json!({ "bypassed": bypassed, "gates": records }),
+        json!({
+            "bypassed": bypassed,
+            "implicit_safety_gate": {
+                "command": crate::config::gates::IMPLICIT_SAFETY_COMMAND,
+                "available": !implicit_unavailable,
+            },
+            "gates": records,
+        }),
     )
     .render()
 }
 
 fn render_doctor_text(
     bypassed: bool,
+    implicit_unavailable: bool,
     records: &[crate::session_telemetry::GateStartupTelemetry],
 ) -> String {
+    if implicit_unavailable {
+        return format!(
+            "Gate checks are unavailable: {} is not on PATH. Bash and BashSession run under \
+             the OS sandbox without an external command gate. Install it, or configure an \
+             explicit [tools.bash].gates list with a gate table to require a gate.\n",
+            crate::config::gates::IMPLICIT_SAFETY_COMMAND
+        );
+    }
     if bypassed {
         return "Gate checks are bypassed; Bash runs under its OS sandbox and every call records a bypass.\n".to_string();
     }
@@ -265,6 +294,7 @@ fn display_list(values: &[String]) -> String {
 struct GateListing {
     name: String,
     command: Option<String>,
+    available: bool,
     args: Vec<String>,
     mode: String,
     transport: String,
@@ -275,9 +305,11 @@ struct GateListing {
 
 impl GateListing {
     fn new(name: String, settings: GateSettings) -> Self {
+        let available = settings.command.as_deref().is_some_and(command_on_path);
         Self {
             name,
             command: settings.command,
+            available,
             args: settings.args.unwrap_or_default(),
             mode: settings.mode.unwrap_or_else(|| "enforce".to_string()),
             transport: settings.transport.unwrap_or_else(|| "stdio".to_string()),

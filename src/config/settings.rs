@@ -1596,7 +1596,10 @@ pub struct ModelDefinition {
     ///
     /// Each level generates a model named `<name>-<level>` that copies this
     /// definition and sets `reasoning_effort` to that level. The base entry
-    /// remains selectable with its own configuration.
+    /// remains selectable with its own configuration. Omitted means every
+    /// level in [`ReasoningEffort::ALL`] for a base entry; an entry whose own
+    /// name ends in a level suffix generates no variants unless it lists them
+    /// explicitly. `[]` disables generated variants.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_efforts: Option<Vec<ReasoningEffort>>,
     /// Reasoning summary mode (Responses API only)
@@ -2315,9 +2318,16 @@ impl SettingsLoader {
 
     /// Expand `reasoning_efforts` into selectable variants.
     ///
-    /// Each listed level produces `<name>-<level>` with `reasoning_effort` set
-    /// to the level and the generator field cleared. The base entry keeps its
-    /// `reasoning_efforts` so `debug models` shows what it generated.
+    /// An absent list expands the full default effort set for a base entry;
+    /// an entry whose own name ends in a level suffix is treated as an
+    /// explicit variant and expands nothing unless it lists levels. An
+    /// explicit empty list generates no variants, and an explicit non-empty
+    /// list generates exactly those levels. Each listed level produces
+    /// `<name>-<level>` with `reasoning_effort` set to the level and the
+    /// generator field cleared. The base entry keeps its configured list so
+    /// `debug models` shows what it generated. With the default set, an
+    /// explicit entry named `<name>-<level>` replaces that generated variant;
+    /// with an explicit list, a collision is an error.
     fn expand_model_variants(
         definitions: Vec<ModelDefinition>,
     ) -> Result<Vec<ModelDefinition>, SettingsError> {
@@ -2325,10 +2335,11 @@ impl SettingsLoader {
             definitions.iter().map(|def| def.name.clone()).collect();
         let mut expanded = Vec::with_capacity(definitions.len());
         for def in definitions {
-            let Some(levels) = def.reasoning_efforts.clone() else {
+            let (generate_all, levels) = variant_levels(&def);
+            if levels.is_empty() {
                 expanded.push(def);
                 continue;
-            };
+            }
             let template = def.clone();
             expanded.push(def);
             let mut seen = HashSet::new();
@@ -2341,6 +2352,9 @@ impl SettingsLoader {
                 }
                 let name = format!("{}-{}", template.name, level.as_str());
                 if explicit_names.contains(&name) {
+                    if generate_all {
+                        continue;
+                    }
                     return Err(SettingsError::GeneratedModelNameConflict {
                         base: template.name,
                         name,
@@ -2357,12 +2371,31 @@ impl SettingsLoader {
     }
 }
 
+/// The levels to generate for one definition and whether they are implicit.
+fn variant_levels(def: &ModelDefinition) -> (bool, Vec<ReasoningEffort>) {
+    match &def.reasoning_efforts {
+        Some(levels) => (false, levels.clone()),
+        None if has_effort_suffix(&def.name) => (false, Vec::new()),
+        None => (true, ReasoningEffort::ALL.to_vec()),
+    }
+}
+
+/// Whether a model name already ends in a reasoning-effort level suffix.
+///
+/// Such an entry is an explicit variant block, so it does not expand the
+/// default set into variants of its own unless it lists `reasoning_efforts`.
+fn has_effort_suffix(name: &str) -> bool {
+    ReasoningEffort::ALL
+        .iter()
+        .any(|level| name.ends_with(&format!("-{}", level.as_str())))
+}
+
 /// Whether `name` is a conventional environment variable name.
 ///
 /// This rejects a pasted credential or arbitrary text without validating that
 /// the variable exists. The caller never includes the rejected value in the
 /// error.
-fn is_valid_api_key_env(name: &str) -> bool {
+pub fn is_valid_api_key_env(name: &str) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return false;

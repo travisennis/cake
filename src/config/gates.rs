@@ -1,9 +1,13 @@
 //! Trusted gate configuration and legacy settings migration. No policy lives here.
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::gates::protocol::{MAX_ENV_NAMES, MAX_INIT_CONFIG_BYTES};
+
+/// Command launched by the auto-selected `safety` gate.
+pub const IMPLICIT_SAFETY_COMMAND: &str = "cake-safety-judge";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -125,7 +129,7 @@ impl GateConfiguration {
                 .collect();
         }
         let mut settings = GateSettings {
-            command: Some("cake-safety-judge".into()),
+            command: Some(IMPLICIT_SAFETY_COMMAND.into()),
             models: Some(vec![
                 legacy.model.clone().unwrap_or_else(|| "default".into()),
             ]),
@@ -144,6 +148,50 @@ impl GateConfiguration {
             }));
         }
         vec![("safety".into(), settings)]
+    }
+
+    /// Whether the implicit `safety` gate's command is absent from `PATH`.
+    ///
+    /// An absent explicit selection means the auto-detected safety gate. When
+    /// its command is not installed, the run proceeds without an external
+    /// command gate instead of removing Bash; an explicit `gates` list keeps
+    /// the fail-closed behavior.
+    #[must_use]
+    pub fn implicit_gate_unavailable(&self) -> bool {
+        self.selection.is_none() && !command_on_path(IMPLICIT_SAFETY_COMMAND)
+    }
+}
+
+/// Whether `command` resolves to an executable file through `PATH`.
+///
+/// A command containing a path separator is checked directly; every other
+/// name is searched in order through the `PATH` entries.
+#[must_use]
+pub fn command_on_path(command: &str) -> bool {
+    let path = Path::new(command);
+    if path.components().count() > 1 {
+        return is_executable_file(path);
+    }
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|directory| is_executable_file(&directory.join(command)))
+    })
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
     }
 }
 

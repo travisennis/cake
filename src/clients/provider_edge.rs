@@ -182,7 +182,13 @@ impl Backend {
         request: Vec<u8>,
     ) -> anyhow::Result<reqwest::Response> {
         let request = self.build_http_request(client, config, session_id, request);
-        Ok(request.send().await?)
+        request.send().await.map_err(|error| {
+            let error = anyhow::Error::new(error);
+            match crate::clients::tls::trust_hint(&error) {
+                Some(hint) => error.context(hint),
+                None => error,
+            }
+        })
     }
 
     pub(super) async fn send_request(

@@ -116,7 +116,7 @@ pub enum Commands {
     Bash(BashCommand),
     /// Inspect and validate configured policy gates
     Gates(GatesCommand),
-    /// Create `.cake/` project scaffolding and a behavior-preserving settings file
+    /// Create project scaffolding or the global settings file
     Init(InitCommand),
     /// Manage configured MCP server definitions
     Mcp(McpCommand),

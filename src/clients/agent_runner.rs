@@ -23,7 +23,9 @@ use crate::session_telemetry::{
 use crate::types::{ApiAttemptTerminalClass, ReportedUsage, UsagePresence};
 
 pub(super) fn build_http_client(disable_connection_reuse: bool) -> reqwest::Client {
-    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
+    let mut builder = crate::clients::tls::apply_root_certificates(
+        reqwest::Client::builder().connect_timeout(Duration::from_secs(10)),
+    );
 
     if disable_connection_reuse {
         builder = builder.pool_max_idle_per_host(0);

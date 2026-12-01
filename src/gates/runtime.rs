@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::config::gates::{GateConfiguration, GateSettings};
+use crate::config::gates::{GateConfiguration, GateSettings, IMPLICIT_SAFETY_COMMAND};
 use crate::config::settings::JudgeSettings;
 use crate::config::{ModelConfig, ModelDefinition};
 use crate::gates::composer::{
@@ -22,6 +22,14 @@ pub async fn start(
     no_gate: bool,
 ) -> Result<GatePipeline, GatePipelineError> {
     if configuration.bypassed(legacy, no_gate) {
+        return Ok(GatePipeline::bypass());
+    }
+    if configuration.implicit_gate_unavailable() {
+        eprintln!(
+            "warning: {IMPLICIT_SAFETY_COMMAND} was not found on PATH; Bash and BashSession run \
+             under the OS sandbox without an external command gate. Install \
+             {IMPLICIT_SAFETY_COMMAND}, or configure an explicit gate to require one."
+        );
         return Ok(GatePipeline::bypass());
     }
     let mut startups = Vec::new();

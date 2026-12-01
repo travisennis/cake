@@ -41,7 +41,15 @@ The binary is written to `target/release/cake`. Contributors should follow [CONT
 
 ## Configure a model
 
-Create `$XDG_CONFIG_HOME/cake/settings.toml`, or `~/.config/cake/settings.toml` when `XDG_CONFIG_HOME` is unset:
+Create the global settings file with the onboarding command:
+
+```bash
+cake init --global
+```
+
+The command prompts for the model entry name, provider model ID, base URL, API key environment variable, and API type, then writes `$XDG_CONFIG_HOME/cake/settings.toml` (or `~/.config/cake/settings.toml` when `XDG_CONFIG_HOME` is unset). `cake init --global --template` writes a commented reference instead, and the same options can be passed as flags (`--name`, `--model-id`, `--base-url`, `--api-key-env`, `--api-type`) for scripted setup.
+
+Or create the file manually:
 
 ```toml
 default_model = "openrouter"
@@ -59,6 +67,8 @@ Then export the API key named by `api_key_env`:
 ```bash
 export OPENROUTER_API_KEY="..."
 ```
+
+Every base model definition generates every reasoning-effort level as a selectable `<name>-<level>` variant by default; set `reasoning_efforts = []` to disable variants for an entry or list a subset such as `["low", "high"]`. Provider certificates are verified against the operating-system trust store. If the endpoint uses a private or self-signed CA, set `CAKE_CA_BUNDLE` to a PEM bundle containing its root certificate before running Cake.
 
 Model definitions are global-only. Project settings may be placed in `.cake/settings.toml`, but a project may only select a global model by name; a project `[[models]]` entry is rejected. Low-authority project settings load without a trust record; authority-bearing settings (sandbox grants, gates, `system_prompt`, `skills.path`), project hooks, project toolbox executables, and project MCP servers require `cake trust`. Run `cake trust` after reviewing a checkout, or use `--trust-project` for one CI invocation and `--no-project-config` to ignore project `.cake/` configuration. See [Configuration](docs/configuration.md#project-trust) for the trust classes, model fields, precedence, profiles, skills, prompts, hooks, toolbox tools, and MCP servers.
 

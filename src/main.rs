@@ -86,6 +86,7 @@ pub enum OutputFormat {
 #[command(author, version, about, long_about = None)]
 #[command(after_help = "\
 Examples:
+  cake init --global
   cake \"summarize the uncommitted changes\"
   cake --output-format json \"summarize the failing build\" | jq -r '.result'
   cake --model zen --sandbox read-only \"explain src/main.rs\"
@@ -455,7 +456,8 @@ impl CodingAssistant {
                 None => {
                     anyhow::bail!(
                         "No model specified. cake needs a model configuration to run.\n\n\
-                        Set up ~/.config/cake/settings.toml with at least one model:\n\n\
+                        Create the global settings file with 'cake init --global', or add a model \
+                        to ~/.config/cake/settings.toml:\n\n\
                           default_model = \"zen\"\n\n\
                           [[models]]\n\
                           name = \"zen\"\n\
@@ -3415,6 +3417,11 @@ async fn main() -> std::process::ExitCode {
             return exit_code::classify(&e);
         },
     };
+
+    if let Err(error) = crate::clients::validate_tls_environment() {
+        CliOutputSink::write_error(&error);
+        return std::process::ExitCode::from(exit_code::code::INPUT_ERROR);
+    }
 
     _ = logger::configure(&data_dir.get_cache_dir());
 

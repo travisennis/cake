@@ -75,11 +75,20 @@ fn settings_group(facts: &DoctorFacts<'_>) -> DoctorGroup {
     let mut group = DoctorGroup::new(GroupId::Settings);
     for source in facts.sources {
         if source.origin == "global" {
-            group.push(DoctorCheck::ok(
-                CHECK_SETTINGS_GLOBAL,
-                "Global settings",
-                format!("{} ({})", source.path, presence(source.present)),
-            ));
+            if source.present {
+                group.push(DoctorCheck::ok(
+                    CHECK_SETTINGS_GLOBAL,
+                    "Global settings",
+                    format!("{} ({})", source.path, presence(source.present)),
+                ));
+            } else {
+                group.push(DoctorCheck::warning(
+                    CHECK_SETTINGS_GLOBAL,
+                    "Global settings",
+                    format!("{} (not present)", source.path),
+                    summary_fix("run `cake init --global` to create the global settings file"),
+                ));
+            }
         } else {
             group.push(DoctorCheck::ok(
                 CHECK_SETTINGS_PROJECT,

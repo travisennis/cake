@@ -26,12 +26,14 @@ mod responses;
 mod responses_types;
 pub mod retry;
 pub mod termination;
+mod tls;
 pub mod tool_output;
 mod tools;
 
 pub use agent::Agent;
 #[doc(inline)]
 pub use backend::ToolChoice;
+pub use tls::validate_environment as validate_tls_environment;
 pub use tools::ToolContext;
 pub use tools::format_tool_list_section_with_mcp_and_skill_search;
 pub use tools::skill_search_enabled;
