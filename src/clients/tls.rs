@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -18,6 +19,13 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use reqwest::{Certificate, ClientBuilder};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{WebPkiServerVerifier, verify_server_name};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::server::ParsedCertificate;
+use rustls::{CertificateError, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls_platform_verifier::Verifier as PlatformVerifier;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -31,7 +39,8 @@ certificate does not chain to a trusted root. If the endpoint uses a private or 
 set CAKE_CA_BUNDLE to a PEM bundle containing its root certificate, or install the CA in the \
 operating-system trust store. If the server sends only its leaf certificate, include the missing \
 intermediate in the bundle or ask the provider to fix its chain. In an interactive text run, \
-Cake can show the certificate and offer to pin it for this host.";
+Cake can pin the exact leaf certificate for this host; the pin still checks the host name, \
+validity window, and extended key usage.";
 
 const EXPIRED_HINT: &str = "TLS certificate verification failed: the provider's certificate is \
 expired or not yet valid. Check the system clock and ask the provider to renew its certificate.";
@@ -42,8 +51,28 @@ valid for the host in the configured base_url. Check base_url for a wrong host n
 const EKU_HINT: &str = "TLS certificate verification failed: the provider's certificate is not \
 valid for server authentication. Ask the provider to fix its certificate's extended key usage.";
 
-static EXTRA_ROOTS: OnceLock<Result<Vec<Certificate>, String>> = OnceLock::new();
+static EXTRA_ROOTS: OnceLock<Result<ExtraRoots, String>> = OnceLock::new();
 static TRUST_PROMPTS: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Default)]
+struct ExtraRoots {
+    reqwest: Vec<Certificate>,
+    rustls: Vec<CertificateDer<'static>>,
+}
+
+/// A verifier for one exact leaf certificate.
+///
+/// The wrapped webpki verifier is rooted at the pinned leaf. For a
+/// non-self-signed leaf it returns `UnknownIssuer` only after checking the
+/// leaf's validity, basic constraints, and extended key usage; the host name
+/// is checked separately. Handshake signatures are delegated to the platform
+/// verifier, so the pin never skips the TLS key proof.
+#[derive(Debug)]
+struct PinnedLeafVerifier {
+    sha256: [u8; 32],
+    leaf_verifier: Arc<WebPkiServerVerifier>,
+    fallback: Arc<dyn ServerCertVerifier>,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct TrustStore {
@@ -94,30 +123,162 @@ pub fn validate_environment() -> anyhow::Result<()> {
     validate_trust_store().map_err(anyhow::Error::msg)
 }
 
-/// Add configured extra roots while keeping full certificate verification.
+/// Apply configured extra roots and the saved host pin.
 ///
-/// Environment roots apply to every provider. The saved trust record applies
-/// only when its host key matches `base_url`, so a leaf pin for a development
-/// server cannot be used for another provider.
-pub fn apply_root_certificates(builder: ClientBuilder, base_url: &str) -> ClientBuilder {
-    let builder = match extra_roots() {
-        Ok(certificates) => certificates.iter().fold(builder, |builder, certificate| {
+/// Environment roots apply to every provider. A saved trust record replaces
+/// the normal chain verifier only when its host key matches `base_url`; the
+/// verifier still checks the leaf host name, validity, extended key usage,
+/// and handshake signature. A pin for a development server cannot be used for
+/// another provider.
+pub fn apply_tls_trust(builder: ClientBuilder, base_url: &str) -> ClientBuilder {
+    let builder = add_extra_roots(builder);
+    match trusted_host_der(base_url) {
+        Ok(Some(der)) => match build_pinned_config(&der) {
+            Ok(config) => builder.tls_backend_preconfigured(config),
+            Err(message) => {
+                eprintln!("warning: {message}; using the saved certificate as a root");
+                add_pinned_root(builder, &der)
+            },
+        },
+        Ok(None) => builder,
+        Err(message) => {
+            eprintln!("warning: {message}; ignoring the saved TLS trust for this run");
+            builder
+        },
+    }
+}
+
+fn add_extra_roots(builder: ClientBuilder) -> ClientBuilder {
+    match extra_roots() {
+        Ok(roots) => roots.reqwest.iter().fold(builder, |builder, certificate| {
             builder.add_root_certificate(certificate.clone())
         }),
         Err(message) => {
             eprintln!("warning: {message}; using the operating-system trust store only");
             builder
         },
-    };
+    }
+}
 
-    match trusted_host_certificates(base_url) {
-        Ok(certificates) => certificates.iter().fold(builder, |builder, certificate| {
-            builder.add_root_certificate(certificate.clone())
-        }),
-        Err(message) => {
-            eprintln!("warning: {message}; ignoring the saved TLS trust for this run");
+fn add_pinned_root(builder: ClientBuilder, der: &[u8]) -> ClientBuilder {
+    match Certificate::from_der(der) {
+        Ok(certificate) => builder.add_root_certificate(certificate),
+        Err(error) => {
+            eprintln!("warning: failed to reuse the saved TLS certificate as a root: {error}");
             builder
         },
+    }
+}
+
+fn build_pinned_config(der: &[u8]) -> Result<rustls::ClientConfig, String> {
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    let certificate = CertificateDer::from(der.to_vec());
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate).map_err(|error| {
+        format!("failed to use the saved TLS certificate as a trust anchor: {error}")
+    })?;
+    let leaf_verifier =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+            .build()
+            .map_err(|error| {
+                format!("failed to build the saved TLS certificate verifier: {error}")
+            })?;
+    let extra = extra_root_ders();
+    let fallback: Arc<dyn ServerCertVerifier> = if extra.is_empty() {
+        Arc::new(PlatformVerifier::new(provider.clone()).map_err(|error| {
+            format!("failed to load the platform certificate verifier: {error}")
+        })?)
+    } else {
+        Arc::new(
+            PlatformVerifier::new_with_extra_roots(extra.iter().cloned(), provider.clone())
+                .map_err(|error| {
+                    format!("failed to load the platform certificate verifier: {error}")
+                })?,
+        )
+    };
+    let digest = Sha256::digest(der);
+    let mut sha256 = [0_u8; 32];
+    sha256.copy_from_slice(&digest);
+    let verifier = PinnedLeafVerifier {
+        sha256,
+        leaf_verifier,
+        fallback,
+    };
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(rustls::ALL_VERSIONS)
+        .map_err(|error| format!("failed to build the TLS configuration: {error}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(config)
+}
+
+fn extra_root_ders() -> &'static [CertificateDer<'static>] {
+    match extra_roots() {
+        Ok(roots) => &roots.rustls,
+        Err(_) => &[],
+    }
+}
+
+impl ServerCertVerifier for PinnedLeafVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if Sha256::digest(end_entity.as_ref()).as_slice() != self.sha256 {
+            return self.fallback.verify_server_cert(
+                end_entity,
+                intermediates,
+                server_name,
+                ocsp_response,
+                now,
+            );
+        }
+
+        match self.leaf_verifier.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) {
+            Ok(verified) => Ok(verified),
+            Err(rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)) => {
+                let certificate = ParsedCertificate::try_from(end_entity)?;
+                verify_server_name(&certificate, server_name)?;
+                Ok(ServerCertVerified::assertion())
+            },
+            Err(error) => Err(error),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.fallback.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.fallback.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.fallback.supported_verify_schemes()
     }
 }
 
@@ -174,6 +335,9 @@ pub async fn offer_trust(base_url: &str) -> anyhow::Result<bool> {
         .as_ref()
         .is_some_and(|entry| entry.sha256.eq_ignore_ascii_case(&actual))
     {
+        eprintln!(
+            "The saved TLS certificate for {host} matches this server, but the connection still failed verification."
+        );
         return Ok(false);
     }
 
@@ -187,8 +351,9 @@ pub async fn offer_trust(base_url: &str) -> anyhow::Result<bool> {
         );
     }
     eprintln!(
-        "Cake can save this leaf certificate as a trust anchor for {host} only. \
-         Host name, expiry, and key usage are still checked; a rotated certificate will fail."
+        "Cake can pin this exact leaf certificate for {host} only. \
+         Host name, validity window, and extended key usage are still checked; \
+         a rotated certificate will fail."
     );
     eprintln!(
         "Verify this fingerprint with the server operator over a separate channel before approving."
@@ -212,29 +377,44 @@ fn classify_trust_error(error: &anyhow::Error) -> Option<TrustErrorKind> {
         .collect::<Vec<_>>()
         .join("\n")
         .to_ascii_lowercase();
-    if text.contains("unknownissuer")
-        || text.contains("unknown issuer")
-        || (text.contains("certificate") && text.contains("not trusted"))
-    {
-        return Some(TrustErrorKind::UnknownIssuer);
+    if is_unknown_issuer(&text) {
+        Some(TrustErrorKind::UnknownIssuer)
+    } else if is_expired(&text) {
+        Some(TrustErrorKind::Expired)
+    } else if is_name_error(&text) {
+        Some(TrustErrorKind::Name)
+    } else if is_eku_error(&text) {
+        Some(TrustErrorKind::Eku)
+    } else {
+        None
     }
-    if text.contains("certificate") && text.contains("expired") {
-        return Some(TrustErrorKind::Expired);
-    }
-    if text.contains("notvalidforname") || text.contains("not valid for name") {
-        return Some(TrustErrorKind::Name);
-    }
-    if text.contains("ekuerror") {
-        return Some(TrustErrorKind::Eku);
-    }
-    None
 }
 
-fn extra_roots() -> &'static Result<Vec<Certificate>, String> {
+fn is_unknown_issuer(text: &str) -> bool {
+    text.contains("unknownissuer")
+        || text.contains("unknown issuer")
+        || (text.contains("certificate") && text.contains("not trusted"))
+}
+
+fn is_expired(text: &str) -> bool {
+    text.contains("certificate") && text.contains("expired")
+}
+
+fn is_name_error(text: &str) -> bool {
+    text.contains("notvalidforname") || text.contains("not valid for name")
+}
+
+fn is_eku_error(text: &str) -> bool {
+    text.contains("ekuerror")
+        || text.contains("invalidpurpose")
+        || text.contains("extended key usage")
+}
+
+fn extra_roots() -> &'static Result<ExtraRoots, String> {
     EXTRA_ROOTS.get_or_init(load_extra_roots)
 }
 
-fn load_extra_roots() -> Result<Vec<Certificate>, String> {
+fn load_extra_roots() -> Result<ExtraRoots, String> {
     let mut paths = Vec::new();
     for variable in [CA_BUNDLE_ENV, SSL_CERT_FILE_ENV] {
         let Some(value) = std::env::var_os(variable).filter(|value| !value.is_empty()) else {
@@ -246,7 +426,7 @@ fn load_extra_roots() -> Result<Vec<Certificate>, String> {
         }
     }
 
-    let mut certificates = Vec::new();
+    let mut roots = ExtraRoots::default();
     for path in paths {
         let bytes = std::fs::read(&path).map_err(|error| {
             format!(
@@ -254,21 +434,33 @@ fn load_extra_roots() -> Result<Vec<Certificate>, String> {
                 path.display()
             )
         })?;
-        let parsed = Certificate::from_pem_bundle(&bytes).map_err(|error| {
-            format!(
-                "failed to parse the TLS certificate bundle {} as PEM: {error}",
-                path.display()
-            )
-        })?;
+        let parsed = CertificateDer::pem_slice_iter(&bytes)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| {
+                format!(
+                    "failed to parse the TLS certificate bundle {} as PEM: {error}",
+                    path.display()
+                )
+            })?;
         if parsed.is_empty() {
             return Err(format!(
                 "the TLS certificate bundle {} contains no PEM certificates",
                 path.display()
             ));
         }
-        certificates.extend(parsed);
+        for certificate in parsed {
+            let reqwest_certificate =
+                Certificate::from_der(certificate.as_ref()).map_err(|error| {
+                    format!(
+                        "failed to use the TLS certificate bundle {}: {error}",
+                        path.display()
+                    )
+                })?;
+            roots.reqwest.push(reqwest_certificate);
+            roots.rustls.push(certificate);
+        }
     }
-    Ok(certificates)
+    Ok(roots)
 }
 
 async fn capture_leaf_certificate(base_url: &str) -> anyhow::Result<Vec<u8>> {
@@ -318,15 +510,15 @@ fn trust_record_path() -> PathBuf {
     trust_dir().join(TRUST_RECORD)
 }
 
-fn trusted_host_certificates(base_url: &str) -> Result<Vec<Certificate>, String> {
+fn trusted_host_der(base_url: &str) -> Result<Option<Vec<u8>>, String> {
     let Some(host) = host_key(base_url) else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let store = load_trust_store()?;
     let Some(entry) = store.hosts.get(&host) else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
-    read_trusted_certificates(entry)
+    read_trusted_der(entry).map(Some)
 }
 
 fn load_trust_store() -> Result<TrustStore, String> {
@@ -349,32 +541,25 @@ fn load_trust_store() -> Result<TrustStore, String> {
 fn validate_trust_store() -> Result<(), String> {
     let store = load_trust_store()?;
     for (host, entry) in &store.hosts {
-        read_trusted_certificates(entry)
+        read_trusted_der(entry)
             .map_err(|error| format!("the saved TLS certificate for {host} is invalid: {error}"))?;
     }
     Ok(())
 }
 
-fn read_trusted_certificates(entry: &TrustedHost) -> Result<Vec<Certificate>, String> {
+fn read_trusted_der(entry: &TrustedHost) -> Result<Vec<u8>, String> {
     let path = trust_dir().join(&entry.certificate);
     let bytes = std::fs::read(&path)
         .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
-    let certificates = Certificate::from_pem_bundle(&bytes)
-        .map_err(|error| format!("failed to parse {} as PEM: {error}", path.display()))?;
-    if certificates.is_empty() {
-        return Err(format!(
-            "the TLS certificate file {} contains no PEM certificates",
-            path.display()
-        ));
-    }
-    let actual = fingerprint(&first_pem_der(&bytes)?);
+    let der = first_pem_der(&bytes)?;
+    let actual = fingerprint(&der);
     if !entry.sha256.eq_ignore_ascii_case(&actual) {
         return Err(format!(
             "{} does not match its recorded fingerprint",
             path.display()
         ));
     }
-    Ok(certificates)
+    Ok(der)
 }
 
 fn save_trusted_host(host: &str, der: &[u8]) -> Result<PathBuf, String> {

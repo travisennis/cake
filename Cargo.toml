@@ -38,6 +38,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
 reqwest = { version = "0.13.4", features = ["json"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls-platform-verifier = "0.7.0"
 serde = { version = "1.0.228", features = ["derive", "rc"] }
 sha2 = "0.11"
 serde_json = "1.0.150"

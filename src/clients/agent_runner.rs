@@ -26,7 +26,7 @@ pub(super) fn build_http_client(
     config: &ResolvedModelConfig,
     disable_connection_reuse: bool,
 ) -> reqwest::Client {
-    let mut builder = crate::clients::tls::apply_root_certificates(
+    let mut builder = crate::clients::tls::apply_tls_trust(
         reqwest::Client::builder().connect_timeout(Duration::from_secs(10)),
         &config.model_config.base_url,
     );

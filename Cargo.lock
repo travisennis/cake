@@ -260,6 +260,8 @@ dependencies = [
  "landlock",
  "libc",
  "reqwest",
+ "rustls",
+ "rustls-platform-verifier",
  "serde",
  "serde-saphyr",
  "serde_json",
