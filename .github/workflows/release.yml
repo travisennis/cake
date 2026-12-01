@@ -59,6 +59,29 @@ jobs:
           ./target/x86_64-unknown-linux-gnu/release/cake --version
           ./target/x86_64-unknown-linux-gnu/release/cake --help >/dev/null
 
+      - name: Smoke test macOS binary
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          if [ "${{ runner.arch }}" = "X64" ]; then
+            binary=target/x86_64-apple-darwin/release/cake
+          else
+            binary=target/aarch64-apple-darwin/release/cake
+          fi
+          "$binary" --version
+          "$binary" --help >/dev/null
+
+      - name: Verify macOS architectures
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          x86_arch="$(lipo -archs target/x86_64-apple-darwin/release/cake)"
+          arm_arch="$(lipo -archs target/aarch64-apple-darwin/release/cake)"
+          echo "x86_64 target: $x86_arch"
+          echo "arm64 target: $arm_arch"
+          [ "$x86_arch" = "x86_64" ]
+          [ "$arm_arch" = "arm64" ]
+
       - name: Prepare artifacts
         run: |
           set -euo pipefail
