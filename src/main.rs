@@ -378,13 +378,6 @@ impl CodingAssistant {
     /// Maximum size in bytes for stdin input before it is rejected.
     const MAX_STDIN_SIZE: u64 = 10 * 1024 * 1024;
 
-    /// Maximum number of `Stop`-hook follow-up turns one invocation may run.
-    const MAX_STOP_FOLLOW_UPS: u32 = 1;
-
-    /// Marker identifying the synthetic user message that carries `Stop` hook
-    /// follow-up context. It is not human input.
-    const STOP_FOLLOW_UP_MARKER: &str = "[Stop hook follow-up]";
-
     /// Read content from stdin if available (non-terminal).
     ///
     /// If stdin is a pipe or redirected file, the user explicitly connected
@@ -1687,42 +1680,37 @@ impl CodingAssistant {
         )
         .await?;
 
-        let max_follow_ups = if follow_ups_allowed {
-            Self::MAX_STOP_FOLLOW_UPS
-        } else {
-            0
-        };
-        let mut prompt = content.to_string();
-        let mut intermediate = Vec::new();
-        let mut follow_ups_run = 0_u32;
+        let mut follow_ups = StopFollowUpState::new(content, follow_ups_allowed);
 
         let result = loop {
-            let result = client.send(prompt).await;
+            let result = client.send(follow_ups.prompt().to_owned()).await;
             let Ok(text) = &result else {
                 break result;
             };
 
-            let outcome = run_stop_hook(hook_runner, text, follow_ups_run, max_follow_ups).await;
-            let Some(follow_up_context) =
-                Self::stop_follow_up_context(&outcome, follow_ups_run, max_follow_ups)
-            else {
+            let outcome = run_stop_hook(
+                hook_runner,
+                text,
+                follow_ups.follow_up_index(),
+                follow_ups.max_follow_ups(),
+            )
+            .await;
+            let Some(follow_up) = follow_ups.pending_follow_up(&outcome) else {
                 break result;
             };
 
-            if let Err(error) = output.render_intermediate(text, Self::STOP_FOLLOW_UP_MARKER) {
+            if let Err(error) = output.render_intermediate(text, StopFollowUpState::MARKER) {
                 if CliOutputSink::is_closed_output(&error) {
                     break result;
                 }
                 return Err(error);
             }
-            intermediate.push(text.clone());
-            follow_ups_run += 1;
+            let follow_up_index = follow_up.record(text);
             tracing::info!(
                 target: "cake::hooks",
-                follow_up_index = follow_ups_run,
+                follow_up_index,
                 "Stop hook requested a follow-up turn"
             );
-            prompt = Self::stop_follow_up_prompt(&follow_up_context);
         };
 
         let duration_ms = start.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
@@ -1730,7 +1718,7 @@ impl CodingAssistant {
         Ok(TurnResult {
             result,
             duration_ms,
-            intermediate,
+            intermediate: follow_ups.into_intermediate(),
         })
     }
 
@@ -1789,29 +1777,6 @@ impl CodingAssistant {
         })
     }
 
-    /// The context for one follow-up turn, or `None` when the hook did not ask,
-    /// the budget is spent, or there is nothing to deliver.
-    fn stop_follow_up_context(
-        outcome: &StopHookOutcome,
-        follow_ups_run: u32,
-        max_follow_ups: u32,
-    ) -> Option<String> {
-        if !outcome.follow_up || follow_ups_run >= max_follow_ups {
-            return None;
-        }
-        outcome
-            .context
-            .clone()
-            .filter(|context| !context.is_empty())
-    }
-
-    /// The synthetic user message that carries follow-up context. The marker
-    /// keeps the turn out of the human's voice in the transcript and on the
-    /// wire.
-    fn stop_follow_up_prompt(context: &str) -> String {
-        format!("{}\n{context}", Self::STOP_FOLLOW_UP_MARKER)
-    }
-
     /// Run everything that precedes `client.send()`: the session-start and
     /// prompt-submit hooks, the output-schema and prompt-context records, the
     /// task-start record, and history repair.
@@ -1856,7 +1821,117 @@ impl CodingAssistant {
     }
 }
 
+/// One root invocation's `Stop`-hook follow-up sequence.
+///
+/// The sequence owns the current prompt, the follow-up counter, the
+/// output-schema suppression, and the earlier responses a follow-up
+/// superseded. It starts with the human prompt and advances only after a
+/// successful turn: [`Self::pending_follow_up`] permits at most one follow-up,
+/// and recording it spends the budget, keeps the response as an intermediate
+/// result, and replaces the prompt with the synthetic message carrying the
+/// hook's context. A failed send, a closed output sink, or a terminal turn
+/// error ends the sequence without advancing it.
+///
+/// The cap lives here and is reported to the hook, never trusted to it. Each
+/// follow-up is a fresh `Agent::send`, so per-send recovery budgets reset;
+/// run-scoped counters and latches on `Agent` persist.
+#[derive(Debug)]
+struct StopFollowUpState {
+    prompt: String,
+    intermediate: Vec<String>,
+    follow_ups_run: u32,
+    follow_ups_allowed: bool,
+}
+
+impl StopFollowUpState {
+    /// Maximum number of `Stop`-hook follow-up turns one invocation may run.
+    const MAX_FOLLOW_UPS: u32 = 1;
+
+    /// Marker identifying the synthetic user message that carries `Stop` hook
+    /// follow-up context. It is not human input.
+    const MARKER: &str = "[Stop hook follow-up]";
+
+    /// Start the sequence. `follow_ups_allowed` is false when
+    /// `--output-schema` makes the final answer strict, so no later turn may
+    /// run outside that schema.
+    fn new(content: &str, follow_ups_allowed: bool) -> Self {
+        Self {
+            prompt: content.to_owned(),
+            intermediate: Vec::new(),
+            follow_ups_run: 0,
+            follow_ups_allowed,
+        }
+    }
+
+    fn prompt(&self) -> &str {
+        &self.prompt
+    }
+
+    /// Follow-ups already run, for the `Stop` payload.
+    const fn follow_up_index(&self) -> u32 {
+        self.follow_ups_run
+    }
+
+    /// Total follow-up budget, for the `Stop` payload.
+    const fn max_follow_ups(&self) -> u32 {
+        if self.follow_ups_allowed {
+            Self::MAX_FOLLOW_UPS
+        } else {
+            0
+        }
+    }
+
+    /// The follow-up this completed turn may take, or `None` when the hook did
+    /// not ask, the context is empty, or the budget is spent.
+    ///
+    /// The permit borrows the sequence until it is recorded. Render the
+    /// intermediate response first; dropping the permit, for example because
+    /// stdout closed, completes the invocation without spending the budget.
+    fn pending_follow_up(&mut self, outcome: &StopHookOutcome) -> Option<PendingStopFollowUp<'_>> {
+        if !self.follow_ups_allowed
+            || self.follow_ups_run >= Self::MAX_FOLLOW_UPS
+            || !outcome.follow_up
+        {
+            return None;
+        }
+        let context = outcome
+            .context
+            .as_deref()
+            .filter(|context| !context.is_empty())?;
+        Some(PendingStopFollowUp {
+            state: self,
+            context: context.to_owned(),
+        })
+    }
+
+    fn into_intermediate(self) -> Vec<String> {
+        self.intermediate
+    }
+}
+
+/// A permitted follow-up that has not been recorded yet.
+struct PendingStopFollowUp<'a> {
+    state: &'a mut StopFollowUpState,
+    context: String,
+}
+
+impl PendingStopFollowUp<'_> {
+    /// Spend the one follow-up and build its synthetic prompt. Returns the
+    /// follow-up index for logging.
+    fn record(self, response: &str) -> u32 {
+        let Self { state, context } = self;
+        state.intermediate.push(response.to_owned());
+        state.follow_ups_run += 1;
+        state.prompt = format!("{}\n{}", StopFollowUpState::MARKER, context);
+        state.follow_up_index()
+    }
+}
+
 /// Run the `Stop` hooks for one completed turn.
+///
+/// The follow-up loop reports its live budget. The cut-off path dispatches a
+/// notification with a zero budget instead, because no turn can follow a
+/// cut-off.
 async fn run_stop_hook(
     hook_runner: Option<&Arc<HookRunner>>,
     response_text: &str,
