@@ -32,6 +32,12 @@ Carry a change from a branch to `master`, or run several changes at once in link
 
 Change a runner label or a workflow job name without silently moving platform coverage or renaming a check.
 
+### Apple Container Landlock Probe
+
+[Apple Container Landlock Probe](apple-container-landlock.md)
+
+Install Apple `container` on Apple silicon and verify the Landlock ABI of its Linux guest outside Cake.
+
 ## Skill Pointer Stub
 
 When a procedure moves from `.agents/skills/<name>/SKILL.md` into this directory, retain the catalog entry as a pointer stub:
