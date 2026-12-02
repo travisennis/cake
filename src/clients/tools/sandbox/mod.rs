@@ -168,7 +168,9 @@ const SCM_CLI_PATHS: &[&str] = &[
 /// These are individual files rather than the `~/.ssh` directory because a
 /// recursive directory grant would expose private keys. They are projected
 /// into the OS-only read set, so the in-process credential deny list continues
-/// to reject `~/.ssh` for `Read` and `ReadImage`.
+/// to reject `~/.ssh` for `Read` and `ReadImage`. The macOS profile also grants
+/// `.gitconfig*` and `.gitignore*` prefix reads so conventional include and
+/// global-exclude siblings load; Landlock has no prefix equivalent.
 const SCM_READ_PATHS: &[&str] = &[
     ".gitconfig",
     ".gitignore",

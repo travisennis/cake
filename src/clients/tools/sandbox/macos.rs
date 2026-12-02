@@ -162,12 +162,30 @@ impl MacOsSandbox {
         profile.blank();
     }
 
+    /// Append the macOS-only Git metadata prefix rules.
+    ///
+    /// The shared SCM read projection grants `~/.gitconfig` and `~/.gitignore`
+    /// as literal files on every platform. Git also reads conventional
+    /// siblings such as `~/.gitconfig.local` and `~/.gitignore_global` named by
+    /// `include.path` and `core.excludesFile`. Seatbelt's prefix matcher covers
+    /// them without exposing unrelated home paths. Landlock has no prefix
+    /// equivalent, so Linux grants only the literal files.
+    fn append_git_prefix_rules(profile: &mut SeatbeltProfileBuilder) {
+        profile.comment("Git configuration and global excludes siblings (read-only)");
+        if let Some(home) = home_dir() {
+            profile.allow_prefix("file-read*", home.join(".gitconfig"));
+            profile.allow_prefix("file-read*", home.join(".gitignore"));
+        }
+        profile.blank();
+    }
+
     /// Append the macOS-only SSH directory listing rule.
     ///
-    /// The Git and SSH metadata files are ordinary read-only grants from the
-    /// shared path projection. Landlock can grant a whole `~/.ssh` subtree but
-    /// cannot grant only its directory entries, and a recursive grant would
-    /// expose private keys, so this listing rule stays macOS-only.
+    /// SSH metadata files are ordinary read-only grants from the shared path
+    /// projection, but the `~/.ssh` directory needs a literal read for
+    /// listing. Landlock can grant a whole `~/.ssh` subtree but cannot grant
+    /// only its directory entries, and a recursive grant would expose private
+    /// keys, so this listing rule stays macOS-only.
     fn append_ssh_directory_rule(profile: &mut SeatbeltProfileBuilder) {
         profile.comment("SSH metadata directory listing (read-only)");
         if let Some(home) = home_dir() {
@@ -312,6 +330,7 @@ impl MacOsSandbox {
             profile.blank();
         }
 
+        Self::append_git_prefix_rules(&mut profile);
         Self::append_ssh_directory_rule(&mut profile);
         Self::append_ssh_agent_rules(&mut profile);
         Self::append_keychain_rules(&mut profile, config.policy);
@@ -518,6 +537,10 @@ impl SeatbeltProfileBuilder {
 
     fn allow_literal(&mut self, permissions: &str, path: impl AsRef<Path>) {
         self.allow_path(permissions, "literal", path);
+    }
+
+    fn allow_prefix(&mut self, permissions: &str, path: impl AsRef<Path>) {
+        self.allow_path(permissions, "prefix", path);
     }
 
     fn allow_subpath(&mut self, permissions: &str, path: impl AsRef<Path>) {
