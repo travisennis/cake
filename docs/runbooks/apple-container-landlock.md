@@ -2,7 +2,7 @@
 
 Use this runbook to install or verify Apple [`container`](https://github.com/apple/container) on an Apple-silicon Mac and probe the Landlock ABI of its Linux guest. It is a host-side procedure: prefer an ordinary Terminal outside Cake, another agent sandbox, or a container. A Cake session with a read-only grant for the application-support root can also run it; the default sandbox cannot.
 
-This runbook stops at the ABI probe. It does not build Cake or run the Linux sandbox matrix. Use the verified guest for the manual matrix in [CI Runner Images](ci-runner-images.md).
+This runbook covers the ABI probe and how to build Cake in the verified guest for the manual Linux matrix in [CI Runner Images](ci-runner-images.md).
 
 ## What this proves
 
@@ -117,9 +117,36 @@ kernel=6.18.56 arch=aarch64 landlock_abi=7
 PASS: guest kernel supports Landlock ABI 5 or newer
 ```
 
-The guest also passed `printf x >/dev/null` and a Git pager/PTY check. These are guest-level checks; the full Cake Landlock matrix is outside this runbook.
+The guest also passed `printf x >/dev/null` and a Git pager/PTY check. These are guest-level checks; the full Cake Landlock matrix is in [Run the Linux matrix](#run-the-linux-matrix).
 
 The command exits 0 only when the syscall succeeds and reports ABI 5 or newer. Record the exact kernel string and ABI with the date and the Cake commit under test; do not replace them with the expected values.
+
+## Run the Linux matrix
+
+The `linux/amd64` guest is not a substitute: in 1.7.1 it boots the same 6.18.56 kernel but reports `landlock_abi=-1` (`ENOSYS`). Use `--platform linux/arm64`. The published Linux release is amd64; when testing fixes that are only on `master`, build that checkout in the arm64 guest.
+
+Create a writable home and work directory, mount the checkout read-only, and start an arm64 guest:
+
+```sh
+mkdir -p /tmp/cake-matrix/home /tmp/cake-matrix/work
+container run -d --name cake-matrix --platform linux/arm64 \
+  -c 8 -m 8G \
+  -v "$PWD":/src:ro \
+  -v /tmp/cake-matrix/home:/root \
+  -v /tmp/cake-matrix/work:/work \
+  -w /work ubuntu:24.04 sleep infinity
+```
+
+Install `build-essential`, `cmake`, `perl`, `pkg-config`, `git`, `openssh-client`, `util-linux`, and `python3`, then Rust 1.99.1 with rustup. Build outside the read-only source mount:
+
+```sh
+container exec -w /src -e HOME=/root -e CARGO_TARGET_DIR=/tmp/cake-target \
+  cake-matrix bash -lc '. "$HOME/.cargo/env" && cargo build --release --locked'
+container exec -w /work -e HOME=/root cake-matrix \
+  install -m 755 /tmp/cake-target/release/cake /usr/local/bin/cake
+```
+
+Give the guest a `~/.config/cake/settings.toml` and the provider variable named by its `api_key_env`; do not bake credentials into the image. Run the ten-command matrix in [CI Runner Images](ci-runner-images.md) from the guest's Cake Bash tool. `--no-gate` bypasses command policy only; keep the default `workspace-write` sandbox so Landlock enforces the grants.
 
 ## Record the evidence
 
