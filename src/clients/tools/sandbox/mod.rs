@@ -136,7 +136,8 @@ pub(super) struct SandboxConfig {
     /// The sandbox policy this config was built for. The macOS strategy uses
     /// this to adjust rules that are not derived purely from the path lists
     /// (e.g. macOS Keychain file grants and app-launching capabilities); the
-    /// Linux strategy derives every rule from the path lists alone.
+    /// Linux strategy derives its rules from the path lists and the standard
+    /// device list.
     #[cfg(target_os = "macos")]
     pub policy: SandboxPolicy,
     /// The generated Seatbelt profile, shared by every Bash call in the run.

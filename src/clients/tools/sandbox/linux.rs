@@ -18,8 +18,18 @@ enum EnforcementFailure {
 #[derive(Debug, PartialEq, Eq)]
 struct RulePaths {
     writable: Vec<std::path::PathBuf>,
+    writable_devices: Vec<std::path::PathBuf>,
     read_execute: Vec<std::path::PathBuf>,
 }
+
+/// Device paths that receive read, write, and ioctl access in addition to the
+/// read/execute `/dev` rule.
+///
+/// Landlock cannot express macOS's device and PTY pattern rules, so each
+/// existing path gets a literal file or directory rule. `/dev/stdout`,
+/// `/dev/stderr`, and `/dev/fd` resolve to descriptors the process already
+/// holds; they are not separate filesystem grants here.
+const WRITABLE_DEVICE_PATHS: &[&str] = &["/dev/null", "/dev/tty", "/dev/ptmx", "/dev/pts"];
 
 /// Linux sandbox strategy using Landlock LSM
 #[derive(Debug, Clone, Copy)]
@@ -43,8 +53,28 @@ impl LandlockSandbox {
 
         RulePaths {
             writable: existing(&config.writable),
+            writable_devices: Self::existing_writable_devices(),
             read_execute: existing(&config.read_execute),
         }
+    }
+
+    /// Keep only device paths that exist and can carry a Landlock rule.
+    fn existing_writable_devices() -> Vec<std::path::PathBuf> {
+        use std::os::unix::fs::FileTypeExt;
+
+        WRITABLE_DEVICE_PATHS
+            .iter()
+            .map(|path| std::path::PathBuf::from(*path))
+            .filter(|path| {
+                path.metadata().is_ok_and(|metadata| {
+                    let file_type = metadata.file_type();
+                    file_type.is_file()
+                        || file_type.is_char_device()
+                        || file_type.is_block_device()
+                        || file_type.is_dir()
+                })
+            })
+            .collect()
     }
 
     /// Create and populate the ruleset in the parent process.
@@ -66,6 +96,13 @@ impl LandlockSandbox {
             ruleset = ruleset
                 .add_rules(landlock::path_beneath_rules([path], rw_access))
                 .map_err(|e| format!("Failed to add rw rule for {}: {e}", path.display()))?;
+        }
+
+        let device_access = AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::IoctlDev;
+        for path in &paths.writable_devices {
+            ruleset = ruleset
+                .add_rules(landlock::path_beneath_rules([path], device_access))
+                .map_err(|e| format!("Failed to add device rule for {}: {e}", path.display()))?;
         }
 
         let read_execute_access = AccessFs::ReadFile | AccessFs::ReadDir | AccessFs::Execute;
