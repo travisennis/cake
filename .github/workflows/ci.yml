@@ -67,7 +67,9 @@ jobs:
           WORKSPACE="$HOME/workspace"
           mkdir -p "$WORKSPACE" "$HOME/.ssh" "$HOME/.config/git"
           printf 'user.name = policy-check\n' > "$HOME/.gitconfig"
+          printf 'user.email = policy-check@example.com\n' > "$HOME/.gitconfig.local"
           printf 'policy-check\n' > "$HOME/.gitignore"
+          printf 'policy-check\n' > "$HOME/.gitignore_global"
           printf 'Host github.com\n' > "$HOME/.ssh/config"
           printf 'github.com ssh-ed25519 policy-check\n' > "$HOME/.ssh/known_hosts"
           printf 'policy-check\n' > "$HOME/.config/git/config"
@@ -84,7 +86,7 @@ jobs:
           if ! jq -e --arg home "$HOME" '
             def has_path($set; $path): ($set | index($path)) != null;
             .data as $d
-            | [$home + "/.gitconfig", $home + "/.gitignore", $home + "/.ssh/config", $home + "/.ssh/known_hosts"] as $scm
+            | [$home + "/.gitconfig", $home + "/.gitconfig.local", $home + "/.gitignore", $home + "/.gitignore_global", $home + "/.ssh/config", $home + "/.ssh/known_hosts"] as $scm
             | [$home + "/.config/git", $home + "/.gitattributes"] as $git
             | ($scm | all(. as $p | has_path($d.sandbox_only_read; $p) and has_path($d.projections.bash_read_execute; $p)))
               and ($git | all(. as $p | has_path($d.read_only; $p) and has_path($d.projections.bash_read_execute; $p)))

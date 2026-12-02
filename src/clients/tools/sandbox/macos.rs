@@ -5,7 +5,9 @@
 //! The profile uses a deny-default policy: everything is denied unless
 //! explicitly allowed.
 
-use crate::clients::tools::sandbox::{SandboxConfig, SandboxGuard, SandboxPolicy, SandboxStrategy};
+use crate::clients::tools::sandbox::{
+    SCM_READ_PREFIXES, SandboxConfig, SandboxGuard, SandboxPolicy, SandboxStrategy,
+};
 use crate::clients::tools::secure_temp_dir::secure_temp_dir;
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
@@ -162,19 +164,21 @@ impl MacOsSandbox {
         profile.blank();
     }
 
-    /// Append the macOS-only Git metadata prefix rules.
+    /// Append the Git metadata prefix rules.
     ///
     /// The shared SCM read projection grants `~/.gitconfig` and `~/.gitignore`
     /// as literal files on every platform. Git also reads conventional
     /// siblings such as `~/.gitconfig.local` and `~/.gitignore_global` named by
     /// `include.path` and `core.excludesFile`. Seatbelt's prefix matcher covers
-    /// them without exposing unrelated home paths. Landlock has no prefix
-    /// equivalent, so Linux grants only the literal files.
+    /// them without exposing unrelated home paths, including a sibling created
+    /// after grants are resolved. The shared grant set enumerates the siblings
+    /// that already exist so Landlock grants the same files.
     fn append_git_prefix_rules(profile: &mut SeatbeltProfileBuilder) {
         profile.comment("Git configuration and global excludes siblings (read-only)");
         if let Some(home) = home_dir() {
-            profile.allow_prefix("file-read*", home.join(".gitconfig"));
-            profile.allow_prefix("file-read*", home.join(".gitignore"));
+            for prefix in SCM_READ_PREFIXES {
+                profile.allow_prefix("file-read*", home.join(prefix));
+            }
         }
         profile.blank();
     }

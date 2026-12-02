@@ -163,14 +163,21 @@ const SCM_CLI_PATHS: &[&str] = &[
     ".local/state/glab-cli",
 ];
 
+/// Git metadata names whose sibling files Git may load by convention.
+///
+/// Seatbelt can express `~/.gitconfig*` and `~/.gitignore*` as prefix reads.
+/// Landlock cannot, so the shared grant set enumerates the existing siblings
+/// under these names when grants are resolved.
+pub(super) const SCM_READ_PREFIXES: &[&str] = &[".gitconfig", ".gitignore"];
+
 /// SCM metadata files the Bash sandbox may read on every supported platform.
 ///
 /// These are individual files rather than the `~/.ssh` directory because a
 /// recursive directory grant would expose private keys. They are projected
 /// into the OS-only read set, so the in-process credential deny list continues
-/// to reject `~/.ssh` for `Read` and `ReadImage`. The macOS profile also grants
-/// `.gitconfig*` and `.gitignore*` prefix reads so conventional include and
-/// global-exclude siblings load; Landlock has no prefix equivalent.
+/// to reject `~/.ssh` for `Read` and `ReadImage`. `scm_read_paths` also returns
+/// the existing siblings named by [`SCM_READ_PREFIXES`]; the macOS profile
+/// grants those as prefix reads, while Landlock receives them as literal files.
 const SCM_READ_PATHS: &[&str] = &[
     ".gitconfig",
     ".gitignore",
@@ -464,12 +471,15 @@ impl PathGrants {
     ///
     /// The returned paths are not filtered for existence so diagnostics can
     /// report a missing file that a user expected. The grant builder filters
-    /// them before adding rules.
+    /// them before adding rules. Existing Git config and ignore siblings are
+    /// included so Landlock grants the same files as the macOS prefix rules.
     pub(super) fn scm_read_paths(home: &Path) -> Vec<PathBuf> {
-        SCM_READ_PATHS
+        let mut paths: Vec<PathBuf> = SCM_READ_PATHS
             .iter()
             .map(|relative| home.join(relative))
-            .collect()
+            .collect();
+        paths.extend(scm_prefix_siblings(home));
+        dedup_vec(paths)
     }
 
     /// Split the built-in read paths into the in-process grant set and the
@@ -967,6 +977,30 @@ fn deduplicated_with_canonical(paths: &[PathBuf]) -> Vec<PathBuf> {
     }
 
     result
+}
+
+/// Existing home entries whose names start with a Git metadata prefix.
+///
+/// Landlock has no prefix matcher, so this enumerates the siblings the macOS
+/// `(prefix ...)` rules cover. A sibling created after grants are resolved is
+/// visible only to the macOS prefix rule.
+fn scm_prefix_siblings(home: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(home) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            SCM_READ_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        })
+        .map(|entry| entry.path())
+        .collect();
+    paths.sort();
+    paths
 }
 
 /// Deduplicate a path vector preserving first-seen order.
