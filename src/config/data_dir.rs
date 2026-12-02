@@ -644,7 +644,7 @@ fn session_meta_record(session: &Session, tools: Vec<String>) -> SessionRecord {
     SessionRecord::SessionMeta {
         format_version: CURRENT_FORMAT_VERSION,
         session_id: session.id.to_string(),
-        timestamp: chrono::Utc::now(),
+        timestamp: crate::types::Timestamp::now(),
         working_directory: session.working_dir.clone(),
         model: session.model.clone(),
         model_config: session.model_config.clone(),

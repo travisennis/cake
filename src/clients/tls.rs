@@ -574,7 +574,12 @@ fn save_trusted_host(host: &str, der: &[u8]) -> Result<PathBuf, String> {
         TrustedHost {
             certificate: filename,
             sha256: fingerprint(der),
-            added: Some(chrono::Utc::now().date_naive().to_string()),
+            added: Some(
+                crate::types::Timestamp::now()
+                    .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+                    .date()
+                    .to_string(),
+            ),
         },
     );
     let text = toml::to_string_pretty(&store)

@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 use tokio::time::sleep;
 use tracing::debug;
 
@@ -151,7 +151,7 @@ struct InFlightAttempt<'a, F: FnMut(AgentRunnerTelemetryEvent)> {
     identity: AttemptIdentity,
     provider: Option<crate::config::model::ModelProvider>,
     model: String,
-    started_at: DateTime<Utc>,
+    started_at: Timestamp,
     total_start: Instant,
     request_start: Instant,
     request_ms: Option<u64>,
@@ -171,7 +171,7 @@ impl<'a, F: FnMut(AgentRunnerTelemetryEvent)> InFlightAttempt<'a, F> {
         request_overrides: &RequestOverrides,
         phase: &'a mut AttemptPhase,
     ) -> Self {
-        let started_at = Utc::now();
+        let started_at = Timestamp::now();
         let total_start = Instant::now();
         let request_start = Instant::now();
         let mut attempt = Self {
@@ -1028,7 +1028,7 @@ async fn wait_for_retry(status: &RetryStatus, turn_index: u32) -> RetryWaitTelem
         "Retrying API request"
     );
 
-    let started_at = Utc::now();
+    let started_at = Timestamp::now();
     let start = Instant::now();
     if !status.delay.is_zero() {
         sleep(status.delay).await;
@@ -1037,7 +1037,7 @@ async fn wait_for_retry(status: &RetryStatus, turn_index: u32) -> RetryWaitTelem
         turn_index,
         attempt: status.attempt,
         started_at,
-        completed_at: Utc::now(),
+        completed_at: Timestamp::now(),
         duration_ms: elapsed_ms(start),
     }
 }

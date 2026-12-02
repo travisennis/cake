@@ -19,7 +19,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::types::conversation::{ConversationItem, Role};
@@ -141,7 +141,7 @@ pub struct CompactionStartData {
     pub session_id: String,
     pub task_id: String,
     pub checkpoint_id: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub trigger: CompactionTrigger,
     pub estimated_before_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -161,7 +161,7 @@ pub struct CompactionEndData {
     pub session_id: String,
     pub task_id: String,
     pub checkpoint_id: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub trigger: CompactionTrigger,
     pub status: CompactionStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -466,7 +466,7 @@ pub struct CompactionData {
     pub session_id: String,
     /// The task that wrote this checkpoint.
     pub task_id: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub trigger: CompactionTrigger,
     /// Summary of everything before the retained tail. Never empty.
     pub summary: String,
@@ -497,7 +497,7 @@ struct CompactionDataWire {
     checkpoint_id: String,
     session_id: String,
     task_id: String,
-    timestamp: DateTime<Utc>,
+    timestamp: Timestamp,
     trigger: CompactionTrigger,
     summary: String,
     retained: Vec<RetainedRecord>,

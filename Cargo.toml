@@ -50,7 +50,7 @@ libc = "0.2"
 tempfile = "3"
 tokio = { version = "1.52.3", features = ["full"] }
 uuid = { version = "1.23", features = ["v4"] }
-chrono = { version = "0.4.45", features = ["serde"] }
+jiff = { version = "1.0.3", default-features = false, features = ["std", "tz-system", "serde"] }
 similar = { version = "3.1.1", features = ["inline"] }
 infer = { version = "0.22.0", default-features = false }
 jsonschema = { version = "0.61.2", default-features = false }

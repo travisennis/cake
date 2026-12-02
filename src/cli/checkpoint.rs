@@ -271,7 +271,7 @@ fn append_checkpoint(
         checkpoint_id: Uuid::new_v4().to_string(),
         session_id: session_id.clone(),
         task_id: resolve_task_id(payload.task_id.as_deref(), &session)?,
-        timestamp: chrono::Utc::now(),
+        timestamp: crate::types::Timestamp::now(),
         trigger: payload.trigger,
         summary: payload.summary,
         retained: payload.retained,

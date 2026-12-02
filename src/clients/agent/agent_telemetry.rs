@@ -55,7 +55,7 @@ impl Agent {
         let record = SessionTelemetryRecord::ToolCall {
             session_id: context.session_id,
             invocation_id: context.invocation_id,
-            timestamp: chrono::Utc::now(),
+            timestamp: crate::types::Timestamp::now(),
             tool_call,
         };
         self.append_telemetry_record(&record);
@@ -68,7 +68,7 @@ impl Agent {
         let record = SessionTelemetryRecord::Compensation {
             session_id: context.session_id,
             invocation_id: context.invocation_id,
-            timestamp: chrono::Utc::now(),
+            timestamp: crate::types::Timestamp::now(),
             event,
         };
         self.append_telemetry_record(&record);
@@ -97,21 +97,21 @@ fn runner_telemetry_terminal_record(
             SessionTelemetryRecord::ApiAttemptInFlight {
                 session_id: context.session_id,
                 invocation_id: context.invocation_id,
-                timestamp: chrono::Utc::now(),
+                timestamp: crate::types::Timestamp::now(),
                 attempt,
             }
         },
         AgentRunnerTelemetryEvent::ApiAttempt(attempt) => SessionTelemetryRecord::ApiAttempt {
             session_id: context.session_id,
             invocation_id: context.invocation_id,
-            timestamp: chrono::Utc::now(),
+            timestamp: crate::types::Timestamp::now(),
             attempt,
         },
         AgentRunnerTelemetryEvent::Retry(retry) => retry_telemetry_record(context, retry),
         AgentRunnerTelemetryEvent::Compensation(event) => SessionTelemetryRecord::Compensation {
             session_id: context.session_id,
             invocation_id: context.invocation_id,
-            timestamp: chrono::Utc::now(),
+            timestamp: crate::types::Timestamp::now(),
             event,
         },
     }
@@ -125,13 +125,13 @@ fn retry_telemetry_record(
         RetryTelemetryEvent::Scheduled(retry) => SessionTelemetryRecord::RetryScheduled {
             session_id: context.session_id,
             invocation_id: context.invocation_id,
-            timestamp: chrono::Utc::now(),
+            timestamp: crate::types::Timestamp::now(),
             retry,
         },
         RetryTelemetryEvent::Wait(wait) => SessionTelemetryRecord::RetryWait {
             session_id: context.session_id,
             invocation_id: context.invocation_id,
-            timestamp: chrono::Utc::now(),
+            timestamp: crate::types::Timestamp::now(),
             wait,
         },
     }

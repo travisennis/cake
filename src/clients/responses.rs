@@ -986,7 +986,7 @@ fn parse_output_items(api_response: &ApiResponse) -> anyhow::Result<Vec<Conversa
                             .collect()
                     });
 
-                    let timestamp = chrono::Utc::now();
+                    let timestamp = crate::types::Timestamp::now();
                     items.push(ConversationItem::Reasoning {
                         id: id.clone(),
                         summary: Some(summary),
@@ -1009,7 +1009,7 @@ fn parse_output_items(api_response: &ApiResponse) -> anyhow::Result<Vec<Conversa
             "message" => {
                 let text = parse_message_output_text(output, response_id, index);
 
-                let timestamp = chrono::Utc::now();
+                let timestamp = crate::types::Timestamp::now();
                 items.push(ConversationItem::Message {
                     role: Role::Assistant,
                     content: text,
@@ -1111,7 +1111,7 @@ fn parse_function_call_output(
         .unwrap_or("{}")
         .to_string();
 
-    let timestamp = chrono::Utc::now();
+    let timestamp = crate::types::Timestamp::now();
     Ok(ConversationItem::FunctionCall {
         id: id.clone(),
         call_id: call_id.clone(),

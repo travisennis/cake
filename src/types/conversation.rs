@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Represents the role of a message sender in a conversation.
@@ -202,7 +202,7 @@ pub enum ConversationItem {
         status: Option<String>,
         /// Timestamp when this item was created
         #[serde(skip_serializing_if = "Option::is_none")]
-        timestamp: Option<DateTime<Utc>>,
+        timestamp: Option<Timestamp>,
         /// Inline images attached to this message. Empty for text-only
         /// messages; serialization skips the field when empty.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -215,14 +215,14 @@ pub enum ConversationItem {
         arguments: String,
         /// Timestamp when this item was created
         #[serde(skip_serializing_if = "Option::is_none")]
-        timestamp: Option<DateTime<Utc>>,
+        timestamp: Option<Timestamp>,
     },
     FunctionCallOutput {
         call_id: String,
         output: Arc<str>,
         /// Timestamp when this item was created
         #[serde(skip_serializing_if = "Option::is_none")]
-        timestamp: Option<DateTime<Utc>>,
+        timestamp: Option<Timestamp>,
         /// Inline images attached to this tool result. Empty for text-only
         /// outputs; serialization skips the field when empty.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -243,7 +243,7 @@ pub enum ConversationItem {
         content: Option<Vec<ReasoningContent>>,
         /// Timestamp when this item was created
         #[serde(skip_serializing_if = "Option::is_none")]
-        timestamp: Option<DateTime<Utc>>,
+        timestamp: Option<Timestamp>,
     },
 }
 

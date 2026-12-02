@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -247,7 +247,7 @@ pub struct ApiAttemptInFlightTelemetry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<ModelProvider>,
     pub model: String,
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
     pub phase: ApiAttemptPhase,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_code: Option<u16>,
@@ -338,8 +338,8 @@ pub struct RetryScheduledTelemetry {
 pub struct RetryWaitTelemetry {
     pub turn_index: u32,
     pub attempt: u32,
-    pub started_at: DateTime<Utc>,
-    pub completed_at: DateTime<Utc>,
+    pub started_at: Timestamp,
+    pub completed_at: Timestamp,
     pub duration_ms: u64,
 }
 
@@ -359,9 +359,9 @@ pub struct ToolCallTelemetry {
     pub name: String,
     pub duration_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub started_at: Option<DateTime<Utc>>,
+    pub started_at: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub completed_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<Timestamp>,
     pub output_bytes: usize,
     pub was_error: bool,
 }
@@ -818,7 +818,7 @@ pub enum SessionTelemetryRecord {
     TelemetryInit {
         session_id: String,
         invocation_id: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         mode: SessionTelemetryRunMode,
         model: String,
         api_type: ApiType,
@@ -848,70 +848,70 @@ pub enum SessionTelemetryRecord {
     ApiAttemptInFlight {
         session_id: String,
         invocation_id: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         #[serde(flatten)]
         attempt: ApiAttemptInFlightTelemetry,
     },
     ApiAttempt {
         session_id: String,
         invocation_id: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         #[serde(flatten)]
         attempt: ApiAttemptTelemetry,
     },
     RetryScheduled {
         session_id: String,
         invocation_id: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         #[serde(flatten)]
         retry: RetryScheduledTelemetry,
     },
     RetryWait {
         session_id: String,
         invocation_id: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         #[serde(flatten)]
         wait: RetryWaitTelemetry,
     },
     ToolCall {
         session_id: String,
         invocation_id: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         #[serde(flatten)]
         tool_call: ToolCallTelemetry,
     },
     Compensation {
         session_id: String,
         invocation_id: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         #[serde(flatten)]
         event: CompensationEventTelemetry,
     },
     GateStartup {
         session_id: String,
         invocation_id: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         #[serde(flatten)]
         startup: GateStartupTelemetry,
     },
     GateDecision {
         session_id: String,
         invocation_id: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         #[serde(flatten)]
         decision: GateDecisionTelemetry,
     },
     GateEvidence {
         session_id: String,
         invocation_id: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         #[serde(flatten)]
         evidence: GateEvidenceTelemetry,
     },
     SessionSummary {
         session_id: String,
         invocation_id: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         success: bool,
         duration_ms: u64,
         turn_count: u32,
@@ -1088,7 +1088,7 @@ impl GateTelemetrySink {
         let record = SessionTelemetryRecord::GateStartup {
             session_id: self.context.session_id.clone(),
             invocation_id: self.context.invocation_id.clone(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             startup,
         };
         if let TelemetryAppend::Failed(error) = self.writer.append(&record) {
@@ -1102,7 +1102,7 @@ impl GateTelemetrySink {
         let record = SessionTelemetryRecord::GateDecision {
             session_id: self.context.session_id.clone(),
             invocation_id: self.context.invocation_id.clone(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             decision,
         };
         if let TelemetryAppend::Failed(error) = self.writer.append(&record) {
@@ -1124,7 +1124,7 @@ impl GateTelemetrySink {
         let record = SessionTelemetryRecord::GateEvidence {
             session_id: self.context.session_id.clone(),
             invocation_id: self.context.invocation_id.clone(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             evidence,
         };
         if let TelemetryAppend::Failed(error) = self.writer.append(&record) {

@@ -2,6 +2,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::types::Timestamp;
+
 use crate::clients::compaction::{ImageConsumption, InvocationPin, InvocationPinKind};
 use crate::clients::tool_output::{self, ToolOutputEntry, ToolOutputProjection};
 use crate::types::compaction::prompt_context_prefix_len;
@@ -142,7 +144,7 @@ struct ConversationRecords {
 
 impl ConversationRecords {
     fn new(initial_messages: &[(Role, String)]) -> Self {
-        let timestamp = chrono::Utc::now();
+        let timestamp = Timestamp::now();
         let items: Vec<ConversationItem> = initial_messages
             .iter()
             .map(|(role, content)| ConversationItem::Message {
@@ -215,7 +217,7 @@ impl ConversationRecords {
     }
 
     fn replace_prompt(&mut self, prompt_len: usize, messages: &[(Role, String)]) {
-        let timestamp = chrono::Utc::now();
+        let timestamp = Timestamp::now();
         for (item, (role, content)) in self.items.iter_mut().zip(messages) {
             *item = ConversationItem::Message {
                 role: *role,
@@ -301,7 +303,7 @@ impl ActiveCheckpoint {
             raw.insert(
                 (
                     call_id.as_str(),
-                    timestamp.as_ref().map(chrono::DateTime::timestamp_millis),
+                    timestamp.as_ref().map(tool_output::timestamp_millis),
                     projection.output_digest,
                 ),
                 projection,
@@ -320,9 +322,7 @@ impl ActiveCheckpoint {
                         );
                         raw.get(&(
                             data.call_id.as_str(),
-                            data.timestamp
-                                .as_ref()
-                                .map(chrono::DateTime::timestamp_millis),
+                            data.timestamp.as_ref().map(tool_output::timestamp_millis),
                             digest,
                         ))
                         .map(|projection| (*projection).clone())
@@ -894,7 +894,7 @@ impl ConversationState {
         contexts: Vec<String>,
         source_task: Option<&str>,
     ) -> Vec<ConversationItem> {
-        let timestamp = chrono::Utc::now();
+        let timestamp = Timestamp::now();
         let mut items = Vec::new();
         for content in contexts {
             if content.is_empty() {
@@ -1049,7 +1049,7 @@ impl ConversationState {
             content,
             id: None,
             status: None,
-            timestamp: Some(chrono::Utc::now()),
+            timestamp: Some(Timestamp::now()),
             images: Vec::new(),
         };
         self.records.append(
@@ -1098,7 +1098,7 @@ impl ConversationState {
         images: Vec<ImagePart>,
         provenance: RecordProvenance,
     ) -> (ConversationItem, Option<ToolOutputEntry>) {
-        let timestamp = chrono::Utc::now();
+        let timestamp = Timestamp::now();
         let admitted =
             tool_output::admit_output(tool_name, output, self.retained_tool_output_bytes);
         self.retained_tool_output_bytes = self
@@ -1275,7 +1275,7 @@ fn repair_items_for_incomplete_calls(
     items: &[ConversationItem],
 ) -> anyhow::Result<Vec<ConversationItem>> {
     let open = open_function_calls(items)?;
-    let timestamp = chrono::Utc::now();
+    let timestamp = Timestamp::now();
     Ok(open
         .into_iter()
         .map(|(call_id, name)| ConversationItem::FunctionCallOutput {

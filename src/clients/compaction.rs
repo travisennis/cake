@@ -20,8 +20,8 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::types::Timestamp;
 use anyhow::bail;
-use chrono::Utc;
 use uuid::Uuid;
 
 use crate::clients::agent::{AttemptPurpose, TurnUsageSettlement};
@@ -929,7 +929,7 @@ fn candidate_checkpoint(
         checkpoint_id: input.checkpoint_id.clone(),
         session_id: input.session_id.to_string(),
         task_id: input.task_id.to_string(),
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         trigger: input.trigger,
         summary: String::new(),
         retained: retained.to_vec(),
@@ -2209,7 +2209,7 @@ fn build_checkpoint(
         checkpoint_id: prepared.checkpoint_id.clone(),
         session_id: prepared.session_id.to_string(),
         task_id: prepared.task_id.to_string(),
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         trigger: prepared.trigger,
         summary,
         retained: prepared.retained,

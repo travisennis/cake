@@ -52,6 +52,7 @@ use crate::config::{
 use crate::hooks::{HookContext, HookRunner, SessionEndReason, StopHookOutcome};
 use crate::program_status::{BlockedKind, State};
 use crate::prompts::resolve_system_prompt_source;
+use crate::types::Timestamp;
 
 use crate::session_telemetry::{
     ContextRebindTelemetry, PromptPrefixTelemetry, SessionTelemetryRecord, SessionTelemetryWriter,
@@ -1475,7 +1476,7 @@ impl CodingAssistant {
         let record = SessionTelemetryRecord::TelemetryInit {
             session_id: session.id.to_string(),
             invocation_id: invocation_id.to_string(),
-            timestamp: chrono::Utc::now(),
+            timestamp: Timestamp::now(),
             mode: run_mode.telemetry_mode(),
             model: client.model_name().to_string(),
             api_type: settings.api_type,

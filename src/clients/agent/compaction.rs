@@ -9,7 +9,7 @@
 //! candidate emits `compaction_start`, a successful checkpoint is persisted and
 //! activated, and only then does `compaction_end` report `committed`.
 
-use chrono::Utc;
+use crate::types::Timestamp;
 use uuid::Uuid;
 
 use crate::clients::agent_state::PreparationSource;
@@ -156,7 +156,7 @@ impl CompactionRun {
             session_id: self.session_id.to_string(),
             task_id: self.task_id.to_string(),
             checkpoint_id: self.checkpoint_id.clone(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             trigger: self.trigger,
             estimated_before_tokens: self.before_tokens,
             context_window,
@@ -174,7 +174,7 @@ impl CompactionRun {
             session_id: self.session_id.to_string(),
             task_id: self.task_id.to_string(),
             checkpoint_id: self.checkpoint_id.clone(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             trigger: self.trigger,
             status,
             estimated_before_tokens: Some(self.before_tokens),

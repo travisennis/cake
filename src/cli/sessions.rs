@@ -2,7 +2,7 @@ use std::fmt::Write;
 use std::io::BufRead;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 
@@ -102,7 +102,7 @@ struct SessionInfo {
     /// Session UUID
     session_id: String,
     /// Timestamp from `session_meta`
-    timestamp: DateTime<Utc>,
+    timestamp: Timestamp,
     /// The first user message content (truncated to a single line)
     first_prompt: String,
 }
@@ -278,7 +278,7 @@ fn format_sessions_table(sessions: &[SessionInfo]) -> String {
     output.push('\n');
 
     for session in sessions {
-        let date = session.timestamp.format("%Y-%m-%d %H:%M:%S UTC");
+        let date = session.timestamp.strftime("%Y-%m-%d %H:%M:%S UTC");
         let prompt_line = truncate_prompt(&session.first_prompt, 72);
         let _ = writeln!(output, "{date}  {prompt_line}").ok();
         let _ = writeln!(output, "        {}", session.session_id).ok();

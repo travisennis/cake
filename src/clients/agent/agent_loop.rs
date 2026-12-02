@@ -117,7 +117,7 @@ fn immediate_tool_error_result(
     output: String,
     turn_index: u32,
 ) -> ToolRunResult {
-    let now = chrono::Utc::now();
+    let now = crate::types::Timestamp::now();
     ToolRunResult {
         telemetry: ToolCallTelemetry {
             turn_index,
@@ -838,7 +838,7 @@ impl Agent {
                 prefix_notice,
                 additional_context,
             } => {
-                let started_at = chrono::Utc::now();
+                let started_at = crate::types::Timestamp::now();
                 let start = Instant::now();
                 let result = self
                     .tools
@@ -899,7 +899,7 @@ impl Agent {
                 output = append_hook_context(output, &additional_context);
 
                 let duration_ms = start.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-                let completed_at = chrono::Utc::now();
+                let completed_at = crate::types::Timestamp::now();
                 ToolRunResult {
                     telemetry: ToolCallTelemetry {
                         turn_index,
@@ -944,7 +944,7 @@ impl Agent {
                 let record = SessionRecord::SkillActivated {
                     session_id: self.session_id.to_string(),
                     task_id: self.task_id.to_string(),
-                    timestamp: chrono::Utc::now(),
+                    timestamp: crate::types::Timestamp::now(),
                     name: skill_activation.name,
                     path: skill_activation.path,
                 };

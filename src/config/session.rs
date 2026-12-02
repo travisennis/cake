@@ -723,7 +723,7 @@ fn header_error(error: HeaderError, path: &Path) -> anyhow::Error {
 fn read_session_records<R: std::io::BufRead>(
     framer: &mut SessionFramer<R>,
     path: &Path,
-    session_timestamp: chrono::DateTime<chrono::Utc>,
+    session_timestamp: crate::types::Timestamp,
     meta: SessionRecord,
     session_id: uuid::Uuid,
 ) -> anyhow::Result<Vec<SessionRecord>> {

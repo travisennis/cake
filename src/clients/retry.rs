@@ -1,7 +1,8 @@
 use std::time::Duration;
 
+use crate::types::Timestamp;
 use anyhow::Error;
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, fmt::rfc2822};
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -460,26 +461,24 @@ fn deterministic_jitter_ms(session_id: uuid::Uuid, attempt: u32, max_jitter_ms: 
 }
 
 fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
-    parse_retry_after_at(headers, Utc::now())
+    parse_retry_after_at(headers, Timestamp::now())
 }
 
-fn parse_retry_after_at(headers: &HeaderMap, now: DateTime<Utc>) -> Option<Duration> {
+fn parse_retry_after_at(headers: &HeaderMap, now: Timestamp) -> Option<Duration> {
     let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
 
     if let Ok(seconds) = value.parse::<u64>() {
         return Some(Duration::from_secs(seconds));
     }
 
-    let retry_at = DateTime::parse_from_rfc2822(value)
-        .ok()?
-        .with_timezone(&Utc);
-    let delay = retry_at.signed_duration_since(now);
+    let retry_at = Timestamp::from(rfc2822::parse(value).ok()?.timestamp());
+    let delay = retry_at.duration_since(now);
 
-    if delay <= chrono::Duration::zero() {
+    if delay <= SignedDuration::ZERO {
         return Some(Duration::ZERO);
     }
 
-    delay.to_std().ok()
+    Duration::try_from(delay).ok()
 }
 
 fn parse_x_should_retry(headers: &HeaderMap) -> Option<bool> {

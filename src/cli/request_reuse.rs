@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -36,7 +36,7 @@ pub struct SessionRequestCapture {
     pub body_sha256: String,
     pub body_len: u64,
     pub session_file_len: u64,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 impl SessionRequestCapture {
@@ -69,7 +69,7 @@ impl SessionRequestCapture {
             body_sha256,
             body_len,
             session_file_len,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         }
     }
 }

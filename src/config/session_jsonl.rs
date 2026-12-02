@@ -24,7 +24,7 @@ use std::fs::File;
 use std::io::{BufRead, Error, ErrorKind, Read, Result, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -133,7 +133,7 @@ pub struct SessionHeader {
     /// Session UUID exactly as written in the header.
     pub session_id: String,
     /// Session creation timestamp from the header.
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     /// Directory the session is bound to.
     pub working_directory: PathBuf,
     /// Provider model ID used by the session.

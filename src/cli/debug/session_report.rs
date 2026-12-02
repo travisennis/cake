@@ -12,7 +12,11 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufReader, Write as _};
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::{
+    SignedDuration,
+    civil::Date,
+    tz::{Offset, TimeZone},
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -31,6 +35,7 @@ use crate::config::owner_only;
 use crate::config::session::CURRENT_FORMAT_VERSION;
 use crate::config::session_jsonl::{FramedSessionLine, SessionFramer};
 use crate::config::{DataDir, SessionLiveness, probe_session_liveness};
+use crate::types::Timestamp;
 use crate::types::session::{SessionRecordEvent, SessionSequence};
 
 /// Maximum number of slow operations retained in the report. The count of
@@ -455,7 +460,7 @@ struct ArtifactView {
     path: String,
     exists: bool,
     bytes: Option<u64>,
-    modified_at: Option<DateTime<Utc>>,
+    modified_at: Option<Timestamp>,
     record_count: usize,
     record_types: BTreeMap<String, usize>,
     unknown_record_count: usize,
@@ -471,7 +476,7 @@ struct TranscriptView {
     artifact: ArtifactView,
     format_version: Option<u32>,
     session_id: Option<String>,
-    created_at: Option<DateTime<Utc>>,
+    created_at: Option<Timestamp>,
     working_directory: Option<String>,
     task_count: usize,
     tool_output_bytes: u64,
@@ -526,14 +531,14 @@ impl LivenessReport {
 
 #[derive(Debug, Serialize)]
 struct LastActivity {
-    at: Option<DateTime<Utc>>,
+    at: Option<Timestamp>,
     source: Option<&'static str>,
-    transcript_at: Option<DateTime<Utc>>,
-    telemetry_at: Option<DateTime<Utc>>,
+    transcript_at: Option<Timestamp>,
+    telemetry_at: Option<Timestamp>,
 }
 
 impl LastActivity {
-    fn new(transcript: Option<DateTime<Utc>>, telemetry: Option<DateTime<Utc>>) -> Self {
+    fn new(transcript: Option<Timestamp>, telemetry: Option<Timestamp>) -> Self {
         let (at, source) = match (transcript, telemetry) {
             (Some(left), Some(right)) if left > right => (Some(left), Some("transcript")),
             (Some(left), Some(right)) if right > left => (Some(right), Some("telemetry")),
@@ -563,7 +568,7 @@ struct LogArtifact {
     date: String,
     path: String,
     bytes: u64,
-    modified_at: Option<DateTime<Utc>>,
+    modified_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Serialize)]
@@ -639,8 +644,8 @@ impl TaskState {
 #[derive(Debug)]
 struct TaskAccum {
     task_id: String,
-    started_at: Option<DateTime<Utc>>,
-    ended_at: Option<DateTime<Utc>>,
+    started_at: Option<Timestamp>,
+    ended_at: Option<Timestamp>,
     duration_ms: Option<u64>,
     turn_count: Option<u32>,
     tool_call_count: Option<u32>,
@@ -650,7 +655,7 @@ struct TaskAccum {
     terminal: Option<TerminalInfo>,
     record_count: usize,
     hook_events: usize,
-    last_activity_at: Option<DateTime<Utc>>,
+    last_activity_at: Option<Timestamp>,
     state: TaskState,
     invocation_id: Option<String>,
     invocation_match: Option<&'static str>,
@@ -678,7 +683,7 @@ impl TaskAccum {
         }
     }
 
-    fn touch(&mut self, timestamp: Option<DateTime<Utc>>) {
+    fn touch(&mut self, timestamp: Option<Timestamp>) {
         if let Some(timestamp) = timestamp
             && self
                 .last_activity_at
@@ -737,8 +742,8 @@ impl TaskAccum {
 #[derive(Debug, Serialize)]
 struct TaskRow {
     task_id: String,
-    started_at: Option<DateTime<Utc>>,
-    ended_at: Option<DateTime<Utc>>,
+    started_at: Option<Timestamp>,
+    ended_at: Option<Timestamp>,
     state: TaskState,
     termination: Option<String>,
     is_error: bool,
@@ -754,15 +759,15 @@ struct TaskRow {
     slow_operations: usize,
     invocation_id: Option<String>,
     invocation_match: Option<&'static str>,
-    last_activity_at: Option<DateTime<Utc>>,
+    last_activity_at: Option<Timestamp>,
 }
 
 #[derive(Debug)]
 struct InvocationAccum {
     invocation_id: String,
     mode: Option<String>,
-    started_at: Option<DateTime<Utc>>,
-    ended_at: Option<DateTime<Utc>>,
+    started_at: Option<Timestamp>,
+    ended_at: Option<Timestamp>,
     model: Option<String>,
     api_type: Option<String>,
     output_format: Option<String>,
@@ -783,7 +788,7 @@ struct InvocationAccum {
     observed_task_ids: BTreeSet<String>,
     task_id: Option<String>,
     task_match: Option<&'static str>,
-    last_activity_at: Option<DateTime<Utc>>,
+    last_activity_at: Option<Timestamp>,
     slow_count: usize,
 }
 
@@ -819,7 +824,7 @@ impl InvocationAccum {
         }
     }
 
-    fn touch(&mut self, timestamp: Option<DateTime<Utc>>) {
+    fn touch(&mut self, timestamp: Option<Timestamp>) {
         if let Some(timestamp) = timestamp {
             if self.started_at.is_none() {
                 self.started_at = Some(timestamp);
@@ -878,8 +883,8 @@ struct InvocationSummary {
 struct InvocationRow {
     invocation_id: String,
     mode: Option<String>,
-    started_at: Option<DateTime<Utc>>,
-    ended_at: Option<DateTime<Utc>>,
+    started_at: Option<Timestamp>,
+    ended_at: Option<Timestamp>,
     record_count: usize,
     model: Option<String>,
     api_type: Option<String>,
@@ -899,13 +904,13 @@ struct InvocationRow {
     summary: Option<InvocationSummary>,
     task_id: Option<String>,
     task_match: Option<&'static str>,
-    last_activity_at: Option<DateTime<Utc>>,
+    last_activity_at: Option<Timestamp>,
 }
 
 #[derive(Debug)]
 struct RawRetry {
     invocation_id: String,
-    timestamp: Option<DateTime<Utc>>,
+    timestamp: Option<Timestamp>,
     attempt: u64,
     max_retries: u64,
     reason: String,
@@ -932,7 +937,7 @@ impl RawRetry {
 struct RetryRow {
     invocation_id: String,
     task_id: Option<String>,
-    timestamp: Option<DateTime<Utc>>,
+    timestamp: Option<Timestamp>,
     attempt: u64,
     max_retries: u64,
     reason: String,
@@ -943,7 +948,7 @@ struct RetryRow {
 #[derive(Debug)]
 struct RawSlowOperation {
     invocation_id: String,
-    timestamp: Option<DateTime<Utc>>,
+    timestamp: Option<Timestamp>,
     kind: &'static str,
     duration_ms: u64,
     subject: Option<String>,
@@ -966,7 +971,7 @@ impl RawSlowOperation {
 struct SlowOperationRow {
     invocation_id: String,
     task_id: Option<String>,
-    timestamp: Option<DateTime<Utc>>,
+    timestamp: Option<Timestamp>,
     kind: &'static str,
     duration_ms: u64,
     subject: Option<String>,
@@ -1028,7 +1033,10 @@ impl TranscriptScan {
         };
         self.exists = true;
         self.bytes = Some(metadata.len());
-        self.modified_at = metadata.modified().ok().map(DateTime::<Utc>::from);
+        self.modified_at = metadata
+            .modified()
+            .ok()
+            .and_then(|time| Timestamp::try_from(time).ok());
         if metadata.file_type().is_symlink() {
             self.mark_unreadable("path is a symlink".to_string());
             return Ok(None);
@@ -1322,12 +1330,12 @@ struct TranscriptScan {
     regular_file: bool,
     exists: bool,
     bytes: Option<u64>,
-    modified_at: Option<DateTime<Utc>>,
+    modified_at: Option<Timestamp>,
     state: &'static str,
     error: Option<String>,
     format_version: Option<u32>,
     session_id: Option<String>,
-    created_at: Option<DateTime<Utc>>,
+    created_at: Option<Timestamp>,
     working_directory: Option<String>,
     record_count: usize,
     record_types: BTreeMap<String, usize>,
@@ -1335,7 +1343,7 @@ struct TranscriptScan {
     partial_tail: bool,
     ignored_partial_tail: bool,
     tasks: Vec<TaskAccum>,
-    last_activity_at: Option<DateTime<Utc>>,
+    last_activity_at: Option<Timestamp>,
     tool_output_bytes: u64,
     hook_event_count: usize,
 }
@@ -1386,7 +1394,10 @@ impl TelemetryScan {
         };
         self.exists = true;
         self.bytes = Some(metadata.len());
-        self.modified_at = metadata.modified().ok().map(DateTime::<Utc>::from);
+        self.modified_at = metadata
+            .modified()
+            .ok()
+            .and_then(|time| Timestamp::try_from(time).ok());
         if metadata.file_type().is_symlink() {
             self.mark_unreadable("telemetry sidecar is a symlink".to_string());
             return None;
@@ -1486,7 +1497,7 @@ impl TelemetryScan {
         record_type: &str,
         value: &Value,
         index: usize,
-        timestamp: Option<DateTime<Utc>>,
+        timestamp: Option<Timestamp>,
     ) {
         let invocation_id = self.invocations[index].invocation_id.clone();
         match record_type {
@@ -1522,7 +1533,7 @@ impl TelemetryScan {
         record_type: &str,
         value: &Value,
         index: usize,
-        timestamp: Option<DateTime<Utc>>,
+        timestamp: Option<Timestamp>,
     ) {
         match record_type {
             "api_attempt_in_flight" => {
@@ -1551,7 +1562,7 @@ impl TelemetryScan {
         record_type: &str,
         value: &Value,
         index: usize,
-        timestamp: Option<DateTime<Utc>>,
+        timestamp: Option<Timestamp>,
         invocation_id: &str,
     ) {
         match record_type {
@@ -1580,7 +1591,7 @@ impl TelemetryScan {
         }
     }
 
-    fn consume_tool(&mut self, value: &Value, index: usize, timestamp: Option<DateTime<Utc>>) {
+    fn consume_tool(&mut self, value: &Value, index: usize, timestamp: Option<Timestamp>) {
         self.invocations[index].tool_calls += 1;
         if bool_field(value, "was_error").unwrap_or(false) {
             self.invocations[index].tool_errors += 1;
@@ -1601,7 +1612,7 @@ impl TelemetryScan {
         record_type: &str,
         value: &Value,
         index: usize,
-        timestamp: Option<DateTime<Utc>>,
+        timestamp: Option<Timestamp>,
     ) {
         match record_type {
             "compensation" => self.invocations[index].compensations += 1,
@@ -1639,7 +1650,7 @@ impl TelemetryScan {
         record_type: &str,
         value: &Value,
         index: usize,
-        timestamp: Option<DateTime<Utc>>,
+        timestamp: Option<Timestamp>,
     ) {
         match record_type {
             "judge_attempt" => {
@@ -1669,7 +1680,7 @@ impl TelemetryScan {
     fn maybe_slow(
         &mut self,
         index: usize,
-        timestamp: Option<DateTime<Utc>>,
+        timestamp: Option<Timestamp>,
         kind: &'static str,
         duration_ms: u64,
         subject: Option<String>,
@@ -1722,7 +1733,7 @@ struct TelemetryScan {
     path: String,
     exists: bool,
     bytes: Option<u64>,
-    modified_at: Option<DateTime<Utc>>,
+    modified_at: Option<Timestamp>,
     state: &'static str,
     error: Option<String>,
     record_count: usize,
@@ -1733,7 +1744,7 @@ struct TelemetryScan {
     invocations: Vec<InvocationAccum>,
     retries: Vec<RawRetry>,
     slow_operations: Vec<RawSlowOperation>,
-    last_activity_at: Option<DateTime<Utc>>,
+    last_activity_at: Option<Timestamp>,
     slow_threshold: u64,
 }
 
@@ -1845,7 +1856,8 @@ fn start_time_candidates(
             let Some(task_started) = task.started_at else {
                 continue;
             };
-            let delta = (started - task_started).num_milliseconds().abs();
+            let delta =
+                i64::try_from((started - task_started).as_millis().abs()).unwrap_or(i64::MAX);
             if delta <= START_TIME_MATCH_WINDOW_MS {
                 candidates.push((delta, invocation_index, task_index));
             }
@@ -2080,11 +2092,7 @@ fn current_config_context(
     )
 }
 
-fn scan_logs(
-    data_dir: &DataDir,
-    from: Option<DateTime<Utc>>,
-    to: Option<DateTime<Utc>>,
-) -> LogScan {
+fn scan_logs(data_dir: &DataDir, from: Option<Timestamp>, to: Option<Timestamp>) -> LogScan {
     let directory = data_dir.get_cache_dir();
     let mut report = ArtifactsReport {
         log_directory: directory.display().to_string(),
@@ -2124,24 +2132,21 @@ fn scan_logs(
     LogScan { report, warning }
 }
 
-fn log_date_range(
-    from: Option<DateTime<Utc>>,
-    to: Option<DateTime<Utc>>,
-) -> (Option<NaiveDate>, Option<NaiveDate>) {
+fn log_date_range(from: Option<Timestamp>, to: Option<Timestamp>) -> (Option<Date>, Option<Date>) {
     let lower = from
-        .map(|time| time.date_naive())
-        .and_then(|date| date.checked_sub_signed(chrono::Duration::days(1)));
+        .map(|time| time.to_zoned_datetime(TimeZone::UTC).date())
+        .and_then(|date| date.checked_sub(SignedDuration::from_hours(24)).ok());
     let upper = to
-        .map(|time| time.date_naive())
-        .and_then(|date| date.checked_add_signed(chrono::Duration::days(1)));
+        .map(|time| time.to_zoned_datetime(TimeZone::UTC).date())
+        .and_then(|date| date.checked_add(SignedDuration::from_hours(24)).ok());
     (lower, upper)
 }
 
 fn collect_logs(
     entries: impl Iterator<Item = std::io::Result<fs::DirEntry>>,
     directory: &Path,
-    lower: Option<NaiveDate>,
-    upper: Option<NaiveDate>,
+    lower: Option<Date>,
+    upper: Option<Date>,
 ) -> (Vec<LogArtifact>, Option<String>) {
     let mut logs = Vec::new();
     let mut warning = None;
@@ -2158,8 +2163,8 @@ fn collect_logs(
 fn collect_log_entry(
     entry: std::io::Result<fs::DirEntry>,
     directory: &Path,
-    lower: Option<NaiveDate>,
-    upper: Option<NaiveDate>,
+    lower: Option<Date>,
+    upper: Option<Date>,
     logs: &mut Vec<LogArtifact>,
 ) -> Option<String> {
     let entry = match entry {
@@ -2189,10 +2194,13 @@ fn collect_log_entry(
         return None;
     }
     logs.push(LogArtifact {
-        date: date.format("%Y-%m-%d").to_string(),
+        date: date.to_string(),
         path: path.display().to_string(),
         bytes: metadata.len(),
-        modified_at: metadata.modified().ok().map(DateTime::<Utc>::from),
+        modified_at: metadata
+            .modified()
+            .ok()
+            .and_then(|time| Timestamp::try_from(time).ok()),
     });
     None
 }
@@ -2202,9 +2210,9 @@ struct LogScan {
     warning: Option<String>,
 }
 
-fn log_date(file_name: &str) -> Option<NaiveDate> {
+fn log_date(file_name: &str) -> Option<Date> {
     let date = file_name.strip_prefix("cake.")?.strip_suffix(".log")?;
-    NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
+    Date::strptime("%Y-%m-%d", date).ok()
 }
 
 fn write_export(
@@ -2508,17 +2516,12 @@ fn nested_u64_field(value: &Value, parent: &str, key: &str) -> Option<u64> {
     value.get(parent).and_then(|parent| u64_field(parent, key))
 }
 
-fn timestamp_field(value: &Value, key: &str) -> Option<DateTime<Utc>> {
+fn timestamp_field(value: &Value, key: &str) -> Option<Timestamp> {
     let raw = string_field(value, key)?;
-    DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|timestamp| timestamp.with_timezone(&Utc))
+    raw.parse::<Timestamp>().ok()
 }
 
-fn max_time(
-    current: Option<DateTime<Utc>>,
-    candidate: Option<DateTime<Utc>>,
-) -> Option<DateTime<Utc>> {
+fn max_time(current: Option<Timestamp>, candidate: Option<Timestamp>) -> Option<Timestamp> {
     match (current, candidate) {
         (Some(current), Some(candidate)) => Some(current.max(candidate)),
         (Some(current), None) => Some(current),
@@ -2526,15 +2529,17 @@ fn max_time(
     }
 }
 
-fn add_millis(started: DateTime<Utc>, milliseconds: u64) -> DateTime<Utc> {
+fn add_millis(started: Timestamp, milliseconds: u64) -> Timestamp {
     let milliseconds = i64::try_from(milliseconds).unwrap_or(i64::MAX);
-    started + chrono::Duration::milliseconds(milliseconds)
+    started
+        .saturating_add(SignedDuration::from_millis(milliseconds))
+        .unwrap_or(Timestamp::MAX)
 }
 
 fn latest_activity(
-    transcript: Option<DateTime<Utc>>,
-    telemetry: Option<DateTime<Utc>>,
-) -> Option<DateTime<Utc>> {
+    transcript: Option<Timestamp>,
+    telemetry: Option<Timestamp>,
+) -> Option<Timestamp> {
     max_time(transcript, telemetry)
 }
 
@@ -2565,8 +2570,11 @@ const fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
 
-fn format_time(value: Option<DateTime<Utc>>) -> String {
-    value.map_or_else(|| "-".to_string(), |value| value.to_rfc3339())
+fn format_time(value: Option<Timestamp>) -> String {
+    value.map_or_else(
+        || "-".to_string(),
+        |value| value.to_rfc3339_with_offset(Offset::UTC),
+    )
 }
 
 #[expect(

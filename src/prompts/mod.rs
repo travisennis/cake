@@ -21,7 +21,7 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::Local;
+use jiff::ZonedDateTime;
 use tracing::{debug, warn};
 
 use crate::clients::{
@@ -527,7 +527,7 @@ pub fn build_initial_prompt_messages_with_mcp(
     }
 
     if include_runtime_context {
-        let today = Local::now().format("%Y-%m-%d").to_string();
+        let today = ZonedDateTime::now().date().to_string();
         let working_dir_str = working_dir.to_string_lossy();
         let sandbox_policy_label = sandbox_policy.label();
         let platform = std::env::consts::OS;

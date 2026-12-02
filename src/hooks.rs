@@ -17,7 +17,7 @@ use crate::supervisor::{
     CapturedStream, CapturedStreams, Overflow, SupervisedChild, read_streams_capped,
     write_stdin_detached,
 };
-use crate::types::{HookEventData, StreamRecord};
+use crate::types::{HookEventData, StreamRecord, Timestamp};
 
 #[derive(Clone)]
 pub struct HookRunner {
@@ -604,7 +604,7 @@ impl HookRunner {
             cwd: &self.context.cwd,
             hook_event_name: event.as_str(),
             model: &self.context.model,
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: Timestamp::now().to_rfc3339_with_offset(jiff::tz::Offset::UTC),
         };
 
         let mut value = match serde_json::to_value(common) {
@@ -685,7 +685,7 @@ impl HookRunner {
         }
 
         let record = HookEventData {
-            timestamp: chrono::Utc::now(),
+            timestamp: Timestamp::now(),
             task_id: self.context.task_id.to_string(),
             event: event.as_str().to_string(),
             source: source.as_display_str().map(ToOwned::to_owned),

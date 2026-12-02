@@ -10,6 +10,7 @@ pub mod context_identity;
 mod conversation;
 pub mod provider_identity;
 pub mod session;
+mod timestamp;
 mod usage;
 
 #[doc(inline)]
@@ -32,5 +33,7 @@ pub use session::{
     SessionRunConfig, StoredPromptPrefix, StreamRecord, TaskCompleteData, TaskOutcome,
     TaskStartData, TurnUsageData, TurnUsagePurpose, prompt_prefix_hash,
 };
+#[doc(inline)]
+pub use timestamp::Timestamp;
 #[doc(inline)]
 pub use usage::{InputTokensDetails, OutputTokensDetails, ReportedUsage, Usage, UsagePresence};

@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 use sha2::{Digest, Sha256};
 
 use crate::config::blob_store::{
@@ -333,7 +333,7 @@ pub fn line_count(text: &str) -> usize {
 pub fn project_output(
     tool_name: &str,
     call_id: &str,
-    timestamp: Option<&DateTime<Utc>>,
+    timestamp: Option<&Timestamp>,
     output: &str,
 ) -> Option<ToolOutputProjection> {
     if output.len() < TOOL_OUTPUT_EXTERNALIZATION_THRESHOLD_BYTES
@@ -356,18 +356,23 @@ pub fn project_output(
 }
 
 /// Digest of one canonical output identity.
-pub fn output_digest(call_id: &str, timestamp: Option<&DateTime<Utc>>, output: &str) -> [u8; 32] {
+pub fn output_digest(call_id: &str, timestamp: Option<&Timestamp>, output: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(call_id.as_bytes());
     hasher.update([0]);
     if let Some(timestamp) = timestamp {
-        hasher.update(timestamp.timestamp_millis().to_be_bytes());
+        hasher.update(timestamp_millis(timestamp).to_be_bytes());
     }
     hasher.update(output.as_bytes());
     let digest = hasher.finalize();
     let mut bytes = [0u8; 32];
     bytes.copy_from_slice(&digest);
     bytes
+}
+
+/// Millisecond digest key with chrono's floor semantics for pre-epoch values.
+pub fn timestamp_millis(timestamp: &Timestamp) -> i64 {
+    i64::try_from(timestamp.as_nanosecond().div_euclid(1_000_000)).unwrap_or(i64::MAX)
 }
 
 fn handle_from_digest(digest: &[u8; 32]) -> String {

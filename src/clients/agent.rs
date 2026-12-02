@@ -212,7 +212,7 @@ pub(super) fn record_turn_usage(
         task_id,
         turn: turn_index,
         usage: usage.usage,
-        timestamp: chrono::Utc::now(),
+        timestamp: crate::types::Timestamp::now(),
         attempt: (!legacy_shape).then_some(attempt),
         terminal_class: (!legacy_shape).then_some(terminal_class),
         usage_presence: Some(usage.presence),
@@ -1131,7 +1131,7 @@ impl Agent {
         let record = SessionRecord::McpToolsActivated {
             session_id: self.session_id.to_string(),
             task_id: self.task_id.to_string(),
-            timestamp: chrono::Utc::now(),
+            timestamp: crate::types::Timestamp::now(),
             tools: activated,
         };
         self.persist_record(&record)
@@ -1610,7 +1610,7 @@ impl Agent {
         let record = StreamRecord::TaskStart(TaskStartData {
             session_id: self.session_id.to_string(),
             task_id: self.task_id.to_string(),
-            timestamp: chrono::Utc::now(),
+            timestamp: crate::types::Timestamp::now(),
             model: Some(self.config.model_config.model.clone()),
             model_config: self.model_config_name.clone(),
             prompt_prefix,
@@ -1674,7 +1674,7 @@ impl Agent {
         skip: usize,
         take: usize,
     ) -> anyhow::Result<()> {
-        let timestamp = chrono::Utc::now();
+        let timestamp = crate::types::Timestamp::now();
         let session_id = self.session_id.to_string();
         let task_id = self.task_id.to_string();
         let contents: Vec<String> = self
@@ -1766,7 +1766,7 @@ impl Agent {
         let record = SessionTelemetryRecord::SessionSummary {
             session_id: context.session_id,
             invocation_id: context.invocation_id,
-            timestamp: chrono::Utc::now(),
+            timestamp: crate::types::Timestamp::now(),
             success,
             duration_ms,
             turn_count: self.turn_count,

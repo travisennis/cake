@@ -8,7 +8,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
@@ -431,7 +431,7 @@ impl std::error::Error for LimitExceededError {}
 pub struct TaskStartData {
     pub session_id: String,
     pub task_id: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     /// The provider model ID cake resolved for this task. A live run always
     /// resolves one; the field is absent on a record loaded from a session
     /// file written before it existed, or built without a resolved model.
@@ -459,7 +459,7 @@ pub struct MessageData {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub timestamp: Option<DateTime<Utc>>,
+    pub timestamp: Option<Timestamp>,
     /// Inline images attached to this message. Absent on text-only messages
     /// and on records written before images existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -518,7 +518,7 @@ pub struct FunctionCallData {
     )]
     pub replay: Option<ReplaySafety>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub timestamp: Option<DateTime<Utc>>,
+    pub timestamp: Option<Timestamp>,
 }
 
 /// Shared data for `FunctionCallOutput` records in both `StreamRecord` and `SessionRecord`.
@@ -540,7 +540,7 @@ pub struct FunctionCallOutputData {
     )]
     pub replay: Option<ReplaySafety>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub timestamp: Option<DateTime<Utc>>,
+    pub timestamp: Option<Timestamp>,
     /// Inline images returned by the tool. Absent on text-only outputs and on
     /// records written before images existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -566,7 +566,7 @@ pub struct ReasoningData {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<Vec<ReasoningContent>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub timestamp: Option<DateTime<Utc>>,
+    pub timestamp: Option<Timestamp>,
 }
 
 /// Shared data for `TaskComplete` records in both `StreamRecord` and `SessionRecord`.
@@ -650,7 +650,7 @@ pub struct TurnUsageData {
     /// 1-based index of the logical agent turn.
     pub turn: u32,
     pub usage: Usage,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     /// 1-based provider-attempt ordinal. Absent on the original successful
     /// single-attempt shape for compatibility with existing records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -707,7 +707,7 @@ pub struct TurnUsageData {
 /// Shared data for `HookEvent` records in both `StreamRecord` and `SessionRecord`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct HookEventData {
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub task_id: String,
     pub event: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -740,7 +740,7 @@ pub enum SessionRecord {
         format_version: u32,
         session_id: String,
         /// Timestamp when the session was created.
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         working_directory: PathBuf,
         #[serde(skip_serializing_if = "Option::is_none")]
         model: Option<String>,
@@ -788,7 +788,7 @@ pub enum SessionRecord {
         task_id: String,
         role: Role,
         content: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
     },
 
     Message(MessageData),
@@ -800,7 +800,7 @@ pub enum SessionRecord {
     SkillActivated {
         session_id: String,
         task_id: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         name: String,
         path: PathBuf,
     },
@@ -813,7 +813,7 @@ pub enum SessionRecord {
     McpToolsActivated {
         session_id: String,
         task_id: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         tools: Vec<String>,
     },
 
@@ -1379,7 +1379,7 @@ pub enum StreamRecord {
         format_version: u32,
         session_id: String,
         /// Timestamp when the session was created.
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         working_directory: PathBuf,
         #[serde(skip_serializing_if = "Option::is_none")]
         model: Option<String>,
@@ -1417,7 +1417,7 @@ pub enum StreamRecord {
         task_id: String,
         role: Role,
         content: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
     },
 
     Message(MessageData),
@@ -1429,7 +1429,7 @@ pub enum StreamRecord {
     SkillActivated {
         session_id: String,
         task_id: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         name: String,
         path: PathBuf,
     },
@@ -1442,7 +1442,7 @@ pub enum StreamRecord {
     McpToolsActivated {
         session_id: String,
         task_id: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         tools: Vec<String>,
     },
 
@@ -1916,7 +1916,7 @@ impl SessionRecord {
     }
 
     /// Fill legacy omissions that are no longer absent in newly written sessions.
-    pub(crate) fn normalize_legacy_fields(&mut self, fallback_timestamp: DateTime<Utc>) {
+    pub(crate) fn normalize_legacy_fields(&mut self, fallback_timestamp: Timestamp) {
         match self {
             Self::Message(MessageData { timestamp, .. })
             | Self::FunctionCall(FunctionCallData { timestamp, .. })

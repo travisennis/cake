@@ -450,7 +450,7 @@ fn parse_choices(response: &ChatResponse) -> anyhow::Result<Vec<ConversationItem
     };
 
     let message = &choice.message;
-    let timestamp = chrono::Utc::now();
+    let timestamp = crate::types::Timestamp::now();
 
     if let Some(reasoning_content) = &message.reasoning_content {
         items.push(ConversationItem::Reasoning {
