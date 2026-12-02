@@ -4,7 +4,7 @@ Use this runbook when changing a `runs-on` label, renaming a workflow job, chang
 
 ## Job names
 
-Job `name:` values are the check names GitHub reports. `Clippy (all-features)` comes from the Clippy job; renaming the job or changing its `name:` changes that string. `Format`, `Licenses`, `Complexity`, `Docs`, `Build`, `Static Checks`, and `Linux Check` are likewise stable names.
+Job `name:` values are the check names GitHub reports. `Clippy (all-features)` comes from the Clippy job; renaming the job or changing its `name:` changes that string. `Format`, `Licenses`, `Complexity`, `Docs`, `Build`, `Static Checks`, `Linux Check`, and `Linux Build` are likewise stable names.
 
 `Conventional PR Title` comes from `.github/workflows/pr-title.yml`. It runs on pull request creation, pushes, reopening, and edits, so changing a title invalidates the previous result before squash merge. Keep the workflow unfiltered by base branch so stacked pull requests receive the check too.
 
@@ -18,7 +18,8 @@ These jobs deliberately target the Intel image. GitHub's macOS arm64 pool is cap
 
 A capacity cancellation happens before a job's first step, so rerunning the job is side-effect-free. The same is true for the release workflow before the release job starts; once a release exists, publish a new patch version instead of moving the tag.
 
-`Format` is platform-neutral and runs on `ubuntu-latest`; it neither compiles nor executes platform-specific code. The Linux side also runs `cargo check --all-features` (`Linux Check`) and the no-compile `Static Checks` job on `ubuntu-latest`. `Linux Check` compiles the Landlock path but does not execute it, so verify Landlock behavior by hand on Linux when a change touches that path. `Static Checks` runs the layer, Rust-toolchain-pin, and comment gates.
+`Format` is platform-neutral and runs on `ubuntu-latest`; it neither compiles nor executes platform-specific code. The Linux side also runs `cargo check --all-features` (`Linux Check`) and the no-compile `Static Checks` job on `ubuntu-latest`, plus the release build and inline SCM grant-policy check in `Linux Build` on `ubuntu-22.04`. `Linux Build` runs `cake debug grants --json` against a temporary `HOME` to assert that the shared SCM paths are projected into the Bash sandbox; it does not execute Landlock. `Linux Check` compiles the Landlock path but does not execute it, so verify Landlock behavior by hand on Linux when a change touches that path. On a disposable Linux account with representative files, run `cat ~/.gitconfig`, `cat ~/.ssh/config`, and `cat ~/.ssh/known_hosts` from a Cake Bash tool; they must succeed. `cat ~/.ssh/id_ed25519` and `cat ~/.aws/config` must fail unless an explicit grant covers them. Use `cat`, not `test -r`: Landlock does not restrict `access(2)`.
+`Static Checks` runs the layer, Rust-toolchain-pin, and comment gates.
 
 ## Release runners are a compatibility decision
 

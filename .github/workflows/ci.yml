@@ -2,7 +2,8 @@
 #
 # macOS is the primary development and validation platform for cake. Linux is
 # currently an aspirational compatibility target, so CI keeps Linux at compile
-# level. macOS compilation runs on an Intel image because GitHub's arm64 macOS
+# level plus a grant-policy generation check; it does not execute Landlock.
+# macOS compilation runs on an Intel image because GitHub's arm64 macOS
 # pool is capacity-constrained; `Format` is platform-neutral and stays on Linux.
 
 name: CI
@@ -58,6 +59,43 @@ jobs:
         run: |
           ./target/release/cake --version
           ./target/release/cake --help >/dev/null
+      - name: Check Linux SCM grant policy
+        run: |
+          set -euo pipefail
+          HOME="$(cd "$(mktemp -d)" && pwd -P)"
+          export HOME
+          WORKSPACE="$HOME/workspace"
+          mkdir -p "$WORKSPACE" "$HOME/.ssh" "$HOME/.config/git"
+          printf 'user.name = policy-check\n' > "$HOME/.gitconfig"
+          printf 'policy-check\n' > "$HOME/.gitignore"
+          printf 'Host github.com\n' > "$HOME/.ssh/config"
+          printf 'github.com ssh-ed25519 policy-check\n' > "$HOME/.ssh/known_hosts"
+          printf 'policy-check\n' > "$HOME/.config/git/config"
+          printf '* policy-check\n' > "$HOME/.gitattributes"
+          printf 'policy-check\n' > "$HOME/.ssh/id_ed25519"
+          printf 'policy-check\n' > "$HOME/unrelated-scm-probe"
+          chmod 600 "$HOME/.ssh/id_ed25519"
+          grants="$HOME/grants.json"
+          (
+            cd "$WORKSPACE"
+            "$GITHUB_WORKSPACE/target/release/cake" debug grants --json
+          ) > "$grants"
+
+          if ! jq -e --arg home "$HOME" '
+            def has_path($set; $path): ($set | index($path)) != null;
+            .data as $d
+            | [$home + "/.gitconfig", $home + "/.gitignore", $home + "/.ssh/config", $home + "/.ssh/known_hosts"] as $scm
+            | [$home + "/.config/git", $home + "/.gitattributes"] as $git
+            | ($scm | all(. as $p | has_path($d.sandbox_only_read; $p) and has_path($d.projections.bash_read_execute; $p)))
+              and ($git | all(. as $p | has_path($d.read_only; $p) and has_path($d.projections.bash_read_execute; $p)))
+              and ($scm | all(. as $p | any($d.sources[] | select(.id == "builtin_scm_read_paths") | .entries[]; .path == $p and .status == "granted")))
+              and (($d.sandbox_only_read + $d.read_only + $d.projections.bash_read_execute)
+                | all(. != $home + "/.ssh/id_ed25519" and . != $home + "/.ssh" and . != $home + "/unrelated-scm-probe"))
+          ' "$grants"; then
+            echo "SCM grant policy check failed" >&2
+            cat "$grants" >&2
+            exit 1
+          fi
 
   static-checks:
     name: Static Checks
