@@ -128,83 +128,115 @@ pub fn create(from: &Path, name: Option<&str>) -> anyhow::Result<Worktree> {
         wt_path.display()
     );
 
-    let output = git::command(&repo_root)
-        .args([
-            "worktree",
-            "add",
-            &wt_path.to_string_lossy(),
-            "-b",
-            &branch,
-            &start_point,
-        ])
-        .output()
-        .context("Failed to run git worktree add")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow!("Failed to create worktree: {stderr}"));
-    }
-
-    copy_includes_or_rollback(&repo_root, &wt_name, &branch, &wt_path)?;
-
-    Ok(Worktree {
-        name: wt_name,
-        path: wt_path,
-    })
+    WorktreeCreation::add(repo_root, wt_name, branch, wt_path, &start_point)?.publish()
 }
 
-/// Copy `.worktreeinclude` files into a new worktree, rolling back the
-/// artifacts [`create`] just made if the copy fails.
+/// A worktree whose `git worktree add` succeeded but whose includes have not
+/// been copied yet.
 ///
-/// The original setup error is preserved; a rollback failure is attached as
-/// context, never a replacement.
-fn copy_includes_or_rollback(
-    repo_root: &Path,
-    wt_name: &str,
-    branch: &str,
-    wt_path: &Path,
-) -> anyhow::Result<()> {
-    if let Err(e) = copy_worktree_includes(repo_root, wt_path) {
-        return match rollback_create(repo_root, wt_name, branch, wt_path) {
-            Ok(()) => Err(e),
-            Err(rb) => Err(e.context(format!(
-                "worktree setup failed and rollback also failed: {rb:#}"
-            ))),
-        };
-    }
-    Ok(())
+/// `Added` owns the worktree path and branch that `git worktree add -b`
+/// created. `publish` copies the includes and transfers ownership to the
+/// returned [`Worktree`]; any failure rolls both artifacts back. `Drop`
+/// performs the same rollback for a future early return that bypasses
+/// publication.
+struct WorktreeCreation {
+    repo_root: PathBuf,
+    name: String,
+    branch: String,
+    path: PathBuf,
+    state: CreationState,
 }
 
-/// Attempt to undo a partially created worktree after a post-add setup failure.
-///
-/// Only artifacts this call can prove its own are removed:
-///
-/// - The worktree path was checked absent at the start of [`create`], and
-///   `git worktree add` created it, so it belongs to this call.
-/// - The branch was created by `git worktree add -b`, which refuses to create
-///   a branch that already exists, so it belongs to this call.
-///
-/// Any step that fails is reported without replacing the original setup error
-/// and without deleting anything it cannot prove it owns.
-fn rollback_create(
-    repo_root: &Path,
-    wt_name: &str,
-    branch: &str,
-    wt_path: &Path,
-) -> anyhow::Result<()> {
-    let mut errors: Vec<String> = Vec::new();
+/// The live creation state and its terminal outcomes.
+enum CreationState {
+    Added,
+    Published,
+    RolledBack,
+}
 
-    deregister_rollback_worktree(repo_root, wt_name, wt_path, &mut errors);
-    delete_rollback_branch(repo_root, branch, &mut errors);
-    remove_rollback_dir(wt_path, &mut errors);
+impl WorktreeCreation {
+    fn add(
+        repo_root: PathBuf,
+        name: String,
+        branch: String,
+        path: PathBuf,
+        start_point: &str,
+    ) -> anyhow::Result<Self> {
+        let output = git::command(&repo_root)
+            .args([
+                "worktree",
+                "add",
+                &path.to_string_lossy(),
+                "-b",
+                &branch,
+                start_point,
+            ])
+            .output()
+            .context("Failed to run git worktree add")?;
 
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(anyhow!(
-            "Failed to roll back partially created worktree: {}",
-            errors.join("; ")
-        ))
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(anyhow!("Failed to create worktree: {stderr}"));
+        }
+
+        Ok(Self {
+            repo_root,
+            name,
+            branch,
+            path,
+            state: CreationState::Added,
+        })
+    }
+
+    fn publish(mut self) -> anyhow::Result<Worktree> {
+        if let Err(error) = copy_worktree_includes(&self.repo_root, &self.path) {
+            return Err(self.rollback(error));
+        }
+
+        self.state = CreationState::Published;
+        Ok(Worktree {
+            name: self.name.clone(),
+            path: self.path.clone(),
+        })
+    }
+
+    fn rollback(&mut self, error: anyhow::Error) -> anyhow::Error {
+        let errors = self.rollback_artifacts();
+        self.state = CreationState::RolledBack;
+
+        if errors.is_empty() {
+            error
+        } else {
+            error.context(format!(
+                "worktree setup failed and rollback also failed: Failed to roll back partially created worktree: {}",
+                errors.join("; ")
+            ))
+        }
+    }
+
+    fn rollback_artifacts(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        deregister_rollback_worktree(&self.repo_root, &self.name, &self.path, &mut errors);
+        delete_rollback_branch(&self.repo_root, &self.branch, &mut errors);
+        remove_rollback_dir(&self.path, &mut errors);
+        errors
+    }
+}
+
+impl Drop for WorktreeCreation {
+    fn drop(&mut self) {
+        if !matches!(self.state, CreationState::Added) {
+            return;
+        }
+
+        let errors = self.rollback_artifacts();
+        if !errors.is_empty() {
+            tracing::warn!(
+                "Failed to roll back abandoned worktree '{}': {}",
+                self.name,
+                errors.join("; ")
+            );
+        }
     }
 }
 

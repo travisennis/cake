@@ -3324,53 +3324,63 @@ impl InterruptListeners {
 
 /// RAII guard that ensures a git worktree is cleaned up on early-exit paths.
 ///
-/// On drop, restores the original working directory and removes the worktree
-/// if it has no changes. This covers early failures, Ctrl-C interrupts, and
-/// normal completion, so callers never need to manually clean up.
-struct WorktreeGuard {
-    inner: Option<worktree::Worktree>,
-    original_dir: PathBuf,
+/// `Active` owns the worktree and the directory to restore. On drop it
+/// restores that directory, then removes the worktree if it has no changes.
+/// `Inactive` is the no-worktree run. This covers early failures, Ctrl-C
+/// interrupts, and normal completion, so callers never manually clean up.
+enum WorktreeGuard {
+    Inactive,
+    Active {
+        worktree: worktree::Worktree,
+        original_dir: PathBuf,
+    },
 }
 
 impl WorktreeGuard {
-    const fn new(inner: Option<worktree::Worktree>, original_dir: PathBuf) -> Self {
-        Self {
-            inner,
+    fn new(inner: Option<worktree::Worktree>, original_dir: PathBuf) -> Self {
+        inner.map_or(Self::Inactive, |worktree| Self::Active {
+            worktree,
             original_dir,
-        }
+        })
     }
 }
 
 impl Drop for WorktreeGuard {
     fn drop(&mut self) {
-        let Some(ref wt) = self.inner else { return };
+        let Self::Active {
+            worktree,
+            original_dir,
+        } = self
+        else {
+            return;
+        };
 
-        if let Err(e) = std::env::set_current_dir(&self.original_dir) {
+        if let Err(e) = std::env::set_current_dir(&original_dir) {
             tracing::warn!(
                 "Failed to restore original directory '{}': {e}",
-                self.original_dir.display()
+                original_dir.display()
             );
         }
 
-        match worktree::has_changes(&wt.path) {
+        match worktree::has_changes(&worktree.path) {
             Ok(false) => {
-                eprintln!("No changes in worktree '{}', removing.", wt.name);
-                if let Err(e) = worktree::remove(&self.original_dir, &wt.name, false) {
-                    tracing::warn!("Failed to clean up worktree '{}': {e}", wt.name);
+                eprintln!("No changes in worktree '{}', removing.", worktree.name);
+                if let Err(e) = worktree::remove(original_dir, &worktree.name, false) {
+                    tracing::warn!("Failed to clean up worktree '{}': {e}", worktree.name);
                 }
             },
             Ok(true) => {
                 eprintln!(
                     "Worktree '{}' has changes, keeping at {}",
-                    wt.name,
-                    wt.path.display()
+                    worktree.name,
+                    worktree.path.display()
                 );
             },
             Err(e) => {
                 eprintln!(
                     "Could not determine state of worktree '{}', keeping at {}: {e}",
-                    wt.name,
-                    wt.path.display()
+                    worktree.name,
+                    worktree.path.display()
                 );
             },
         }
