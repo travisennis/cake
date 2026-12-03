@@ -7,6 +7,7 @@ use crate::clients::backend::{
 };
 use crate::clients::chat_types::ChatUsage;
 use crate::clients::provider_strategy::ProviderStrategy;
+use crate::clients::provider_stream::ProviderStreamSink;
 use crate::clients::response_stall::ResponseStall;
 use crate::clients::responses::ResponsesStreamFailed;
 use crate::clients::responses_types::ApiUsage;
@@ -31,6 +32,7 @@ pub(super) struct TurnRequest<'a> {
     pub(super) tools: &'a [Tool],
     pub(super) tool_choice: Option<ToolChoice>,
     pub(super) constraint: Option<FinalOutputConstraint<'a>>,
+    pub(super) stream: bool,
 }
 
 impl<'a> TurnRequest<'a> {
@@ -40,6 +42,7 @@ impl<'a> TurnRequest<'a> {
         tools: &'a [Tool],
         tool_choice: Option<ToolChoice>,
         constraint: Option<FinalOutputConstraint<'a>>,
+        stream: bool,
     ) -> Self {
         Self {
             config,
@@ -47,6 +50,7 @@ impl<'a> TurnRequest<'a> {
             tools,
             tool_choice,
             constraint,
+            stream,
         }
     }
 }
@@ -215,11 +219,12 @@ impl Backend {
         response: reqwest::Response,
         model: &str,
         stall_window: std::time::Duration,
+        sink: Option<&mut dyn ProviderStreamSink>,
     ) -> Result<TurnResult, ProviderAttemptError> {
         let result = match self {
-            Self::Responses => responses::parse_response(response, model, stall_window).await,
+            Self::Responses => responses::parse_response(response, model, stall_window, sink).await,
             Self::ChatCompletions => {
-                chat_completions::parse_response(response, model, stall_window).await
+                chat_completions::parse_response(response, model, stall_window, sink).await
             },
         };
         result.map_err(ProviderAttemptError::new)

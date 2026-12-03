@@ -2469,7 +2469,7 @@ impl SummaryCaller for AgentSummaryCaller<'_> {
         } = self;
         let mut state =
             runner.new_attempt_state(*session_id, *task_id, request.step, Some(purpose));
-        let turn_request = TurnRequest::new(&config, request.history, &[], None, None);
+        let turn_request = TurnRequest::new(&config, request.history, &[], None, None, false);
         let turn = runner
             .complete_turn(
                 &turn_request,
@@ -2480,6 +2480,7 @@ impl SummaryCaller for AgentSummaryCaller<'_> {
                     attempts.push(settlement.usage);
                     settle(settlement);
                 },
+                None,
             )
             .await?;
         Ok(SummaryTurn {

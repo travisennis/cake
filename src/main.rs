@@ -77,7 +77,7 @@ pub enum OutputFormat {
     /// Plain text output
     #[default]
     Text,
-    /// Stream each message as JSON as it's received
+    /// Stream newline-delimited task records as the response arrives
     StreamJson,
     /// Output a single JSON object with result metadata at completion
     Json,

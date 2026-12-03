@@ -25,6 +25,15 @@ pub(super) struct ChatRequest<'a> {
     pub(super) reasoning_effort: Option<ReasoningEffort>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) response_format: Option<ResponseFormat<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) stream_options: Option<ChatStreamOptions>,
+}
+
+#[derive(Serialize, Debug)]
+pub(super) struct ChatStreamOptions {
+    pub(super) include_usage: bool,
 }
 
 /// Structured-output configuration for correction turns:

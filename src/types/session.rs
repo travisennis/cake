@@ -466,6 +466,35 @@ pub struct MessageData {
     pub images: Vec<ImagePart>,
 }
 
+/// One incremental assistant text update in a live stream-json event.
+///
+/// Deltas are transient: they are emitted while the provider response is
+/// decoded and never appended to a session file. The completed `message`
+/// record remains authoritative.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct MessageDeltaData {
+    pub task_id: String,
+    pub delta: String,
+    /// Provider output item id when the backend exposes one. It matches the
+    /// eventual `message.id` on backends that identify output items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub timestamp: Timestamp,
+}
+
+/// Retraction of a partial assistant stream that did not become a message.
+///
+/// This is transient live-stream metadata, emitted when a provider attempt is
+/// retried or its response is discarded. Consumers remove the partial item
+/// identified by `id`, or the active partial item when `id` is absent.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct MessageAbortedData {
+    pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub timestamp: Timestamp,
+}
+
 /// Declared safety of replaying a tool call after an interrupted execution.
 ///
 /// The declaration is snapshotted in tool-call records. A missing declaration
@@ -1422,6 +1451,19 @@ pub enum StreamRecord {
 
     Message(MessageData),
 
+    /// One incremental assistant text update from a provider stream.
+    ///
+    /// Live streams may emit zero or more deltas before the completed
+    /// `message` record. Deltas are never persisted and replay never emits
+    /// them.
+    MessageDelta(MessageDeltaData),
+
+    /// Retract the partial assistant text emitted by earlier deltas.
+    ///
+    /// Emitted when the attempt fails or its response is discarded before a
+    /// completed `message` record. Live only; never persisted or replayed.
+    MessageAborted(MessageAbortedData),
+
     FunctionCall(FunctionCallData),
 
     FunctionCallOutput(FunctionCallOutputData),
@@ -1597,6 +1639,9 @@ fn session_record_from_stream_metadata(record: StreamRecord) -> SessionRecord {
         StreamRecord::CompactionStart(d) => SessionRecord::CompactionStart(d),
         StreamRecord::CompactionEnd(d) => SessionRecord::CompactionEnd(d),
         StreamRecord::TurnUsage(d) => SessionRecord::TurnUsage(d),
+        StreamRecord::MessageDelta(_) | StreamRecord::MessageAborted(_) => {
+            unreachable!("transient message stream records are never persisted to a session file")
+        },
         StreamRecord::ReplayError { .. } => {
             unreachable!("replay_error stream records are never persisted to a session file")
         },
@@ -1749,6 +1794,8 @@ impl StreamRecord {
             | Self::TaskComplete(_)
             | Self::CompactionStart(_)
             | Self::CompactionEnd(_)
+            | Self::MessageDelta(_)
+            | Self::MessageAborted(_)
             | Self::TurnUsage(_)
             | Self::ReplayError { .. } => {},
         }

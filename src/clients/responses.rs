@@ -5,13 +5,15 @@ use crate::clients::backend::{ResponseDecodeError, ResponseParseError};
 use crate::clients::image_budget::verify_request_images;
 use crate::clients::provider_edge::{TurnRequest, map_usage, reported_usage};
 use crate::clients::provider_strategy::ProviderStrategy;
-use crate::clients::response_stall::{BodyReadOutcome, read_body};
+use crate::clients::provider_stream::ProviderStreamSink;
+use crate::clients::response_stall::{BodyReadOutcome, read_body, read_body_with_chunk};
 use crate::clients::responses_types::{
     ApiResponse, ApiResponseEnvelope, ApiUsage, OutputContent, OutputMessage, ReasoningConfig,
     Request, ResponsesApiInputItem, ResponsesFunctionCallOutput, ResponsesMessageContent,
     ResponsesReasoningSummary, ResponsesTool, TextConfig, TextFormat,
 };
 use crate::clients::retry::RequestOverrides;
+use crate::clients::sse::{SseDecoder, is_event_stream_response};
 use crate::clients::tools::Tool;
 use crate::session_telemetry::{
     ProviderTermination, ResponsesFailedMetadata, TerminationClassification,
@@ -65,7 +67,7 @@ pub(super) fn build_request_json(
     let prompt = Request {
         model: &config.model_config.model,
         store: None,
-        stream: None,
+        stream: request.stream.then_some(true),
         input: build_input(non_system_history, config.model_config.supports_images),
         instructions,
         temperature: config.model_config.temperature,
@@ -132,9 +134,13 @@ pub(super) async fn parse_response(
     response: reqwest::Response,
     model: &str,
     stall_window: std::time::Duration,
+    sink: Option<&mut dyn ProviderStreamSink>,
 ) -> anyhow::Result<TurnResult> {
     let is_sse = is_event_stream_response(&response);
     let mut response = response;
+    if is_sse {
+        return parse_streaming_http_response(&mut response, model, stall_window, sink).await;
+    }
     match read_body(&mut response, model, stall_window).await {
         BodyReadOutcome::Complete(bytes) => parse_body_bytes(&bytes, is_sse),
         BodyReadOutcome::Stalled(stalled) => match parse_body_bytes(&stalled.bytes, is_sse) {
@@ -153,15 +159,6 @@ fn parse_body_bytes(bytes: &[u8], is_event_stream: bool) -> anyhow::Result<TurnR
     }
 
     parse_json_or_sse_body(bytes)
-}
-
-/// Whether the response advertises an SSE content type.
-fn is_event_stream_response(response: &reqwest::Response) -> bool {
-    response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("text/event-stream"))
 }
 
 /// Parses a response body that was not advertised as an SSE stream.
@@ -215,6 +212,7 @@ fn parse_json_response(body: &[u8]) -> anyhow::Result<TurnResult> {
         provider_request_id: api_response.id,
         response_model,
         consumed_sources: Vec::new(),
+        streamed_text: false,
     })
 }
 
@@ -291,6 +289,12 @@ struct StreamAccumulator {
     terminal: StreamTerminal,
     output_item_count: usize,
     output_item_decode_failure: Option<StreamOutputItemDecodeFailure>,
+    streamed_text: bool,
+}
+
+struct TextDeltaEvent {
+    id: Option<String>,
+    text: String,
 }
 
 fn bounded_diagnostic_text(value: &str) -> (usize, String) {
@@ -328,21 +332,57 @@ fn record_output_item_decode_failure(
     });
 }
 
+async fn parse_streaming_http_response(
+    response: &mut reqwest::Response,
+    model: &str,
+    stall_window: std::time::Duration,
+    mut sink: Option<&mut dyn ProviderStreamSink>,
+) -> anyhow::Result<TurnResult> {
+    let mut accumulator = StreamAccumulator::default();
+    let mut decoder = SseDecoder::default();
+    let outcome = read_body_with_chunk(response, model, stall_window, |chunk| {
+        decoder.push(chunk, &mut |data| {
+            apply_stream_data(&mut accumulator, data, &mut sink)
+        })
+    })
+    .await?;
+    if matches!(&outcome, BodyReadOutcome::Complete(_)) {
+        decoder.finish(&mut |data| apply_stream_data(&mut accumulator, data, &mut sink))?;
+    }
+
+    match outcome {
+        BodyReadOutcome::Complete(_) => {
+            ensure_stream_terminal(&accumulator)?;
+            finalize_stream(accumulator)
+        },
+        BodyReadOutcome::Stalled(_) if accumulator.terminal != StreamTerminal::None => {
+            finalize_stream(accumulator)
+        },
+        BodyReadOutcome::Stalled(stalled) => Err(stalled.stall.with_preview(&stalled.bytes).into()),
+        BodyReadOutcome::Failed(failed) => Err(failed.error),
+    }
+}
+
 fn parse_streaming_response(body: &str) -> anyhow::Result<TurnResult> {
     let mut accumulator = StreamAccumulator::default();
+    let mut sink = None;
 
     for data in sse_data_events(body) {
-        if data == "[DONE]" {
-            continue;
-        }
-        apply_stream_data(&mut accumulator, &data)?;
+        apply_stream_data(&mut accumulator, &data, &mut sink)?;
     }
 
     ensure_stream_terminal(&accumulator)?;
     finalize_stream(accumulator)
 }
 
-fn apply_stream_data(accumulator: &mut StreamAccumulator, data: &str) -> anyhow::Result<()> {
+fn apply_stream_data(
+    accumulator: &mut StreamAccumulator,
+    data: &str,
+    sink: &mut Option<&mut dyn ProviderStreamSink>,
+) -> anyhow::Result<()> {
+    if data == "[DONE]" {
+        return Ok(());
+    }
     let event = serde_json::from_str::<serde_json::Value>(data).map_err(|error| {
         stream_parse_error(
             anyhow::anyhow!("failed to parse Responses API SSE event: {error}"),
@@ -350,7 +390,15 @@ fn apply_stream_data(accumulator: &mut StreamAccumulator, data: &str) -> anyhow:
         )
     })?;
     match apply_stream_event(accumulator, &event) {
-        Ok(()) => Ok(()),
+        Ok(delta) => {
+            if let Some(delta) = delta
+                && let Some(sink) = sink.as_deref_mut()
+            {
+                sink.text_delta(delta.id.as_deref(), &delta.text)?;
+                accumulator.streamed_text = true;
+            }
+            Ok(())
+        },
         Err(error) if error.downcast_ref::<ResponsesStreamFailed>().is_some() => Err(error),
         Err(error) => Err(stream_parse_error(error, accumulator)),
     }
@@ -360,27 +408,45 @@ fn apply_stream_data(accumulator: &mut StreamAccumulator, data: &str) -> anyhow:
 fn apply_stream_event(
     accumulator: &mut StreamAccumulator,
     event: &serde_json::Value,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<TextDeltaEvent>> {
     match event.get("type").and_then(serde_json::Value::as_str) {
-        Some("response.output_text.delta") => {
-            apply_output_text_delta(accumulator, event);
-            Ok(())
-        },
+        Some("response.output_text.delta") => Ok(apply_output_text_delta(accumulator, event)),
         Some("response.output_item.done") => {
             apply_output_item_done(accumulator, event);
-            Ok(())
+            Ok(None)
         },
-        Some("response.completed") => apply_response_completed(accumulator, event),
-        Some("response.incomplete") => apply_response_incomplete(accumulator, event),
-        Some("response.failed") => apply_response_failed_event(accumulator, event),
-        _ => Ok(()),
+        Some("response.completed") => {
+            apply_response_completed(accumulator, event)?;
+            Ok(None)
+        },
+        Some("response.incomplete") => {
+            apply_response_incomplete(accumulator, event)?;
+            Ok(None)
+        },
+        Some("response.failed") => {
+            apply_response_failed_event(accumulator, event)?;
+            Ok(None)
+        },
+        _ => Ok(None),
     }
 }
 
-fn apply_output_text_delta(accumulator: &mut StreamAccumulator, event: &serde_json::Value) {
-    if let Some(delta) = event.get("delta").and_then(serde_json::Value::as_str) {
-        accumulator.output_text.push_str(delta);
+fn apply_output_text_delta(
+    accumulator: &mut StreamAccumulator,
+    event: &serde_json::Value,
+) -> Option<TextDeltaEvent> {
+    let delta = event.get("delta").and_then(serde_json::Value::as_str)?;
+    if delta.is_empty() {
+        return None;
     }
+    accumulator.output_text.push_str(delta);
+    Some(TextDeltaEvent {
+        id: event
+            .get("item_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        text: delta.to_string(),
+    })
 }
 
 fn apply_output_item_done(accumulator: &mut StreamAccumulator, event: &serde_json::Value) {
@@ -615,6 +681,7 @@ fn malformed_stream_output_item_error(
 /// `response.incomplete`, or when the accumulated output items cannot be parsed
 /// into conversation items.
 fn finalize_stream(mut accumulator: StreamAccumulator) -> anyhow::Result<TurnResult> {
+    let streamed_text = accumulator.streamed_text;
     if !accumulator.output_text.is_empty()
         && !accumulator
             .output
@@ -682,6 +749,7 @@ fn finalize_stream(mut accumulator: StreamAccumulator) -> anyhow::Result<TurnRes
         provider_request_id: api_response.id,
         response_model: api_response.model,
         consumed_sources: Vec::new(),
+        streamed_text,
     })
 }
 

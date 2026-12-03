@@ -127,7 +127,7 @@ cake --fail-on-error --output-format stream-json "Summarize this change" | jq -c
 cake --output-schema result.schema.json "Return structured findings"
 ```
 
-`json` emits one completion object. `stream-json` emits newline-delimited task events as they happen. `--output-schema` constrains only the final model response. `--fail-on-error` makes a `stream-json` run exit nonzero when the task failed, so a pipeline can act on `$?` alone; see [Integrations](docs/integrations.md).
+`json` emits one completion object. `stream-json` emits newline-delimited task events as they happen, including `message_delta` records for assistant text as the provider streams it. `--output-schema` constrains only the final model response. `--fail-on-error` makes a `stream-json` run exit nonzero when the task failed, so a pipeline can act on `$?` alone; see [Integrations](docs/integrations.md).
 
 ### Sandboxing
 

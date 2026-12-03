@@ -29,9 +29,10 @@ pub use provider_identity::ProviderIdentity;
 #[doc(inline)]
 pub use session::{
     ApiAttemptTerminalClass, CutOffError, GitState, HookEventData, LimitExceededError,
-    PromptPrefixData, PromptPrefixDecision, ReplayErrorKind, ReplaySafety, SessionRecord,
-    SessionRunConfig, StoredPromptPrefix, StreamRecord, TaskCompleteData, TaskOutcome,
-    TaskStartData, TurnUsageData, TurnUsagePurpose, prompt_prefix_hash,
+    MessageAbortedData, MessageDeltaData, PromptPrefixData, PromptPrefixDecision, ReplayErrorKind,
+    ReplaySafety, SessionRecord, SessionRunConfig, StoredPromptPrefix, StreamRecord,
+    TaskCompleteData, TaskOutcome, TaskStartData, TurnUsageData, TurnUsagePurpose,
+    prompt_prefix_hash,
 };
 #[doc(inline)]
 pub use timestamp::Timestamp;

@@ -233,3 +233,53 @@ pub(super) async fn read_body(
         }
     }
 }
+
+/// Read a response body while forwarding each transport chunk to a callback.
+///
+/// The decoder sees bytes before the body completes, which lets streaming
+/// backends emit text deltas without waiting for the terminal event. The bytes
+/// are still retained so a stall or transport failure can carry the same
+/// bounded preview as [`read_body`].
+///
+/// # Errors
+///
+/// Returns an error from `on_chunk`; transport and stall outcomes remain in
+/// [`BodyReadOutcome`].
+pub(super) async fn read_body_with_chunk<F>(
+    response: &mut reqwest::Response,
+    model: &str,
+    window: Duration,
+    mut on_chunk: F,
+) -> anyhow::Result<BodyReadOutcome>
+where
+    F: FnMut(&[u8]) -> anyhow::Result<()>,
+{
+    let mut bytes = Vec::new();
+    loop {
+        match tokio::time::timeout(window, response.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                on_chunk(&chunk)?;
+                bytes.extend_from_slice(&chunk);
+            },
+            Ok(Ok(None)) => return Ok(BodyReadOutcome::Complete(bytes)),
+            Ok(Err(error)) => {
+                return Ok(BodyReadOutcome::Failed(FailedBody {
+                    bytes,
+                    error: error.into(),
+                }));
+            },
+            Err(_elapsed) => {
+                let phase = if bytes.is_empty() {
+                    StallPhase::FirstByte
+                } else {
+                    StallPhase::MidBody
+                };
+                let bytes_received = bytes.len();
+                return Ok(BodyReadOutcome::Stalled(StalledBody {
+                    bytes,
+                    stall: ResponseStall::new(model, phase, window, bytes_received),
+                }));
+            },
+        }
+    }
+}

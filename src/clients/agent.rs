@@ -2,6 +2,7 @@ mod agent_loop;
 mod agent_telemetry;
 mod compaction;
 mod invocation;
+mod stream;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -37,9 +38,10 @@ use crate::session_telemetry::{
     SessionTelemetrySettings, SessionTelemetryWriter, SharedSessionTelemetryWriter,
 };
 use crate::types::{
-    ApiAttemptTerminalClass, ConversationItem, PromptPrefixData, PromptPrefixDecision,
-    ReplaySafety, ReportedUsage, Role, SessionRecord, StreamRecord, TaskCompleteData, TaskOutcome,
-    TaskStartData, TurnUsageData, TurnUsagePurpose, Usage, UsagePresence, prompt_prefix_hash,
+    ApiAttemptTerminalClass, ConversationItem, MessageAbortedData, PromptPrefixData,
+    PromptPrefixDecision, ReplaySafety, ReportedUsage, Role, SessionRecord, StreamRecord,
+    TaskCompleteData, TaskOutcome, TaskStartData, TurnUsageData, TurnUsagePurpose, Usage,
+    UsagePresence, prompt_prefix_hash,
 };
 
 /// The request body that follows the most recent successful main-agent turn.
@@ -78,6 +80,11 @@ pub(super) struct TurnResult {
     /// Populated only after admission planning. An accepted response marks
     /// these consumed; a discarded response marks nothing.
     pub(super) consumed_sources: Vec<SourceRef>,
+    /// Whether at least one assistant text delta reached the live stream sink.
+    ///
+    /// A discarded response uses this to retract its partial item without
+    /// emitting a no-op abort record.
+    pub(super) streamed_text: bool,
 }
 
 /// Identity shared by every record emitted for one attempt sequence.
@@ -1594,6 +1601,18 @@ impl Agent {
             return Ok(());
         }
         self.observer.stream_item_with_replay(item, replay)
+    }
+
+    /// Retract a partial assistant stream that never became a message.
+    pub(super) fn stream_message_aborted(&self) -> anyhow::Result<()> {
+        let Some(sink) = self.observer.streaming_sink() else {
+            return Ok(());
+        };
+        sink.emit(&StreamRecord::MessageAborted(MessageAbortedData {
+            task_id: self.task_id.to_string(),
+            id: None,
+            timestamp: crate::types::Timestamp::now(),
+        }))
     }
 
     fn report_progress(&self, message: &str) {

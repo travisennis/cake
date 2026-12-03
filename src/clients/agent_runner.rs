@@ -8,6 +8,7 @@ use crate::clients::agent::{AttemptIdentity, AttemptPurpose, TurnResult, TurnUsa
 use crate::clients::agent_observer::HealthCallback;
 use crate::clients::backend::Backend;
 use crate::clients::provider_edge::{ProviderAttemptError, TurnRequest, error_is_timeout};
+use crate::clients::provider_stream::ProviderStreamSink;
 use crate::clients::response_stall::{
     BodyReadFailure, BodyReadOutcome, FailedBody, ResponseStall, STALL_WINDOW, StallPhase,
     StalledBody, read_body,
@@ -129,6 +130,10 @@ impl AttemptState {
 }
 
 /// Outcome of one provider attempt, driving the bounded retry loop.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a completed turn is the normal payload; boxing adds an allocation to every attempt"
+)]
 enum AttemptResult {
     /// The turn completed; return the `TurnResult`.
     Completed(TurnResult),
@@ -136,6 +141,21 @@ enum AttemptResult {
     RetryNeeded,
     /// The attempt failed terminally; return the error.
     Terminal(anyhow::Error),
+}
+
+fn abort_stream_after_attempt(
+    outcome: AttemptResult,
+    delta_sink: &mut Option<&mut dyn ProviderStreamSink>,
+) -> AttemptResult {
+    if matches!(outcome, AttemptResult::Completed(_)) {
+        return outcome;
+    }
+    if let Some(sink) = delta_sink.as_mut()
+        && let Err(error) = sink.abort()
+    {
+        return AttemptResult::Terminal(error);
+    }
+    outcome
 }
 
 /// A non-2xx body and, when the read did not complete, its typed cause.
@@ -409,7 +429,12 @@ impl AgentRunner {
         if status.is_success() {
             return self
                 .backend
-                .parse_response(response, &config.model_config.model, self.stall_window)
+                .parse_response(
+                    response,
+                    &config.model_config.model,
+                    self.stall_window,
+                    None,
+                )
                 .await
                 .map_err(ProviderAttemptError::into_error);
         }
@@ -467,6 +492,7 @@ impl AgentRunner {
         before_attempt: Option<&HealthCallback>,
         mut report_telemetry: impl FnMut(AgentRunnerTelemetryEvent),
         mut settle_usage: impl FnMut(TurnUsageSettlement),
+        mut delta_sink: Option<&mut dyn ProviderStreamSink>,
     ) -> anyhow::Result<TurnResult> {
         state.begin_turn(request.config, self.http_client());
 
@@ -505,6 +531,9 @@ impl AgentRunner {
                             &mut state.connection,
                             &mut state.overrides,
                             &mut settle_usage,
+                            delta_sink
+                                .as_mut()
+                                .map(|sink| &mut **sink as &mut dyn ProviderStreamSink),
                         )
                         .await
                     } else {
@@ -530,6 +559,7 @@ impl AgentRunner {
                 },
             };
 
+            let outcome = abort_stream_after_attempt(outcome, &mut delta_sink);
             drop(in_flight);
             match outcome {
                 AttemptResult::Completed(turn) => {
@@ -553,6 +583,10 @@ impl AgentRunner {
         clippy::too_many_lines,
         reason = "accepted-body accounting and retry classification belong to one attempt"
     )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "accepted-body accounting and retry classification share one attempt context"
+    )]
     async fn handle_success_response<F>(
         &self,
         response: reqwest::Response,
@@ -561,6 +595,7 @@ impl AgentRunner {
         connection: &mut ConnectionReuse,
         request_overrides: &mut RequestOverrides,
         settle_usage: &mut impl FnMut(TurnUsageSettlement),
+        mut delta_sink: Option<&mut dyn ProviderStreamSink>,
     ) -> AttemptResult
     where
         F: FnMut(AgentRunnerTelemetryEvent),
@@ -571,6 +606,9 @@ impl AgentRunner {
                 response,
                 &request.config.model_config.model,
                 self.stall_window,
+                delta_sink
+                    .as_mut()
+                    .map(|sink| &mut **sink as &mut dyn ProviderStreamSink),
             )
             .await;
         let parse_ms = in_flight.parse_ms();

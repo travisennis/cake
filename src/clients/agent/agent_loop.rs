@@ -7,6 +7,7 @@ use futures::StreamExt;
 use crate::clients::agent::invocation::{
     CorrectionOutcome, InvocationState, TurnMode, TurnRecovery,
 };
+use crate::clients::agent::stream::MessageDeltaSink;
 use crate::clients::agent::{
     Agent, FixedTokensCache, RequestCapture, TurnResult, record_turn_usage,
 };
@@ -16,6 +17,7 @@ use crate::clients::backend::FinalOutputConstraint;
 use crate::clients::compaction::{FixedRequest, MeasuredInput, fixed_request_tokens};
 use crate::clients::image_budget::prune_request_with_plan;
 use crate::clients::provider_edge::TurnRequest;
+use crate::clients::provider_stream::ProviderStreamSink;
 use crate::clients::retry::{RequestOverrides, RetryReason, RetryStatus, context_failure_code};
 use crate::clients::termination::{
     self, ContextPressure, IntendedLimits, TerminationVerdict, TurnEvidence,
@@ -195,6 +197,7 @@ impl Agent {
             let TurnResult {
                 items,
                 consumed_sources,
+                streamed_text,
                 ..
             } = turn;
 
@@ -207,7 +210,10 @@ impl Agent {
                 invocation_start,
                 verdict: &verdict,
             };
-            if let Some(document) = self.process_turn(function_calls, turn_context).await? {
+            if let Some(document) = self
+                .process_turn(function_calls, turn_context, streamed_text)
+                .await?
+            {
                 self.refresh_request_capture();
                 return Ok(document);
             }
@@ -297,7 +303,7 @@ impl Agent {
             history
         };
         let tools = tool_definitions_for_turn(&self.tools, TurnMode::Normal);
-        let request = TurnRequest::new(&self.config, &history, tools, self.tool_choice, None);
+        let request = TurnRequest::new(&self.config, &history, tools, self.tool_choice, None, true);
         let overrides = RequestOverrides::new(
             self.config.model_config.max_output_tokens,
             self.config.model_config.reasoning_max_tokens,
@@ -365,6 +371,9 @@ impl Agent {
                     context_window = verdict.context_window,
                     "Discarding a response classified as context pressure"
                 );
+                if turn.streamed_text {
+                    self.stream_message_aborted()?;
+                }
                 self.recover_from_context_pressure(pressure, state, compaction)
                     .await?;
                 continue;
@@ -455,6 +464,7 @@ impl Agent {
         &mut self,
         function_calls: Vec<FunctionCall>,
         context: TurnContext<'_>,
+        streamed_text: bool,
     ) -> anyhow::Result<Option<String>> {
         let TurnContext {
             state,
@@ -463,7 +473,7 @@ impl Agent {
             verdict,
         } = context;
         if function_calls.is_empty() {
-            return self.handle_final_message(state, provider_turn_start, verdict);
+            return self.handle_final_message(state, provider_turn_start, verdict, streamed_text);
         }
 
         if state.turn_mode().tools_disabled() {
@@ -481,10 +491,14 @@ impl Agent {
         state: &mut InvocationState,
         provider_turn_start: usize,
         verdict: &TerminationVerdict,
+        streamed_text: bool,
     ) -> anyhow::Result<Option<String>> {
         let message = self
             .conversation
             .resolve_assistant_message_from(provider_turn_start);
+        if message.is_none() && streamed_text {
+            self.stream_message_aborted()?;
+        }
         if message.is_none() || verdict.marks_incomplete() {
             if state.begin_semantic_recovery(verdict) {
                 self.record_semantic_recovery_retry();
@@ -1202,6 +1216,10 @@ impl Agent {
                 tokens
             },
         };
+        let mut message_deltas = self
+            .observer
+            .streaming_sink()
+            .map(|sink| MessageDeltaSink::new(sink, self.task_id.to_string()));
         let config = &self.config;
         let history = self
             .conversation
@@ -1232,6 +1250,7 @@ impl Agent {
             tool_definitions,
             self.tool_choice,
             constraint,
+            true,
         );
         let mut turn = runner
             .complete_turn(
@@ -1252,6 +1271,9 @@ impl Agent {
                         settlement,
                     );
                 },
+                message_deltas
+                    .as_mut()
+                    .map(|sink| sink as &mut dyn ProviderStreamSink),
             )
             .await?;
         self.record_request_measurement(turn.usage.as_ref(), history.len(), request_fixed_tokens);

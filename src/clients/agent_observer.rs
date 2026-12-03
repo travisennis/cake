@@ -2,9 +2,31 @@ use std::sync::Arc;
 
 use crate::types::{ConversationItem, ReplaySafety, SessionRecord, StreamRecord};
 
-type StreamingCallback = Box<dyn Fn(&str) -> anyhow::Result<()> + Send + Sync>;
+type StreamingCallback = Arc<dyn Fn(&str) -> anyhow::Result<()> + Send + Sync>;
 type PersistCallback = Box<dyn FnMut(&SessionRecord) -> anyhow::Result<()> + Send + Sync>;
 type ProgressCallback = Box<dyn Fn(&str) + Send + Sync>;
+
+/// A cloneable handle to the live stream-json callback.
+///
+/// Provider parsing holds this handle while the observer itself remains
+/// available for usage settlement. Transient records use it without entering
+/// the persistence fan-out.
+#[derive(Clone)]
+pub(super) struct StreamSink {
+    callback: StreamingCallback,
+}
+
+impl StreamSink {
+    /// Serialize and emit one live stream record.
+    ///
+    /// # Errors
+    ///
+    /// Returns a serialization or downstream sink error.
+    pub(super) fn emit(&self, record: &StreamRecord) -> anyhow::Result<()> {
+        let json = serde_json::to_string(record)?;
+        (self.callback)(&json)
+    }
+}
 
 /// Shared check that a durable writer can still persist a record.
 ///
@@ -25,7 +47,7 @@ impl AgentObserver {
         &mut self,
         callback: impl Fn(&str) -> anyhow::Result<()> + Send + Sync + 'static,
     ) {
-        self.streaming = Some(Box::new(callback));
+        self.streaming = Some(Arc::new(callback));
     }
 
     pub(super) fn set_persist_callback(
@@ -48,6 +70,12 @@ impl AgentObserver {
 
     pub(super) fn health_callback(&self) -> Option<HealthCallback> {
         self.health.clone()
+    }
+
+    pub(super) fn streaming_sink(&self) -> Option<StreamSink> {
+        self.streaming.as_ref().map(|callback| StreamSink {
+            callback: Arc::clone(callback),
+        })
     }
 
     pub(super) fn ensure_healthy(&self) -> anyhow::Result<()> {

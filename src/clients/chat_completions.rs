@@ -6,13 +6,16 @@ use crate::clients::agent::TurnResult;
 use crate::clients::backend::{ResponseDecodeError, ResponseParseError};
 use crate::clients::chat_types::{
     ChatContent, ChatFunction, ChatFunctionCallRef, ChatMessage, ChatRequest, ChatResponse,
-    ChatTool, ChatToolCallRef, ChatUsage, ResponseFormat, ResponseFormatJsonSchema,
+    ChatStreamOptions, ChatTool, ChatToolCallRef, ChatUsage, ResponseFormat,
+    ResponseFormatJsonSchema,
 };
 use crate::clients::image_budget::verify_request_images;
 use crate::clients::provider_edge::{TurnRequest, map_usage, reported_usage};
 use crate::clients::provider_strategy::ProviderStrategy;
+use crate::clients::provider_stream::ProviderStreamSink;
 use crate::clients::response_stall::{BodyReadOutcome, read_body};
 use crate::clients::retry::RequestOverrides;
+use crate::clients::sse::is_event_stream_response;
 use crate::clients::tools::Tool;
 use crate::session_telemetry::{ProviderTermination, TerminationClassification};
 use crate::types::{ConversationItem, ImagePart, ReasoningContentKind, Role};
@@ -68,6 +71,10 @@ pub(super) fn build_request_json(
                 schema: constraint.schema,
             },
         }),
+        stream: request.stream.then_some(true),
+        stream_options: request.stream.then_some(ChatStreamOptions {
+            include_usage: true,
+        }),
     };
 
     serde_json::to_vec(&request).map_err(Into::into)
@@ -116,7 +123,18 @@ pub(super) async fn parse_response(
     response: reqwest::Response,
     model: &str,
     stall_window: std::time::Duration,
+    sink: Option<&mut dyn ProviderStreamSink>,
 ) -> anyhow::Result<TurnResult> {
+    if is_event_stream_response(&response) {
+        return crate::clients::chat_stream::parse_streaming_response(
+            response,
+            model,
+            stall_window,
+            sink,
+        )
+        .await;
+    }
+
     let chat_response = read_chat_response(response, model, stall_window).await?;
     trace!(target: "cake", "{chat_response:?}");
 
@@ -149,10 +167,11 @@ pub(super) async fn parse_response(
         provider_request_id: chat_response.id,
         response_model: chat_response.model,
         consumed_sources: Vec::new(),
+        streamed_text: false,
     })
 }
 
-fn chat_choice_termination(
+pub(super) fn chat_choice_termination(
     choice: &crate::clients::chat_types::ChatChoice,
 ) -> Option<ProviderTermination> {
     if choice.message.refusal.is_some() {
@@ -436,7 +455,7 @@ fn convert_tools(tools: &[Tool]) -> Vec<ChatTool<'_>> {
 }
 
 /// Parse the choices from a Chat Completions response into `ConversationItem` values.
-fn parse_choices(response: &ChatResponse) -> anyhow::Result<Vec<ConversationItem>> {
+pub(super) fn parse_choices(response: &ChatResponse) -> anyhow::Result<Vec<ConversationItem>> {
     let mut items = Vec::new();
     let response_id = required_response_id(response)?;
 
