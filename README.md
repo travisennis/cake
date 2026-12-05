@@ -6,38 +6,13 @@ Cake supports OpenAI-compatible Chat Completions and Responses APIs, sandboxed t
 
 ## Install
 
-Prebuilt binaries are published on the [releases page](https://github.com/travisennis/cake/releases). Each `v*` release ships macOS archives for `amd64` and `arm64`, and a Linux archive for `amd64`, plus `checksums.txt`. The Linux binary is built on Ubuntu 22.04 and requires glibc 2.35 or newer.
-
-```bash
-version=v0.1.3
-os=$(uname -s | tr '[:upper:]' '[:lower:]')
-arch=$(uname -m)
-[ "$arch" = x86_64 ] && arch=amd64
-[ "$arch" = aarch64 ] && arch=arm64
-if [ "$os" = linux ] && [ "$arch" != amd64 ]; then
-  echo "no prebuilt Linux $arch binary; build from source" >&2
-  exit 1
-fi
-base="https://github.com/travisennis/cake/releases/download/$version"
-archive="cake_${version#v}_${os}_${arch}.tar.gz"
-curl -fsSLO "$base/$archive"
-curl -fsSLO "$base/checksums.txt"
-grep -F "  $archive" checksums.txt | shasum -a 256 -c -   # macOS
-# Linux: grep -F "  $archive" checksums.txt | sha256sum -c -
-mkdir -p "$HOME/.local/bin"
-tar -xzf "$archive"
-install -m 755 cake "$HOME/.local/bin/cake"
+```sh
+brew install travisennis/tap/cake
 ```
 
-From source, with a current Rust toolchain:
+For `install.sh`, a pinned release, or checksum verification, use the shared [install and verification guide](https://github.com/travisennis/homebrew-tap/blob/master/docs/verify.md).
 
-```bash
-git clone https://github.com/travisennis/cake.git
-cd cake
-cargo build --release
-```
-
-The binary is written to `target/release/cake`. Contributors should follow [CONTRIBUTING.md](CONTRIBUTING.md) instead.
+From source, with a current Rust toolchain, clone the repository and run `cargo build --release`; the binary is written to `target/release/cake`. Contributors should follow [CONTRIBUTING.md](CONTRIBUTING.md). Prebuilt binaries support macOS `amd64`/`arm64` and Linux `amd64` (glibc 2.35+); macOS is the primary development platform, while Linux x86_64 builds include Landlock support and are smoke-tested in CI.
 
 ## Configure a model
 
@@ -105,8 +80,12 @@ cake --resume <UUID> "Finish it or try another approach"
 cake --fork <UUID> "Explore this without changing the original session"
 ```
 
-Use `--no-session` for an ephemeral run. A resume rebuilds project context and runs tools from the session's recorded working directory; if you start it elsewhere, Cake exits `3` unless `--allow-session-cwd-change` accepts the current directory for that run. Resume with `--read-only` to load a session for one invocation without appending records, writing telemetry, taking the writer lock, or running hooks; pair it with `--tool-choice none` for a transcript-only subcall that keeps the tool schemas but forbids tool calls. After a successful task, Cake also caches the next request body; `--resume <UUID> --reuse-last-request` sends it with your prompt appended, preserving the captured tool choice and the provider cache prefix instead of rebuilding project context. Reuse does not accept `--tool-choice`; use a read-only resume with `--tool-choice none` when you need to forbid tool calls. A normal resume also compares the rebuilt context with the session's snapshot. A preflight runs before
-toolbox and MCP startup: a changed working directory, system-prompt source, sandbox, or profile definition exits `3`, while `AGENTS.md`, skill-content, and MCP-config changes warn. The full comparison after startup adds the tool surface, built-in prompt content, and MCP capabilities. Add `--strict-context-drift` to make warnings errors. When the comparison matches, a resume or fork reuses the stored leading prompt prefix and rebuilds only the runtime-context message; add `--refresh-context` to force a full rebuild. Session and output compatibility contracts are documented in [Integrations](docs/integrations.md).
+- `--no-session` runs without persisting. A resume rebuilds project context and runs tools from the session's recorded working directory; from elsewhere, Cake exits `3` unless `--allow-session-cwd-change` accepts the current directory.
+- `--read-only` loads a session for one invocation without appending records, writing telemetry, taking the writer lock, or running hooks; add `--tool-choice none` for a transcript-only subcall that keeps tool schemas but forbids calls.
+- After a successful task, `--resume <UUID> --reuse-last-request` sends the cached next request body with your prompt appended, preserving the captured tool choice and provider cache prefix; it does not accept `--tool-choice`.
+- A normal resume compares rebuilt context with the session snapshot. Before toolbox and MCP startup, a changed working directory, system-prompt source, sandbox, or profile definition exits `3`; `AGENTS.md`, skill-content, and MCP-config changes warn. After startup, the comparison also covers the tool surface, built-in prompt content, and MCP capabilities. `--strict-context-drift` makes warnings errors.
+- When context matches, a resume or fork reuses the stored leading prompt prefix and rebuilds only the runtime-context message; `--refresh-context` forces a full rebuild.
+- Session and output contracts are in [Integrations](docs/integrations.md); profile, prompt, sandbox, and trust settings are in [Configuration](docs/configuration.md).
 
 ### Worktrees
 
@@ -155,10 +134,6 @@ Configuration and precedence are in [Configuration](docs/configuration.md); exte
   | Understand permissions and trust boundaries                | [Security](docs/security.md)           |
   | Understand durable system boundaries                       | [Architecture](ARCHITECTURE.md)        |
   | Contribute changes                                         | [Contributing](CONTRIBUTING.md)        |
-
-## Platform support
-
-Cake is developed and primarily validated on macOS. Linux x86_64 release builds include Landlock support and are built and smoke-tested in CI; macOS remains the primary development and validation platform.
 
 ## License
 
