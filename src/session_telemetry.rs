@@ -484,7 +484,7 @@ pub struct GateEvidenceTelemetry {
 /// Every variant maps to one compensation: hand-coded knowledge that rescues
 /// the model. A flatlined counter for a given model is the signal that the
 /// compensation is a deletion candidate (see the expiration-review discipline
-/// documented next to the counters in `scripts/session-metrics`).
+/// documented next to the counters in the cake-metrics companion).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompensationKind {

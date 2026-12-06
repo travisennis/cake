@@ -103,10 +103,6 @@ rust-version-check:
 dependency-sweep *args:
     @python3 scripts/dependency-sweep.py {{ args }}
 
-# Report session metrics from transcripts + telemetry (pass e.g. --days 7, --model X)
-session-metrics *args:
-    @python3 scripts/session-metrics/report.py {{ args }}
-
 # Synchronize repository labels with the committed vocabulary in .github/labels.yml
 labels:
     @python3 scripts/sync-labels.py
