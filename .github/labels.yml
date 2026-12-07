@@ -92,6 +92,9 @@ labels:
   - name: area:session
     color: "d4c5f9"
     description: Session records, persistence, and telemetry sidecars
+  - name: area:test
+    color: "d4c5f9"
+    description: Test suites and test infrastructure
   - name: area:tools
     color: "d4c5f9"
     description: Tool schemas, execution, and model-visible text
@@ -158,6 +161,9 @@ labels:
   - name: type:task
     color: "e4e669"
     description: General implementation task (default)
+  - name: type:test
+    color: "0e8a16"
+    description: Test coverage and test infrastructure
   - name: wontfix
     color: "ffffff"
     description: This will not be worked on
