@@ -303,7 +303,14 @@ impl Agent {
             history
         };
         let tools = tool_definitions_for_turn(&self.tools, TurnMode::Normal);
-        let request = TurnRequest::new(&self.config, &history, tools, self.tool_choice, None, true);
+        let request = TurnRequest::new(
+            &self.config,
+            &history,
+            tools,
+            self.tool_choice,
+            None,
+            self.config.model_config.stream,
+        );
         let overrides = RequestOverrides::new(
             self.config.model_config.max_output_tokens,
             self.config.model_config.reasoning_max_tokens,
@@ -1250,7 +1257,7 @@ impl Agent {
             tool_definitions,
             self.tool_choice,
             constraint,
-            true,
+            config.model_config.stream,
         );
         let mut turn = runner
             .complete_turn(

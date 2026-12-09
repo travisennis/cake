@@ -138,7 +138,9 @@ Every model requires:
 - `base_url`: OpenAI-compatible endpoint;
 - `api_key_env`: environment variable containing the credential. The value must be a conventional variable name (`[A-Za-z_][A-Za-z0-9_]*`); a pasted credential or other text is rejected when settings load and is never echoed in the error.
 
-Optional model fields are `api_type` (`chat_completions` or `responses`), `provider`, `provider_headers`, `temperature`, `top_p`, `top_k`, `max_output_tokens`, `context_window`, `reasoning_effort`, `reasoning_efforts`, `reasoning_summary`, `reasoning_max_tokens`, `providers`, and `supports_images`. `top_k` is an integer top-k sampling cutoff, omitted when unset.
+Optional model fields are `api_type` (`chat_completions` or `responses`), `provider`, `provider_headers`, `temperature`, `top_p`, `top_k`, `max_output_tokens`, `context_window`, `reasoning_effort`, `reasoning_efforts`, `reasoning_summary`, `reasoning_max_tokens`, `providers`, `supports_images`, and `stream`. `top_k` is an integer top-k sampling cutoff, omitted when unset.
+
+`stream` (default `true`) controls whether main-agent provider turns request an SSE response. Set `stream = false` on a `[[models]]` entry when a provider's streaming implementation is unreliable: Cake sends the request without `stream: true` and parses the complete JSON body instead. CLI output is unchanged; a `stream-json` run simply emits no `message_delta` records for that model. Compaction and summary requests are always non-streaming.
 
 ### Reasoning-effort variants
 

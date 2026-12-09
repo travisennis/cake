@@ -11,6 +11,7 @@ use crate::config::blob_store::TOOL_OUTPUT_PRODUCER_LIMIT_BYTES;
 use crate::config::expand_home;
 use crate::config::model::{
     ApiType, ModelConfig, ModelProvider, ProviderHeaders, ReasoningEffort, ResolvedModelConfig,
+    default_stream,
 };
 use crate::config::skills::SkillConfig;
 use crate::config::trust::{
@@ -1572,6 +1573,12 @@ pub struct ModelDefinition {
     /// Which API format to use
     #[serde(default)]
     pub api_type: ApiType,
+    /// Whether provider responses stream for this model. Defaults to true.
+    ///
+    /// Set false for a provider whose streaming implementation is unreliable;
+    /// main-agent turns then request one complete response body.
+    #[serde(default = "default_stream")]
+    pub stream: bool,
     /// Sampling temperature
     #[serde(default)]
     pub temperature: Option<f32>,
@@ -1668,6 +1675,7 @@ impl ModelDefinition {
             supports_images: self.supports_images,
             model: self.model.clone(),
             api_type: self.api_type,
+            stream: self.stream,
             base_url: self.base_url.clone(),
             api_key_env: self.api_key_env.clone(),
             provider: self.provider,

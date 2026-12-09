@@ -115,6 +115,12 @@ impl ReasoningEffort {
     }
 }
 
+/// Default for the per-model `stream` setting: provider streaming is enabled.
+#[must_use]
+pub const fn default_stream() -> bool {
+    true
+}
+
 /// Configuration for a model provider.
 ///
 /// Contains all settings needed to connect to an AI model API, including
@@ -128,6 +134,13 @@ pub struct ModelConfig {
     pub model: String,
     /// Which API format to use
     pub api_type: ApiType,
+    /// Whether provider responses stream for this model.
+    ///
+    /// Defaults to true. Set `stream = false` on the `[[models]]` entry to
+    /// request one complete response body from a provider whose streaming
+    /// implementation is unreliable.
+    #[serde(default = "default_stream")]
+    pub stream: bool,
     /// Base URL for the API endpoint
     pub base_url: String,
     /// Name of the environment variable containing the API key
