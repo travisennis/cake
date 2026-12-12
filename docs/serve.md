@@ -56,7 +56,7 @@ After `ready`, the owner is idle. It does not emit an initial `idle` frame.
 {"type":"shutdown"}
 ```
 
-`shutdown` cancels active work and exits cleanly. End of stdin is equivalent to `shutdown`.
+`shutdown` cancels active work and exits cleanly. End of stdin is equivalent to `shutdown`; in a terminal, Ctrl-D sends EOF. Ctrl-C sends SIGINT: active work is interrupted with an interrupted `task_complete`, and the process exits `130`.
 
 Unknown or malformed frames are nonfatal. The owner reports `serve_error` with `fatal: false` and keeps the connection open.
 
