@@ -1799,9 +1799,9 @@ impl CodingAssistant {
         session_start_source: &HookSource,
         content: &str,
     ) -> anyhow::Result<()> {
-        let emitted =
+        let mut emitted =
             Self::start_session(client, hook_runner, session_start_source, content).await?;
-        Self::prepare_task(client, hook_runner, lifecycle, content, emitted).await?;
+        Self::prepare_task(client, hook_runner, lifecycle, content, &mut emitted, true).await?;
         Ok(())
     }
 
@@ -1821,28 +1821,32 @@ impl CodingAssistant {
             let contexts = runner.session_start(session_start_source, content).await?;
             client.append_developer_context(contexts);
         }
-        client.append_output_schema_context();
-        client.emit_prompt_context_records_after(stable_developer_count)?;
-        Ok(client.leading_developer_count())
+        Ok(stable_developer_count)
     }
 
-    /// Run the per-task setup: the prompt-submit hook, its context records,
-    /// the task-start record, and history repair.
+    /// Run the per-task setup: the prompt-submit hook, the first task's output
+    /// schema context, its context records, the task-start record, and history
+    /// repair.
     async fn prepare_task(
         client: &mut Agent,
         hook_runner: Option<&Arc<HookRunner>>,
         lifecycle: &mut InvocationLifecycle,
         content: &str,
-        emitted: usize,
-    ) -> anyhow::Result<usize> {
+        emitted: &mut usize,
+        append_output_schema: bool,
+    ) -> anyhow::Result<()> {
         if let Some(runner) = hook_runner {
             let contexts = runner.user_prompt_submit(content).await?;
             client.append_developer_context(contexts);
         }
-        client.emit_prompt_context_records_after(emitted)?;
+        if append_output_schema {
+            client.append_output_schema_context();
+        }
+        client.emit_prompt_context_records_after(*emitted)?;
+        *emitted = client.leading_developer_count();
         lifecycle.start_task(client)?;
         client.emit_history_repair_records()?;
-        Ok(client.leading_developer_count())
+        Ok(())
     }
 
     /// Report the turn's result as the run's final terminal state.
@@ -2801,7 +2805,8 @@ impl SessionRuntime {
     }
 
     async fn start_and_prepare(&mut self, content: &str) -> anyhow::Result<()> {
-        if !self.session_started {
+        let first_task = !self.session_started;
+        if first_task {
             self.prompt_context_emitted = CodingAssistant::start_session(
                 &mut self.agent,
                 self.hook_runner.as_ref(),
@@ -2811,12 +2816,13 @@ impl SessionRuntime {
             .await?;
             self.session_started = true;
         }
-        self.prompt_context_emitted = CodingAssistant::prepare_task(
+        CodingAssistant::prepare_task(
             &mut self.agent,
             self.hook_runner.as_ref(),
             &mut self.lifecycle,
             content,
-            self.prompt_context_emitted,
+            &mut self.prompt_context_emitted,
+            first_task,
         )
         .await?;
         Ok(())
