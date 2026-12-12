@@ -2,6 +2,16 @@
   "version": "0.2.2",
   "entries": [
     {
+      "file": "./src/cli/mod.rs",
+      "function": "Commands::dispatch",
+      "cyclomatic": 11.0
+    },
+    {
+      "file": "./src/cli/mod.rs",
+      "function": "Commands::name",
+      "cyclomatic": 11.0
+    },
+    {
       "file": "./src/clients/retry.rs",
       "function": "retry_classification",
       "cyclomatic": 11.0

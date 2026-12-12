@@ -7,7 +7,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use crate::gates::protocol::{
@@ -179,7 +179,7 @@ pub struct GatePipeline {
     bypass: bool,
     stages: Vec<GateStage>,
     startup_failures: Vec<GateStartupTelemetry>,
-    telemetry: OnceLock<GateTelemetrySink>,
+    telemetry: RwLock<Option<GateTelemetrySink>>,
 }
 
 impl std::fmt::Debug for GatePipeline {
@@ -386,7 +386,7 @@ impl GatePipeline {
             bypass: false,
             stages,
             startup_failures,
-            telemetry: OnceLock::new(),
+            telemetry: RwLock::new(None),
         })
     }
 
@@ -397,7 +397,7 @@ impl GatePipeline {
             bypass: true,
             stages: Vec::new(),
             startup_failures: Vec::new(),
-            telemetry: OnceLock::new(),
+            telemetry: RwLock::new(None),
         }
     }
 
@@ -411,9 +411,30 @@ impl GatePipeline {
         self.bypass || self.stages.iter().any(|stage| stage.gate.is_bypassed())
     }
 
-    /// Install the session telemetry sink. Only the first installation wins.
+    /// Install the session telemetry sink, replacing any sink from a prior
+    /// serve task so gate records carry the current invocation identity.
     pub fn install_telemetry_sink(&self, sink: GateTelemetrySink) {
-        drop(self.telemetry.set(sink));
+        let mut guard = self
+            .telemetry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(sink);
+    }
+
+    /// Remove the current telemetry sink when a later task cannot open one.
+    pub fn clear_telemetry_sink(&self) {
+        let mut guard = self
+            .telemetry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = None;
+    }
+
+    fn telemetry_sink(&self) -> Option<GateTelemetrySink> {
+        self.telemetry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// One `gate_startup` record per gate, ready or failed.
@@ -483,7 +504,7 @@ impl GatePipeline {
             .session
             .as_ref()
             .and_then(|session| session.call_id.as_deref());
-        if let Some(sink) = self.telemetry.get() {
+        if let Some(sink) = self.telemetry_sink() {
             sink.record_decision(base_decision_record(
                 None,
                 None,
@@ -506,7 +527,7 @@ impl GatePipeline {
     }
 
     fn record_stage_telemetry(&self, stage: &StageOutcome, raw_call_id: Option<&str>) {
-        let Some(sink) = self.telemetry.get() else {
+        let Some(sink) = self.telemetry_sink() else {
             return;
         };
         sink.record_decision(stage.decision_record(stage.phase, stage.action, raw_call_id));

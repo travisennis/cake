@@ -431,6 +431,10 @@ impl std::error::Error for LimitExceededError {}
 pub struct TaskStartData {
     pub session_id: String,
     pub task_id: String,
+    /// The serve control frame that started this task. Absent in one-shot
+    /// runs; serve is the only mode with prompt correlation on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<String>,
     pub timestamp: Timestamp,
     /// The provider model ID cake resolved for this task. A live run always
     /// resolves one; the field is absent on a record loaded from a session

@@ -1,0 +1,841 @@
+//! `cake serve` NDJSON session owner.
+//!
+//! One process owns one session and accepts `prompt`, `interrupt`, and
+//! `shutdown` frames on stdin. Stream-json records and serve control frames
+//! share stdout; diagnostics stay on stderr.
+
+use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
+
+use anyhow::Context;
+use serde::Serialize;
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::mpsc;
+
+use crate::InterruptListeners;
+use crate::Interrupted;
+use crate::ServeTaskOutcome;
+use crate::SessionRuntime;
+use crate::TaskRunState;
+use crate::cli::CliOutputSink;
+
+const PROTOCOL: &str = "cake-serve";
+const VERSION: u32 = 1;
+const MAX_PROMPT_BYTES: usize = 10 * 1024 * 1024;
+const MAX_PROMPT_ID_BYTES: usize = 128;
+const MAX_QUEUED_PROMPTS: usize = 32;
+const MAX_QUEUED_BYTES: usize = 10 * 1024 * 1024;
+
+/// Own one session and accept prompts over a newline-delimited JSON control
+/// channel on stdio.
+#[derive(Clone, Debug, clap::Args)]
+pub struct ServeCommand {
+    /// Session to own: `new` or an existing session UUID
+    #[arg(long, value_name = "UUID|new")]
+    pub session: String,
+
+    /// Speak the serve control protocol over stdin and stdout
+    #[arg(long)]
+    pub stdio: bool,
+
+    /// Expose no tools for the life of the owner
+    #[arg(long)]
+    pub no_tools: bool,
+
+    /// Load no skills for the life of the owner
+    #[arg(long)]
+    pub no_skills: bool,
+
+    /// Constrain every final response with this JSON Schema file
+    #[arg(long, value_name = "PATH")]
+    pub output_schema: Option<String>,
+
+    /// Add a read-only directory grant. Can be repeated.
+    #[arg(long, value_name = "DIR")]
+    pub add_dir: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ServeFrame {
+    Ready {
+        protocol: &'static str,
+        version: u32,
+        session_id: String,
+        resumed: bool,
+        cwd: PathBuf,
+        features: Vec<&'static str>,
+    },
+    Idle {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        last_task_id: Option<String>,
+        outcome: &'static str,
+    },
+    PromptAccepted {
+        id: String,
+    },
+    Queued {
+        id: String,
+        position: usize,
+        queue_depth: usize,
+    },
+    PromptCancelled {
+        id: String,
+        reason: String,
+    },
+    ServeError {
+        code: &'static str,
+        message: String,
+        fatal: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_type: Option<String>,
+    },
+}
+
+#[derive(Debug)]
+struct PromptInput {
+    id: String,
+    content: String,
+}
+
+#[derive(Debug)]
+enum ClientFrame {
+    Prompt(PromptInput),
+    Interrupt { keep_queue: bool },
+    Shutdown,
+}
+
+#[derive(Debug)]
+struct FrameError {
+    code: &'static str,
+    message: String,
+    request_type: Option<String>,
+}
+
+#[derive(Debug)]
+struct QueuedPrompt {
+    id: String,
+    content: String,
+}
+
+impl From<PromptInput> for QueuedPrompt {
+    fn from(prompt: PromptInput) -> Self {
+        Self {
+            id: prompt.id,
+            content: prompt.content,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PromptQueue {
+    prompts: VecDeque<QueuedPrompt>,
+    bytes: usize,
+}
+
+impl PromptQueue {
+    fn push(&mut self, prompt: QueuedPrompt) -> Result<usize, QueuedPrompt> {
+        let bytes = prompt.content.len();
+        if self.prompts.len() >= MAX_QUEUED_PROMPTS || self.bytes + bytes > MAX_QUEUED_BYTES {
+            return Err(prompt);
+        }
+        self.bytes += bytes;
+        self.prompts.push_back(prompt);
+        Ok(self.prompts.len())
+    }
+
+    fn pop_front(&mut self) -> Option<QueuedPrompt> {
+        let prompt = self.prompts.pop_front()?;
+        self.bytes = self.bytes.saturating_sub(prompt.content.len());
+        Some(prompt)
+    }
+
+    fn drain(&mut self) -> Vec<QueuedPrompt> {
+        self.bytes = 0;
+        self.prompts.drain(..).collect()
+    }
+}
+
+enum Inbound {
+    Line(String),
+    Eof,
+    ReadError(String),
+}
+
+enum ActiveWait {
+    Task(TaskRunState),
+    Interrupt { keep_queue: bool },
+    Shutdown,
+    Eof,
+    Signal,
+    ReadError(String),
+    TransportClosed,
+}
+
+enum IdleWait {
+    Frame(Inbound),
+    Signal,
+}
+
+struct ServeLoop {
+    inbound: mpsc::Receiver<Inbound>,
+    signals: InterruptListeners,
+    queue: PromptQueue,
+    outstanding: HashSet<String>,
+    last_task_id: Option<String>,
+    pending_start: Option<QueuedPrompt>,
+}
+
+impl ServeLoop {
+    fn new() -> Self {
+        let inbound = spawn_input();
+        Self {
+            inbound,
+            signals: InterruptListeners::install(),
+            queue: PromptQueue::default(),
+            outstanding: HashSet::new(),
+            last_task_id: None,
+            pending_start: None,
+        }
+    }
+
+    async fn step(&mut self, runtime: &mut SessionRuntime) -> anyhow::Result<bool> {
+        if let Some(prompt) = self.pending_start.take().or_else(|| self.queue.pop_front()) {
+            self.run_active(runtime, prompt).await
+        } else {
+            self.run_idle(runtime).await
+        }
+    }
+
+    async fn run_active(
+        &mut self,
+        runtime: &mut SessionRuntime,
+        prompt: QueuedPrompt,
+    ) -> anyhow::Result<bool> {
+        let prompt_id = prompt.id.clone();
+        let wait = wait_active(
+            runtime,
+            &prompt_id,
+            &prompt.content,
+            &mut self.inbound,
+            &mut self.signals,
+            &mut self.queue,
+            &mut self.outstanding,
+        )
+        .await?;
+        self.outstanding.remove(&prompt_id);
+        self.dispatch_active(runtime, &prompt_id, wait).await
+    }
+
+    async fn dispatch_active(
+        &mut self,
+        runtime: &mut SessionRuntime,
+        prompt_id: &str,
+        wait: ActiveWait,
+    ) -> anyhow::Result<bool> {
+        match wait {
+            ActiveWait::Task(state) => self.handle_task(runtime, prompt_id, state).await,
+            ActiveWait::Interrupt { keep_queue } => {
+                self.handle_interrupt(runtime, prompt_id, keep_queue).await
+            },
+            ActiveWait::Shutdown => {
+                self.handle_shutdown(runtime, prompt_id, "shutdown").await?;
+                Ok(false)
+            },
+            ActiveWait::Eof => {
+                self.handle_shutdown(runtime, prompt_id, "eof").await?;
+                Ok(false)
+            },
+            ActiveWait::Signal => self.handle_signal(runtime, prompt_id).await,
+            ActiveWait::ReadError(message) => {
+                self.handle_read_error(runtime, prompt_id, &message).await
+            },
+            ActiveWait::TransportClosed => self.handle_transport_closed(runtime).await,
+        }
+    }
+
+    async fn run_idle(&mut self, runtime: &mut SessionRuntime) -> anyhow::Result<bool> {
+        match wait_idle(&mut self.inbound, &mut self.signals).await {
+            IdleWait::Frame(Inbound::Line(line)) => {
+                let keep_going = self.handle_idle_line(runtime, &line).await?;
+                if !keep_going {
+                    runtime.shutdown_success().await;
+                }
+                Ok(keep_going)
+            },
+            IdleWait::Frame(Inbound::Eof) => {
+                drop(self.cancel_queue("eof"));
+                runtime.shutdown_success().await;
+                Ok(false)
+            },
+            IdleWait::Frame(Inbound::ReadError(message)) => {
+                Self::handle_idle_read_error(runtime, &message).await
+            },
+            IdleWait::Signal => {
+                runtime.shutdown_interrupted().await;
+                Err(anyhow::Error::new(Interrupted))
+            },
+        }
+    }
+
+    async fn handle_task(
+        &mut self,
+        runtime: &mut SessionRuntime,
+        prompt_id: &str,
+        state: TaskRunState,
+    ) -> anyhow::Result<bool> {
+        match state {
+            TaskRunState::Completed(outcome) => {
+                self.last_task_id = Some(runtime.task_id.to_string());
+                if !emit_idle(self.last_task_id.as_deref(), outcome_label(outcome))? {
+                    runtime.shutdown_success().await;
+                    return Ok(false);
+                }
+                Ok(true)
+            },
+            TaskRunState::NeverStarted(error) => {
+                if !self.handle_never_started(prompt_id, &error)? {
+                    runtime.shutdown_success().await;
+                    return Ok(false);
+                }
+                Ok(true)
+            },
+            TaskRunState::Fatal(error) => {
+                drop(emit(&fatal_error(prompt_id, &error)));
+                runtime.shutdown_error().await;
+                Err(error)
+            },
+            TaskRunState::TransportClosed => {
+                runtime.shutdown_success().await;
+                Ok(false)
+            },
+        }
+    }
+
+    fn handle_never_started(&self, prompt_id: &str, error: &anyhow::Error) -> anyhow::Result<bool> {
+        if !emit(&serve_error(
+            "task_setup_failed",
+            format!("{error:#}"),
+            false,
+            Some(prompt_id.to_string()),
+            None,
+        ))? {
+            return Ok(false);
+        }
+        if !emit(&ServeFrame::PromptCancelled {
+            id: prompt_id.to_string(),
+            reason: "setup_failed".to_string(),
+        })? {
+            return Ok(false);
+        }
+        emit_idle(self.last_task_id.as_deref(), "error")
+    }
+
+    async fn handle_interrupt(
+        &mut self,
+        runtime: &mut SessionRuntime,
+        prompt_id: &str,
+        keep_queue: bool,
+    ) -> anyhow::Result<bool> {
+        let state = runtime.finish_interrupted().await;
+        if !self
+            .finish_cancelled(runtime, prompt_id, state, "interrupted")
+            .await?
+        {
+            runtime.shutdown_success().await;
+            return Ok(false);
+        }
+        if !keep_queue {
+            drop(self.cancel_queue("interrupted"));
+        }
+        if !emit_idle(self.last_task_id.as_deref(), "interrupted")? {
+            runtime.shutdown_success().await;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    async fn handle_shutdown(
+        &mut self,
+        runtime: &mut SessionRuntime,
+        prompt_id: &str,
+        reason: &str,
+    ) -> anyhow::Result<()> {
+        let state = runtime.finish_interrupted().await;
+        if self
+            .finish_cancelled(runtime, prompt_id, state, reason)
+            .await?
+        {
+            drop(self.cancel_queue(reason));
+            drop(emit_idle(self.last_task_id.as_deref(), "interrupted"));
+        }
+        runtime.shutdown_success().await;
+        Ok(())
+    }
+
+    async fn handle_signal(
+        &mut self,
+        runtime: &mut SessionRuntime,
+        prompt_id: &str,
+    ) -> anyhow::Result<bool> {
+        let state = runtime.finish_interrupted().await;
+        drop(
+            self.finish_cancelled(runtime, prompt_id, state, "interrupted")
+                .await,
+        );
+        drop(self.cancel_queue("interrupted"));
+        drop(emit_idle(self.last_task_id.as_deref(), "interrupted"));
+        runtime.shutdown_interrupted().await;
+        Err(anyhow::Error::new(Interrupted))
+    }
+
+    async fn handle_read_error(
+        &mut self,
+        runtime: &mut SessionRuntime,
+        prompt_id: &str,
+        message: &str,
+    ) -> anyhow::Result<bool> {
+        drop(emit(&serve_error(
+            "input_failed",
+            format!("failed to read serve input: {message}"),
+            true,
+            Some(prompt_id.to_string()),
+            None,
+        )));
+        let state = runtime.finish_interrupted().await;
+        drop(
+            self.finish_cancelled(runtime, prompt_id, state, "input_failed")
+                .await,
+        );
+        runtime.shutdown_error().await;
+        Err(anyhow::anyhow!("serve input failed: {message}"))
+    }
+
+    async fn handle_transport_closed(&self, runtime: &mut SessionRuntime) -> anyhow::Result<bool> {
+        drop(runtime.finish_interrupted().await);
+        runtime.shutdown_success().await;
+        Ok(false)
+    }
+
+    async fn handle_idle_line(
+        &mut self,
+        runtime: &mut SessionRuntime,
+        line: &str,
+    ) -> anyhow::Result<bool> {
+        match parse_frame(line) {
+            Ok(ClientFrame::Prompt(prompt)) => self.accept_idle_prompt(prompt),
+            Ok(ClientFrame::Interrupt { .. }) => Ok(true),
+            Ok(ClientFrame::Shutdown) => {
+                drop(self.cancel_queue("shutdown"));
+                runtime.shutdown_success().await;
+                Ok(false)
+            },
+            Err(error) => Self::reject_frame(error),
+        }
+    }
+
+    fn accept_idle_prompt(&mut self, prompt: PromptInput) -> anyhow::Result<bool> {
+        if self.outstanding.contains(&prompt.id) {
+            return Self::reject_duplicate(prompt.id);
+        }
+        self.outstanding.insert(prompt.id.clone());
+        if !emit(&ServeFrame::PromptAccepted {
+            id: prompt.id.clone(),
+        })? {
+            return Ok(false);
+        }
+        self.pending_start = Some(prompt.into());
+        Ok(true)
+    }
+
+    fn reject_duplicate(id: String) -> anyhow::Result<bool> {
+        emit(&serve_error(
+            "duplicate_prompt_id",
+            format!("prompt id '{id}' is already outstanding"),
+            false,
+            Some(id),
+            None,
+        ))
+    }
+
+    fn reject_frame(error: FrameError) -> anyhow::Result<bool> {
+        emit(&serve_error(
+            error.code,
+            error.message,
+            false,
+            None,
+            error.request_type,
+        ))
+    }
+
+    async fn handle_idle_read_error(
+        runtime: &mut SessionRuntime,
+        message: &str,
+    ) -> anyhow::Result<bool> {
+        drop(emit(&serve_error(
+            "input_failed",
+            format!("failed to read serve input: {message}"),
+            true,
+            None,
+            None,
+        )));
+        runtime.shutdown_error().await;
+        Err(anyhow::anyhow!("serve input failed: {message}"))
+    }
+
+    fn cancel_queue(&mut self, reason: &str) -> anyhow::Result<()> {
+        for prompt in self.queue.drain() {
+            self.outstanding.remove(&prompt.id);
+            write_frame(&ServeFrame::PromptCancelled {
+                id: prompt.id,
+                reason: reason.to_string(),
+            })?;
+        }
+        Ok(())
+    }
+
+    async fn finish_cancelled(
+        &mut self,
+        runtime: &mut SessionRuntime,
+        prompt_id: &str,
+        state: TaskRunState,
+        reason: &str,
+    ) -> anyhow::Result<bool> {
+        match state {
+            TaskRunState::Completed(_) => {
+                self.last_task_id = Some(runtime.task_id.to_string());
+                Ok(true)
+            },
+            TaskRunState::NeverStarted(_) => {
+                if !emit(&ServeFrame::PromptCancelled {
+                    id: prompt_id.to_string(),
+                    reason: reason.to_string(),
+                })? {
+                    return Ok(false);
+                }
+                Ok(true)
+            },
+            TaskRunState::Fatal(error) => {
+                drop(emit(&fatal_error(prompt_id, &error)));
+                runtime.shutdown_error().await;
+                Err(error)
+            },
+            TaskRunState::TransportClosed => Ok(false),
+        }
+    }
+}
+
+/// Run the serve control loop for a prepared runtime.
+pub async fn run(runtime: &mut SessionRuntime, resumed: bool) -> anyhow::Result<()> {
+    let mut state = ServeLoop::new();
+    let ready = ServeFrame::Ready {
+        protocol: PROTOCOL,
+        version: VERSION,
+        session_id: runtime.session.id.to_string(),
+        resumed,
+        cwd: runtime.prepared.current_dir.clone(),
+        features: vec!["prompt_queue", "keep_queue", "prompt_cancelled"],
+    };
+    if !emit(&ready)? {
+        return Ok(());
+    }
+
+    loop {
+        match state.step(runtime).await {
+            Ok(true) => {},
+            Ok(false) => return Ok(()),
+            Err(error) => {
+                runtime.shutdown_error().await;
+                return Err(error);
+            },
+        }
+    }
+}
+
+/// Emit a startup failure when stdout still accepts frames.
+pub fn emit_startup_error(error: &anyhow::Error) -> anyhow::Result<()> {
+    write_frame(&ServeFrame::ServeError {
+        code: "startup_failed",
+        message: format!("{error:#}"),
+        fatal: true,
+        prompt_id: None,
+        request_type: None,
+    })
+}
+
+fn spawn_input() -> mpsc::Receiver<Inbound> {
+    let (sender, receiver) = mpsc::channel(64);
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(tokio::io::stdin()).lines();
+        loop {
+            match lines.next_line().await {
+                Ok(Some(line)) => {
+                    if sender.send(Inbound::Line(line)).await.is_err() {
+                        break;
+                    }
+                },
+                Ok(None) => {
+                    drop(sender.send(Inbound::Eof).await);
+                    break;
+                },
+                Err(error) => {
+                    drop(sender.send(Inbound::ReadError(error.to_string())).await);
+                    break;
+                },
+            }
+        }
+    });
+    receiver
+}
+
+async fn wait_active(
+    runtime: &mut SessionRuntime,
+    prompt_id: &str,
+    content: &str,
+    inbound: &mut mpsc::Receiver<Inbound>,
+    signals: &mut InterruptListeners,
+    queue: &mut PromptQueue,
+    outstanding: &mut HashSet<String>,
+) -> anyhow::Result<ActiveWait> {
+    let task = runtime.run_task(prompt_id, content);
+    tokio::pin!(task);
+    loop {
+        tokio::select! {
+            biased;
+            state = &mut task => return Ok(ActiveWait::Task(state)),
+            frame = inbound.recv() => {
+                match frame.unwrap_or(Inbound::Eof) {
+                    Inbound::Line(line) => {
+                        if let Some(event) = active_line(&line, queue, outstanding)? {
+                            return Ok(event);
+                        }
+                    }
+                    Inbound::Eof => return Ok(ActiveWait::Eof),
+                    Inbound::ReadError(message) => return Ok(ActiveWait::ReadError(message)),
+                }
+            }
+            () = signals.wait() => return Ok(ActiveWait::Signal),
+        }
+    }
+}
+
+async fn wait_idle(
+    inbound: &mut mpsc::Receiver<Inbound>,
+    signals: &mut InterruptListeners,
+) -> IdleWait {
+    tokio::select! {
+        biased;
+        frame = inbound.recv() => IdleWait::Frame(frame.unwrap_or(Inbound::Eof)),
+        () = signals.wait() => IdleWait::Signal,
+    }
+}
+
+fn active_line(
+    line: &str,
+    queue: &mut PromptQueue,
+    outstanding: &mut HashSet<String>,
+) -> anyhow::Result<Option<ActiveWait>> {
+    match parse_frame(line) {
+        Ok(ClientFrame::Prompt(prompt)) => {
+            if !queue_prompt(prompt, queue, outstanding)? {
+                return Ok(Some(ActiveWait::TransportClosed));
+            }
+            Ok(None)
+        },
+        Ok(ClientFrame::Interrupt { keep_queue }) => Ok(Some(ActiveWait::Interrupt { keep_queue })),
+        Ok(ClientFrame::Shutdown) => Ok(Some(ActiveWait::Shutdown)),
+        Err(error) => {
+            if !emit(&serve_error(
+                error.code,
+                error.message,
+                false,
+                None,
+                error.request_type,
+            ))? {
+                return Ok(Some(ActiveWait::TransportClosed));
+            }
+            Ok(None)
+        },
+    }
+}
+
+fn queue_prompt(
+    prompt: PromptInput,
+    queue: &mut PromptQueue,
+    outstanding: &mut HashSet<String>,
+) -> anyhow::Result<bool> {
+    if outstanding.contains(&prompt.id) {
+        return emit(&serve_error(
+            "duplicate_prompt_id",
+            format!("prompt id '{}' is already outstanding", prompt.id),
+            false,
+            Some(prompt.id),
+            None,
+        ));
+    }
+    let id = prompt.id.clone();
+    match queue.push(prompt.into()) {
+        Ok(position) => {
+            outstanding.insert(id.clone());
+            if !emit(&ServeFrame::PromptAccepted { id: id.clone() })? {
+                return Ok(false);
+            }
+            emit(&ServeFrame::Queued {
+                id,
+                position,
+                queue_depth: queue.prompts.len(),
+            })
+        },
+        Err(prompt) => emit(&serve_error(
+            "queue_full",
+            "the prompt queue is full".to_string(),
+            false,
+            Some(prompt.id),
+            None,
+        )),
+    }
+}
+
+const fn outcome_label(outcome: ServeTaskOutcome) -> &'static str {
+    match outcome {
+        ServeTaskOutcome::Success => "success",
+        ServeTaskOutcome::Error => "error",
+        ServeTaskOutcome::Interrupted => "interrupted",
+    }
+}
+
+fn fatal_error(prompt_id: &str, error: &anyhow::Error) -> ServeFrame {
+    serve_error(
+        "fatal",
+        format!("{error:#}"),
+        true,
+        Some(prompt_id.to_string()),
+        None,
+    )
+}
+
+fn parse_frame(line: &str) -> Result<ClientFrame, FrameError> {
+    let value: Value = serde_json::from_str(line).map_err(|error| FrameError {
+        code: "invalid_json",
+        message: error.to_string(),
+        request_type: None,
+    })?;
+    let Some(object) = value.as_object() else {
+        return Err(FrameError {
+            code: "invalid_frame",
+            message: "frame must be a JSON object".to_string(),
+            request_type: None,
+        });
+    };
+    let Some(kind) = object.get("type").and_then(Value::as_str) else {
+        return Err(FrameError {
+            code: "invalid_frame",
+            message: "frame is missing a string 'type' field".to_string(),
+            request_type: None,
+        });
+    };
+    match kind {
+        "prompt" => parse_prompt(object),
+        "interrupt" => {
+            let keep_queue = match object.get("keep_queue") {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => {
+                    return Err(FrameError {
+                        code: "invalid_frame",
+                        message: "interrupt.keep_queue must be a boolean".to_string(),
+                        request_type: Some("interrupt".to_string()),
+                    });
+                },
+            };
+            Ok(ClientFrame::Interrupt { keep_queue })
+        },
+        "shutdown" => Ok(ClientFrame::Shutdown),
+        other => Err(FrameError {
+            code: "unsupported_frame",
+            message: format!("unsupported frame type '{other}'"),
+            request_type: Some(other.to_string()),
+        }),
+    }
+}
+
+fn parse_prompt(object: &serde_json::Map<String, Value>) -> Result<ClientFrame, FrameError> {
+    let Some(id) = object.get("id").and_then(Value::as_str) else {
+        return Err(FrameError {
+            code: "invalid_prompt",
+            message: "prompt frame is missing a string 'id' field".to_string(),
+            request_type: Some("prompt".to_string()),
+        });
+    };
+    if id.is_empty() || id.len() > MAX_PROMPT_ID_BYTES {
+        return Err(FrameError {
+            code: "invalid_prompt",
+            message: format!("prompt id must be 1..={MAX_PROMPT_ID_BYTES} bytes"),
+            request_type: Some("prompt".to_string()),
+        });
+    }
+    let Some(content) = object.get("content").and_then(Value::as_str) else {
+        return Err(FrameError {
+            code: "invalid_prompt",
+            message: "prompt frame is missing a string 'content' field".to_string(),
+            request_type: Some("prompt".to_string()),
+        });
+    };
+    if content.trim().is_empty() {
+        return Err(FrameError {
+            code: "invalid_prompt",
+            message: "prompt content must not be empty".to_string(),
+            request_type: Some("prompt".to_string()),
+        });
+    }
+    if content.len() > MAX_PROMPT_BYTES {
+        return Err(FrameError {
+            code: "invalid_prompt",
+            message: format!("prompt content exceeds {MAX_PROMPT_BYTES} bytes"),
+            request_type: Some("prompt".to_string()),
+        });
+    }
+    Ok(ClientFrame::Prompt(PromptInput {
+        id: id.to_string(),
+        content: content.to_string(),
+    }))
+}
+
+const fn serve_error(
+    code: &'static str,
+    message: String,
+    fatal: bool,
+    prompt_id: Option<String>,
+    request_type: Option<String>,
+) -> ServeFrame {
+    ServeFrame::ServeError {
+        code,
+        message,
+        fatal,
+        prompt_id,
+        request_type,
+    }
+}
+
+fn emit(frame: &ServeFrame) -> anyhow::Result<bool> {
+    match write_frame(frame) {
+        Ok(()) => Ok(true),
+        Err(error) if CliOutputSink::is_closed_output(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn emit_idle(last_task_id: Option<&str>, outcome: &'static str) -> anyhow::Result<bool> {
+    emit(&ServeFrame::Idle {
+        last_task_id: last_task_id.map(ToOwned::to_owned),
+        outcome,
+    })
+}
+
+fn write_frame(frame: &ServeFrame) -> anyhow::Result<()> {
+    let json = serde_json::to_string(frame).context("failed to serialize serve frame")?;
+    CliOutputSink::write_stream_record(&json)
+}

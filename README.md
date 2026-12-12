@@ -87,6 +87,10 @@ cake --fork <UUID> "Explore this without changing the original session"
 - When context matches, a resume or fork reuses the stored leading prompt prefix and rebuilds only the runtime-context message; `--refresh-context` forces a full rebuild.
 - Session and output contracts are in [Integrations](docs/integrations.md); profile, prompt, sandbox, and trust settings are in [Configuration](docs/configuration.md).
 
+### Serve
+
+`cake serve --session <UUID|new> --stdio` keeps one session owner alive and accepts newline-delimited `prompt`, `interrupt`, and `shutdown` frames. It holds the session lock for the process lifetime, reuses tools and MCP connections across sequential tasks, and starts a fresh conversation with `--session new`. The protocol, lifecycle, examples, and schema are in [Serve control](docs/serve.md); the session and hook contracts are in [Integrations](docs/integrations.md).
+
 ### Worktrees
 
 `--worktree [NAME]` runs the task in an isolated Git worktree. Files matching patterns in a repository-root `.worktreeinclude` are copied into a newly created worktree. Symlinks are never followed: symlinked directories and files are skipped, which bounds traversal against symlink cycles and keeps collection inside the repository.

@@ -281,6 +281,14 @@ impl HookRunner {
         }
     }
 
+    /// Return a runner for one task, sharing the loaded hooks and concurrency
+    /// limiter but reporting the task's IDs.
+    pub fn with_task_id(&self, task_id: uuid::Uuid) -> Self {
+        let mut runner = self.clone();
+        runner.context.task_id = task_id;
+        runner
+    }
+
     /// Override the per-hook stdout/stderr byte cap from `[limits]
     /// hook_output_limit`. `None` disables truncation.
     pub const fn with_output_limit(mut self, output_limit: Option<usize>) -> Self {

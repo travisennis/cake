@@ -43,6 +43,10 @@ impl CliOutputSink {
         }
     }
 
+    pub(crate) const fn format(self) -> OutputFormat {
+        self.format
+    }
+
     pub(crate) fn attach_callbacks(self, mut client: Agent) -> Agent {
         if self.format == OutputFormat::Text {
             client = client.with_progress_callback(Self::write_progress);

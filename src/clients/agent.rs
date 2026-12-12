@@ -286,6 +286,9 @@ pub struct Agent {
     session_id: uuid::Uuid,
     /// Task ID for the current CLI invocation.
     task_id: uuid::Uuid,
+    /// Serve prompt ID that started the current task. `None` in one-shot
+    /// runs, which have no control frame to correlate.
+    prompt_id: Option<String>,
     /// The `[[models]]` entry name this run resolved to, reported on the
     /// `task_start` record. `None` when no entry name was resolved.
     model_config_name: Option<String>,
@@ -409,6 +412,7 @@ impl Agent {
             tool_outputs,
             session_id,
             task_id: uuid::Uuid::new_v4(),
+            prompt_id: None,
             model_config_name: None,
             total_usage: Usage::default(),
             last_usage: None,
@@ -1266,6 +1270,62 @@ impl Agent {
         self
     }
 
+    /// Reset task-scoped agent state before a new serve task starts.
+    ///
+    /// Session-scoped state such as history, activated skills, the prompt
+    /// prefix, and the last usage stays in place. Usage, turn and tool
+    /// counters, permission denials, and the request capture describe one
+    /// task, so the next `task_complete`, telemetry summary, and capture start
+    /// from zero.
+    pub(crate) fn begin_task(&mut self, task_id: uuid::Uuid, prompt_id: Option<&str>) {
+        self.task_id = task_id;
+        self.prompt_id = prompt_id.map(ToOwned::to_owned);
+        self.total_usage = Usage::default();
+        self.turn_count = 0;
+        self.tool_call_count = 0;
+        self.permission_denials.clear();
+        self.request_capture = None;
+        self.last_measurement = None;
+    }
+
+    /// Replace the per-invocation telemetry writer and identity.
+    pub fn set_session_telemetry(
+        &mut self,
+        writer: SessionTelemetryWriter,
+        invocation_id: uuid::Uuid,
+    ) {
+        let context = SessionTelemetryContext {
+            session_id: self.session_id.to_string(),
+            invocation_id: invocation_id.to_string(),
+        };
+        let writer = Arc::new(SharedSessionTelemetryWriter::new(writer));
+        self.telemetry = Some(AgentTelemetry {
+            context: context.clone(),
+            writer: Arc::clone(&writer),
+        });
+        if let Some(pipeline) = self.tool_context.gates.clone() {
+            let gate_sink = GateTelemetrySink::new(Arc::clone(&writer), context);
+            pipeline.install_telemetry_sink(gate_sink.clone());
+            for startup in pipeline.startup_records() {
+                gate_sink.record_startup(startup);
+            }
+        }
+    }
+
+    /// Drop the current telemetry identity, for example when the next serve
+    /// task cannot open the sidecar.
+    pub fn clear_session_telemetry(&mut self) {
+        self.telemetry = None;
+        if let Some(pipeline) = &self.tool_context.gates {
+            pipeline.clear_telemetry_sink();
+        }
+    }
+
+    /// Replace the task-scoped hook runner.
+    pub fn set_hook_runner(&mut self, runner: Arc<HookRunner>) {
+        self.hook_runner = Some(runner);
+    }
+
     /// Sets the resolved `[[models]]` entry name for this run, reported on the
     /// `task_start` record so a live stream consumer can name the model
     /// serving the run.
@@ -1550,30 +1610,6 @@ impl Agent {
     /// The writer is shared with a gate telemetry sink installed into the
     /// tool context, so gate decisions are recorded as soon as a check
     /// completes instead of waiting for the tool result.
-    pub fn with_session_telemetry(
-        mut self,
-        writer: SessionTelemetryWriter,
-        invocation_id: uuid::Uuid,
-    ) -> Self {
-        let context = SessionTelemetryContext {
-            session_id: self.session_id.to_string(),
-            invocation_id: invocation_id.to_string(),
-        };
-        let writer = Arc::new(SharedSessionTelemetryWriter::new(writer));
-        self.telemetry = Some(AgentTelemetry {
-            context: context.clone(),
-            writer: Arc::clone(&writer),
-        });
-        if let Some(pipeline) = self.tool_context.gates.clone() {
-            let gate_sink = GateTelemetrySink::new(Arc::clone(&writer), context);
-            pipeline.install_telemetry_sink(gate_sink.clone());
-            for startup in pipeline.startup_records() {
-                gate_sink.record_startup(startup);
-            }
-        }
-        self
-    }
-
     /// Emit a task record to persistence and streaming sinks.
     fn stream_record(&mut self, record: StreamRecord) -> anyhow::Result<()> {
         self.observer.stream_record(record)
@@ -1629,6 +1665,7 @@ impl Agent {
         let record = StreamRecord::TaskStart(TaskStartData {
             session_id: self.session_id.to_string(),
             task_id: self.task_id.to_string(),
+            prompt_id: self.prompt_id.clone(),
             timestamp: crate::types::Timestamp::now(),
             model: Some(self.config.model_config.model.clone()),
             model_config: self.model_config_name.clone(),
@@ -1680,6 +1717,11 @@ impl Agent {
         self.emit_prompt_context_records_range(0, developer_count)?;
         self.prompt_prefix_stable_developer_count = developer_count;
         Ok(developer_count)
+    }
+
+    /// Number of leading Developer messages currently in the conversation.
+    pub fn leading_developer_count(&self) -> usize {
+        self.conversation.leading_developer_count()
     }
 
     /// Emit prompt-context records after the stable group, for hook and

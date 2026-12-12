@@ -101,6 +101,7 @@ Examples:
   cake debug grants --json | jq '.data.read_write[]'
   cake doctor --json | jq '.checks'
   cake debug tools --json | jq '.data.builtins[] | select(.status == \"filtered\")'
+  cake serve --session new --stdio
 
 `cake <COMMAND> --help` documents the diagnostic commands and their machine-readable output.")]
 #[command(group(
@@ -335,6 +336,7 @@ struct RunContext {
     invocation_dir: PathBuf,
     session_working_dir: Option<PathBuf>,
     stored_context_identity: Option<ContextIdentity>,
+    project_config_mode: ProjectConfigMode,
 }
 
 struct PreparedRun {
@@ -859,10 +861,10 @@ impl CodingAssistant {
         &self,
         project_config_mode: ProjectConfigMode,
         session_working_dir: Option<&Path>,
+        content: RunContent,
     ) -> anyhow::Result<PreparedRun> {
         let original_dir = std::env::current_dir()?;
         let additional_dirs = self.resolve_additional_dirs(&original_dir);
-        let content = self.validate_run_content(&original_dir)?;
 
         self.check_resume_worktree_rebind(session_working_dir)?;
 
@@ -1006,8 +1008,9 @@ impl CodingAssistant {
         session_working_dir: Option<&Path>,
         run_mode: &RunMode,
         stored_context_identity: Option<&ContextIdentity>,
+        content: RunContent,
     ) -> anyhow::Result<(PreparedRun, RunResources)> {
-        let mut prepared = self.prepare_run(project_config_mode, session_working_dir)?;
+        let mut prepared = self.prepare_run(project_config_mode, session_working_dir, content)?;
         prepared.force_eager_mcp_servers = stored_context_identity
             .map(|identity| {
                 identity
@@ -1433,7 +1436,7 @@ impl CodingAssistant {
         reason = "telemetry setup threads session identity, mode, and override state through one call"
     )]
     fn attach_session_telemetry(
-        client: Agent,
+        client: &mut Agent,
         data_dir: &DataDir,
         session: &Session,
         run_mode: &RunMode,
@@ -1443,10 +1446,11 @@ impl CodingAssistant {
         session_model_change_override: bool,
         context_rebind: Option<crate::session_telemetry::ContextRebindTelemetry>,
         prompt_prefix: Option<PromptPrefixTelemetry>,
-    ) -> Agent {
+    ) {
         if !run_mode.persists_session() {
-            return client;
+            return;
         }
+        client.clear_session_telemetry();
 
         let path = data_dir.session_telemetry_path(session.id);
         let mut writer = match SessionTelemetryWriter::open(&path) {
@@ -1457,7 +1461,7 @@ impl CodingAssistant {
                     "Disabling session telemetry; failed to open {}: {error}",
                     path.display()
                 );
-                return client;
+                return;
             },
         };
 
@@ -1500,10 +1504,10 @@ impl CodingAssistant {
                 "Disabling session telemetry; failed to write init record to {}: {error}",
                 path.display()
             );
-            return client;
+            return;
         }
 
-        client.with_session_telemetry(writer, invocation_id)
+        client.set_session_telemetry(writer, invocation_id);
     }
 
     fn attach_hooks_for_run(
@@ -1664,25 +1668,14 @@ impl CodingAssistant {
         }
     }
 
-    async fn execute_agent_turn(
+    async fn run_agent_turns(
         client: &mut Agent,
         hook_runner: Option<&Arc<HookRunner>>,
-        lifecycle: &mut InvocationLifecycle,
         output: CliOutputSink,
-        session_start_source: HookSource,
         content: &str,
         follow_ups_allowed: bool,
     ) -> anyhow::Result<TurnResult> {
         let start = Instant::now();
-
-        Self::prepare_agent_turn(
-            client,
-            hook_runner,
-            lifecycle,
-            &session_start_source,
-            content,
-        )
-        .await?;
 
         let mut follow_ups = StopFollowUpState::new(content, follow_ups_allowed);
 
@@ -1748,18 +1741,30 @@ impl CodingAssistant {
         let finalized: Option<anyhow::Result<TurnResult>> = tokio::select! {
             biased;
             result = async {
-                let outcome = match Self::execute_agent_turn(
+                let outcome = match Self::prepare_agent_turn(
                     client,
                     hook_runner,
                     lifecycle,
-                    output,
-                    session_start_source,
+                    &session_start_source,
                     content,
-                    follow_ups_allowed,
                 )
                 .await
                 {
-                    Ok(turn) => InvocationOutcome::Turn(turn),
+                    Ok(()) => match Self::run_agent_turns(
+                        client,
+                        hook_runner,
+                        output,
+                        content,
+                        follow_ups_allowed,
+                    )
+                    .await
+                    {
+                        Ok(turn) => InvocationOutcome::Turn(turn),
+                        Err(error) => InvocationOutcome::SetupFailure {
+                            error,
+                            duration_ms: elapsed_ms(turn_start),
+                        },
+                    },
                     Err(error) => InvocationOutcome::SetupFailure {
                         error,
                         duration_ms: elapsed_ms(turn_start),
@@ -1794,18 +1799,50 @@ impl CodingAssistant {
         session_start_source: &HookSource,
         content: &str,
     ) -> anyhow::Result<()> {
+        let emitted =
+            Self::start_session(client, hook_runner, session_start_source, content).await?;
+        Self::prepare_task(client, hook_runner, lifecycle, content, emitted).await?;
+        Ok(())
+    }
+
+    /// Run the process-scoped session start once, before the first task.
+    ///
+    /// Returns the number of leading Developer messages already emitted as
+    /// prompt-context records so the first per-task preparation can start
+    /// after them.
+    async fn start_session(
+        client: &mut Agent,
+        hook_runner: Option<&Arc<HookRunner>>,
+        session_start_source: &HookSource,
+        content: &str,
+    ) -> anyhow::Result<usize> {
         let stable_developer_count = client.emit_stable_prompt_context_records()?;
         if let Some(runner) = hook_runner {
             let contexts = runner.session_start(session_start_source, content).await?;
             client.append_developer_context(contexts);
-            let contexts = runner.user_prompt_submit(content).await?;
-            client.append_developer_context(contexts);
         }
         client.append_output_schema_context();
         client.emit_prompt_context_records_after(stable_developer_count)?;
+        Ok(client.leading_developer_count())
+    }
+
+    /// Run the per-task setup: the prompt-submit hook, its context records,
+    /// the task-start record, and history repair.
+    async fn prepare_task(
+        client: &mut Agent,
+        hook_runner: Option<&Arc<HookRunner>>,
+        lifecycle: &mut InvocationLifecycle,
+        content: &str,
+        emitted: usize,
+    ) -> anyhow::Result<usize> {
+        if let Some(runner) = hook_runner {
+            let contexts = runner.user_prompt_submit(content).await?;
+            client.append_developer_context(contexts);
+        }
+        client.emit_prompt_context_records_after(emitted)?;
         lifecycle.start_task(client)?;
         client.emit_history_repair_records()?;
-        Ok(())
+        Ok(client.leading_developer_count())
     }
 
     /// Report the turn's result as the run's final terminal state.
@@ -2071,6 +2108,35 @@ impl InvocationLifecycle {
             summary: Checkpoint::Pending,
             render: Checkpoint::Pending,
         }
+    }
+
+    /// A serve task lifecycle: the process owns the one `SessionEnd` dispatch.
+    const fn new_for_task() -> Self {
+        Self {
+            phase: LifecyclePhase::Setup,
+            task_started: false,
+            session_end: SessionEndPhase::Completed,
+            task_complete: Checkpoint::Pending,
+            summary: Checkpoint::Pending,
+            render: Checkpoint::Pending,
+        }
+    }
+
+    /// The idle lifecycle a serve owner holds between tasks.
+    const fn idle() -> Self {
+        Self {
+            phase: LifecyclePhase::Complete,
+            task_started: false,
+            session_end: SessionEndPhase::Completed,
+            task_complete: Checkpoint::Pending,
+            summary: Checkpoint::Pending,
+            render: Checkpoint::Pending,
+        }
+    }
+
+    /// Whether this task reached its durable `task_start` boundary.
+    const fn task_started(&self) -> bool {
+        self.task_started
     }
 
     /// Open the task boundary.
@@ -2465,6 +2531,298 @@ fn same_canonical_path(left: &Path, right: &Path) -> bool {
         == std::fs::canonicalize(right).unwrap_or_else(|_| right.to_path_buf())
 }
 
+/// The process-scoped resources and per-task execution of one agent session.
+///
+/// One-shot runs use this for a single task. `cake serve` keeps it alive and
+/// calls [`Self::run_task`] once per accepted prompt so the session lock,
+/// tools, MCP processes, hooks, and conversation state are built once.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the runtime mirrors independent run choices and lifecycle flags"
+)]
+struct SessionRuntime {
+    data_dir: DataDir,
+    prepared: PreparedRun,
+    agent: Agent,
+    session: Session,
+    session_writer: Option<crate::config::SessionWriter>,
+    base_hook_runner: Option<Arc<HookRunner>>,
+    hook_runner: Option<Arc<HookRunner>>,
+    output: CliOutputSink,
+    lifecycle: InvocationLifecycle,
+    run_mode: RunMode,
+    session_start_source: HookSource,
+    task_id: uuid::Uuid,
+    task_started_at: Instant,
+    session_started: bool,
+    session_ended: bool,
+    prompt_context_emitted: usize,
+    follow_ups_allowed: bool,
+    profile: Option<String>,
+    provider_identity: Option<crate::types::ProviderIdentity>,
+    backend: String,
+    project_trust: ProjectTrustReport,
+    context_rebind: Option<ContextRebindTelemetry>,
+    prompt_prefix: Option<PromptPrefixTelemetry>,
+    session_model_change_override: bool,
+}
+
+/// The terminal state of one serve task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ServeTaskOutcome {
+    Success,
+    Error,
+    Interrupted,
+}
+
+/// What the serve loop must report after one task attempt.
+#[derive(Debug)]
+pub(crate) enum TaskRunState {
+    /// The task reached `task_start` and closed with this outcome.
+    Completed(ServeTaskOutcome),
+    /// Setup failed before `task_start`; the prompt has no task outcome.
+    NeverStarted(anyhow::Error),
+    /// A writer or unrecoverable I/O failure ends the owner.
+    Fatal(anyhow::Error),
+    /// The stdout consumer closed; no further frame can be delivered.
+    TransportClosed,
+}
+
+impl SessionRuntime {
+    /// Run one one-shot task and render its configured output format.
+    async fn run_one_shot(&mut self) -> anyhow::Result<()> {
+        program_status::report(State::Working, None);
+        let content = std::mem::take(&mut self.prepared.content);
+        let turn = CodingAssistant::run_turn_and_finalize(
+            &mut self.agent,
+            self.hook_runner.as_ref(),
+            &mut self.lifecycle,
+            self.output,
+            self.session_start_source.clone(),
+            &content,
+            self.follow_ups_allowed,
+        )
+        .await?;
+
+        CodingAssistant::write_request_capture(
+            &self.data_dir,
+            &self.session,
+            self.task_id,
+            &self.run_mode,
+            turn.result.is_ok(),
+            &mut self.agent,
+            self.provider_identity.clone(),
+            self.backend.clone(),
+            self.profile.clone(),
+        );
+        CodingAssistant::report_turn_outcome(&turn.result);
+        let rendered = self.output.render_turn(
+            turn,
+            &self.agent,
+            &self.prepared.current_dir,
+            &self.data_dir,
+            &self.session,
+            self.run_mode.persists_session(),
+        );
+        self.lifecycle.render_complete();
+        rendered
+    }
+
+    /// Run one serve task (one prompt) and return its outcome.
+    async fn run_task(&mut self, prompt_id: &str, content: &str) -> TaskRunState {
+        self.begin_task(prompt_id);
+        let setup = self.start_and_prepare(content).await;
+        let outcome = if let Err(error) = setup {
+            InvocationOutcome::SetupFailure {
+                error,
+                duration_ms: elapsed_ms(self.task_started_at),
+            }
+        } else {
+            Self::invocation_outcome(
+                CodingAssistant::run_agent_turns(
+                    &mut self.agent,
+                    self.hook_runner.as_ref(),
+                    self.output,
+                    content,
+                    self.follow_ups_allowed,
+                )
+                .await,
+                elapsed_ms(self.task_started_at),
+            )
+        };
+
+        let task_started = self.lifecycle.task_started();
+        let finished = self
+            .lifecycle
+            .finish(&mut self.agent, self.hook_runner.as_ref(), outcome)
+            .await;
+        self.lifecycle.render_complete();
+        self.finish_task_result(finished, task_started)
+    }
+
+    fn invocation_outcome(
+        result: anyhow::Result<TurnResult>,
+        duration_ms: u64,
+    ) -> InvocationOutcome {
+        match result {
+            Ok(turn) => InvocationOutcome::Turn(turn),
+            Err(error) => InvocationOutcome::SetupFailure { error, duration_ms },
+        }
+    }
+
+    fn finish_task_result(
+        &mut self,
+        finished: anyhow::Result<TurnResult>,
+        task_started: bool,
+    ) -> TaskRunState {
+        if let Some(error) = self.writer_failure() {
+            return TaskRunState::Fatal(error);
+        }
+        match finished {
+            Ok(turn) => {
+                let succeeded = turn.result.is_ok();
+                CodingAssistant::write_request_capture(
+                    &self.data_dir,
+                    &self.session,
+                    self.task_id,
+                    &self.run_mode,
+                    succeeded,
+                    &mut self.agent,
+                    self.provider_identity.clone(),
+                    self.backend.clone(),
+                    self.profile.clone(),
+                );
+                match &turn.result {
+                    Ok(_) => TaskRunState::Completed(ServeTaskOutcome::Success),
+                    Err(error) if CliOutputSink::is_closed_output(error) => {
+                        TaskRunState::TransportClosed
+                    },
+                    Err(_) => TaskRunState::Completed(ServeTaskOutcome::Error),
+                }
+            },
+            Err(error) if CliOutputSink::is_closed_output(&error) => TaskRunState::TransportClosed,
+            Err(error) if !task_started => TaskRunState::NeverStarted(error),
+            Err(error) => TaskRunState::Fatal(error),
+        }
+    }
+
+    /// Close the active task after the serve loop cancels it.
+    async fn finish_interrupted(&mut self) -> TaskRunState {
+        let task_started = self.lifecycle.task_started();
+        let finished = self
+            .lifecycle
+            .finish(
+                &mut self.agent,
+                self.hook_runner.as_ref(),
+                InvocationOutcome::Interrupted {
+                    duration_ms: elapsed_ms(self.task_started_at),
+                },
+            )
+            .await;
+        self.lifecycle.render_complete();
+        if let Some(error) = self.writer_failure() {
+            return TaskRunState::Fatal(error);
+        }
+
+        match finished {
+            Ok(_) => TaskRunState::Completed(ServeTaskOutcome::Interrupted),
+            Err(error) if CliOutputSink::is_closed_output(&error) => TaskRunState::TransportClosed,
+            Err(error) if error.is::<Interrupted>() => {
+                if task_started {
+                    TaskRunState::Completed(ServeTaskOutcome::Interrupted)
+                } else {
+                    TaskRunState::NeverStarted(error)
+                }
+            },
+            Err(error) => TaskRunState::Fatal(error),
+        }
+    }
+
+    /// Dispatch the process-scoped `SessionEnd` at most once.
+    async fn shutdown(&mut self, reason: SessionEndReason) {
+        if self.session_ended || !self.session_started {
+            return;
+        }
+        self.session_ended = true;
+        if let Some(runner) = &self.hook_runner
+            && let Err(error) = runner.session_end(reason).await
+        {
+            tracing::warn!(
+                target: "cake::hooks",
+                reason = reason.as_str(),
+                error = %error,
+                "SessionEnd hook failed (best-effort)"
+            );
+        }
+    }
+
+    async fn shutdown_success(&mut self) {
+        self.shutdown(SessionEndReason::Success).await;
+    }
+
+    async fn shutdown_interrupted(&mut self) {
+        self.shutdown(SessionEndReason::Interrupted).await;
+    }
+
+    async fn shutdown_error(&mut self) {
+        self.shutdown(SessionEndReason::Error).await;
+    }
+
+    fn writer_failure(&self) -> Option<anyhow::Error> {
+        self.session_writer
+            .as_ref()
+            .and_then(|writer| writer.ensure_healthy().err())
+    }
+
+    fn begin_task(&mut self, prompt_id: &str) {
+        let task_id = uuid::Uuid::new_v4();
+        self.task_id = task_id;
+        self.task_started_at = Instant::now();
+        self.agent.begin_task(task_id, Some(prompt_id));
+        CodingAssistant::clear_request_capture(&self.data_dir, &self.run_mode, self.session.id);
+        if let Some(base) = &self.base_hook_runner {
+            let runner = Arc::new(base.with_task_id(task_id));
+            self.agent.set_hook_runner(Arc::clone(&runner));
+            self.hook_runner = Some(runner);
+        }
+        CodingAssistant::attach_session_telemetry(
+            &mut self.agent,
+            &self.data_dir,
+            &self.session,
+            &self.run_mode,
+            self.output.format(),
+            &self.project_trust,
+            self.provider_identity.as_ref(),
+            self.session_model_change_override,
+            self.context_rebind.take(),
+            self.prompt_prefix.clone(),
+        );
+        self.lifecycle = InvocationLifecycle::new_for_task();
+    }
+
+    async fn start_and_prepare(&mut self, content: &str) -> anyhow::Result<()> {
+        if !self.session_started {
+            self.prompt_context_emitted = CodingAssistant::start_session(
+                &mut self.agent,
+                self.hook_runner.as_ref(),
+                &self.session_start_source,
+                content,
+            )
+            .await?;
+            self.session_started = true;
+        }
+        self.prompt_context_emitted = CodingAssistant::prepare_task(
+            &mut self.agent,
+            self.hook_runner.as_ref(),
+            &mut self.lifecycle,
+            content,
+            self.prompt_context_emitted,
+        )
+        .await?;
+        Ok(())
+    }
+}
+
 impl CmdRunner for CodingAssistant {
     async fn run(&self, data_dir: &DataDir, options: &CommandRunOptions<'_>) -> anyhow::Result<()> {
         if self.command.is_some() {
@@ -2498,6 +2856,7 @@ impl CodingAssistant {
             invocation_dir,
             session_working_dir,
             stored_context_identity,
+            project_config_mode,
         })
     }
 
@@ -2920,10 +3279,6 @@ impl CodingAssistant {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "top-level run orchestration wires every session resource together"
-    )]
     async fn run_agent(
         &self,
         data_dir: &DataDir,
@@ -2942,23 +3297,43 @@ impl CodingAssistant {
                 )
                 .await;
         }
-        let (prepared, resources) = this
+        let run_content = this.validate_run_content(&context.invocation_dir)?;
+        let mut runtime = this
+            .prepare_session_runtime(data_dir, &context, run_content, this.output_format, false)
+            .await?;
+        runtime.run_one_shot().await
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one preparation path wires every session resource for both one-shot and serve"
+    )]
+    async fn prepare_session_runtime(
+        &self,
+        data_dir: &DataDir,
+        invocation: &RunContext,
+        content: RunContent,
+        output_format: OutputFormat,
+        serve: bool,
+    ) -> anyhow::Result<SessionRuntime> {
+        let (prepared, resources) = self
             .prepare_run_context(
                 data_dir,
-                options.project_config_mode,
-                context.session_working_dir.as_deref(),
-                &context.run_mode,
-                context.stored_context_identity.as_ref(),
+                invocation.project_config_mode,
+                invocation.session_working_dir.as_deref(),
+                &invocation.run_mode,
+                invocation.stored_context_identity.as_ref(),
+                content,
             )
             .await?;
         let task_id = uuid::Uuid::new_v4();
         let config_dir = crate::config::config_dir().join("cake");
-        let cli_system_prompt = this
+        let cli_system_prompt = self
             .system_prompt
             .as_deref()
             .map(|path| resolve_system_prompt_path(path, &prepared.current_dir));
-        let mut run_session = this.build_client_and_session(
-            &context.run_mode,
+        let mut run_session = self.build_client_and_session(
+            &invocation.run_mode,
             data_dir,
             RunInputs {
                 current_dir: prepared.current_dir.clone(),
@@ -2976,17 +3351,17 @@ impl CodingAssistant {
                 mcp_servers: &resources.mcp_servers,
                 lazy_mcp: resources.mcp_runtime.as_ref(),
                 tools_enabled: resources.tools_enabled.as_deref(),
-                include_runtime_context: !this.no_runtime_context,
+                include_runtime_context: !self.no_runtime_context,
                 include_project_prompt: resources.project_config_mode.loads_project_config(),
                 task_id,
             },
         )?;
         run_session.session.run_config =
-            Some(this.session_run_config(&prepared, &resources, &context.invocation_dir));
+            Some(self.session_run_config(&prepared, &resources, &invocation.invocation_dir));
 
         run_session.agent = run_session
             .agent
-            .with_policy_gates(&resources.loaded, this.no_gate)
+            .with_policy_gates(&resources.loaded, self.no_gate)
             .await;
 
         Self::warn_unavailable_tools(
@@ -2998,29 +3373,28 @@ impl CodingAssistant {
             .agent
             .with_limits(&resources.loaded.limits)
             .with_image_policy(&resources.loaded.images)
-            .with_request_capture(context.run_mode.persists_session());
+            .with_request_capture(invocation.run_mode.persists_session());
         run_session.agent = Self::apply_compaction_policy(
             run_session.agent,
             &resources.loaded,
             &run_session.resolved,
         )?;
         run_session.attach_output_schema(prepared.output_schema.as_ref());
-        run_session.attach_tool_choice(this.tool_choice);
+        run_session.attach_tool_choice(self.tool_choice);
 
         let context_rebind = Self::resolve_context_identity_and_prefix(
-            this,
+            self,
             &prepared,
             &resources,
             &mut run_session,
             cli_system_prompt.as_deref(),
-            &context.run_mode,
+            &invocation.run_mode,
         )?;
 
         let session_start_source =
-            HookSource::SessionStart(context.run_mode.session_start_source().to_owned());
+            HookSource::SessionStart(invocation.run_mode.session_start_source().to_owned());
         let prompt_prefix = Self::prompt_prefix_telemetry(&run_session);
         let effective_provider_identity = run_session.effective_provider_identity;
-        let capture_provider_identity = effective_provider_identity.clone();
         let capture_backend = run_session
             .resolved
             .model_config
@@ -3028,85 +3402,82 @@ impl CodingAssistant {
             .as_str()
             .to_string();
         let session_model_change_override = run_session.session_model_change_override;
+        let follow_ups_allowed = prepared.output_schema.is_none();
         let session = run_session.session;
-        let (client, session_writer) = Self::attach_persistence(
+        let (mut client, session_writer) = Self::attach_persistence(
             run_session.agent,
             data_dir,
             &session,
             run_session.persistence,
         )?;
-        let client = Self::attach_session_telemetry(
-            client,
-            data_dir,
-            &session,
-            &context.run_mode,
-            this.output_format,
-            &resources.trust,
-            effective_provider_identity.as_ref(),
-            session_model_change_override,
-            context_rebind,
-            prompt_prefix,
-        );
+        if !serve {
+            Self::attach_session_telemetry(
+                &mut client,
+                data_dir,
+                &session,
+                &invocation.run_mode,
+                output_format,
+                &resources.trust,
+                effective_provider_identity.as_ref(),
+                session_model_change_override,
+                context_rebind.clone(),
+                prompt_prefix.clone(),
+            );
+        }
         let hook_context = HookContext {
             session_id: session.id,
             task_id,
-            transcript_path: context
+            transcript_path: invocation
                 .run_mode
                 .persists_session()
                 .then(|| data_dir.session_path(session.id)),
-            hook_event_sink: Self::hook_event_sink(session_writer, this.output_format),
+            hook_event_sink: Self::hook_event_sink(session_writer.clone(), output_format),
             cwd: prepared.current_dir.clone(),
             model: client.model_name().to_string(),
         };
         let hook_output_limit = resources.loaded.limits.tool_limits.hook_output_limit;
-        let (client, hook_runner) = Self::attach_hooks_for_run(
+        let (mut client, hook_runner) = Self::attach_hooks_for_run(
             client,
             hook_context,
             hook_output_limit,
             &resources.project_hook_files,
-            context.run_mode.is_read_only(),
+            invocation.run_mode.is_read_only(),
         )?;
-        let output = this.output_sink();
-        let mut client = output.attach_callbacks(client);
-        let mut lifecycle = InvocationLifecycle::new();
+        let output = CliOutputSink::new(output_format, self.fail_on_error);
+        client = output.attach_callbacks(client);
 
-        Self::clear_request_capture(data_dir, &context.run_mode, session.id);
+        Self::clear_request_capture(data_dir, &invocation.run_mode, session.id);
 
-        program_status::report(State::Working, None);
-
-        let turn = Self::run_turn_and_finalize(
-            &mut client,
-            hook_runner.as_ref(),
-            &mut lifecycle,
+        Ok(SessionRuntime {
+            data_dir: data_dir.clone(),
+            prepared,
+            agent: client,
+            session,
+            session_writer,
+            hook_runner: hook_runner.clone(),
+            base_hook_runner: hook_runner,
             output,
+            lifecycle: if serve {
+                InvocationLifecycle::idle()
+            } else {
+                InvocationLifecycle::new()
+            },
+            run_mode: invocation.run_mode.clone(),
             session_start_source,
-            &prepared.content,
-            prepared.output_schema.is_none(),
-        )
-        .await?;
-
-        Self::write_request_capture(
-            data_dir,
-            &session,
             task_id,
-            &context.run_mode,
-            turn.result.is_ok(),
-            &mut client,
-            capture_provider_identity,
-            capture_backend,
-            this.profile.clone(),
-        );
-        Self::report_turn_outcome(&turn.result);
-        let rendered = output.render_turn(
-            turn,
-            &client,
-            &prepared.current_dir,
-            data_dir,
-            &session,
-            context.run_mode.persists_session(),
-        );
-        lifecycle.render_complete();
-        rendered
+            task_started_at: Instant::now(),
+            session_started: false,
+            session_ended: false,
+            prompt_context_emitted: 0,
+            follow_ups_allowed,
+            profile: self.profile.clone(),
+            provider_identity: effective_provider_identity,
+            backend: capture_backend,
+            project_trust: resources.trust.clone(),
+            context_rebind,
+            prompt_prefix,
+            session_model_change_override,
+        })
     }
 
     fn clear_request_capture(data_dir: &DataDir, run_mode: &RunMode, session_id: uuid::Uuid) {
@@ -3178,11 +3549,108 @@ impl CodingAssistant {
         data_dir: &DataDir,
         options: &CommandRunOptions<'_>,
     ) -> anyhow::Result<()> {
+        if let Some(Commands::Serve(command)) = &self.command {
+            return self.run_serve_command(command, data_dir, options).await;
+        }
         self.validate_subcommand_options()?;
         let Some(command) = self.command.as_ref() else {
             return Ok(());
         };
         command.run(data_dir, options).await
+    }
+
+    async fn run_serve_command(
+        &self,
+        command: &crate::cli::ServeCommand,
+        data_dir: &DataDir,
+        options: &CommandRunOptions<'_>,
+    ) -> anyhow::Result<()> {
+        self.validate_serve_options()?;
+        let args = self.serve_args(command)?;
+        let context = args.run_context(data_dir, options.project_config_mode)?;
+        let this = context.effective.as_ref().unwrap_or(&args);
+        let output_schema = this.load_output_schema(&context.invocation_dir)?;
+        let run_content = RunContent {
+            content: String::new(),
+            output_schema,
+        };
+        let mut runtime = match this
+            .prepare_session_runtime(
+                data_dir,
+                &context,
+                run_content,
+                OutputFormat::StreamJson,
+                true,
+            )
+            .await
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                drop(crate::cli::serve::emit_startup_error(&error));
+                return Err(error);
+            },
+        };
+        let resumed = matches!(context.run_mode, RunMode::Resume { .. });
+        crate::cli::serve::run(&mut runtime, resumed).await
+    }
+
+    fn validate_serve_options(&self) -> anyhow::Result<()> {
+        let invalid = [
+            (self.prompt.is_some(), "prompt"),
+            (self.fail_on_error, "--fail-on-error"),
+            (self.resume.is_some(), "--resume"),
+            (self.read_only, "--read-only"),
+            (self.reuse_last_request, "--reuse-last-request"),
+            (self.fork.is_some(), "--fork"),
+            (self.no_session, "--no-session"),
+        ]
+        .into_iter()
+        .filter_map(|(present, option)| present.then_some(option))
+        .collect::<Vec<_>>();
+        if invalid.is_empty() {
+            return Ok(());
+        }
+        Err(crate::cli::CliUsageError::new(format!(
+            "Invalid serve options: {} cannot be used with 'serve'; use --session <UUID|new>",
+            invalid.join(", ")
+        ))
+        .into())
+    }
+
+    fn serve_args(&self, command: &crate::cli::ServeCommand) -> anyhow::Result<Self> {
+        if !command.stdio {
+            return Err(crate::cli::CliUsageError::new(
+                "cake serve requires --stdio; only the stdio transport is supported in this version",
+            )
+            .into());
+        }
+        let mut args = self.clone();
+        args.command = None;
+        args.prompt = None;
+        args.output_format = OutputFormat::StreamJson;
+        args.fail_on_error = false;
+        args.no_session = false;
+        args.fork = None;
+        args.read_only = false;
+        args.reuse_last_request = false;
+        match command.session.as_str() {
+            "new" => args.resume = None,
+            value => {
+                uuid::Uuid::parse_str(value).map_err(|_error| {
+                    crate::cli::CliUsageError::new(format!(
+                        "Invalid serve session '{value}'. Expected 'new' or a session UUID."
+                    ))
+                })?;
+                args.resume = Some(value.to_string());
+            },
+        }
+        args.no_tools |= command.no_tools;
+        args.no_skills |= command.no_skills;
+        if let Some(path) = &command.output_schema {
+            args.output_schema = Some(path.clone());
+        }
+        args.add_dir.extend(command.add_dir.iter().cloned());
+        Ok(args)
     }
 
     /// Restore SIGTERM's default termination now that the agent turn is
@@ -3246,7 +3714,7 @@ impl CodingAssistant {
 /// `main()` maps this to exit code 130 instead of classifying it through
 /// the normal error pipeline.
 #[derive(Debug)]
-struct Interrupted;
+pub(crate) struct Interrupted;
 
 impl std::fmt::Display for Interrupted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -3264,7 +3732,7 @@ impl std::error::Error for Interrupted {}
 /// the graceful path -- it closes the task with an interrupted `TaskComplete`
 /// record -- instead of taking the default disposition, which exits without
 /// one.
-struct InterruptListeners {
+pub(crate) struct InterruptListeners {
     #[cfg(unix)]
     sigint: Option<Signal>,
     #[cfg(unix)]
@@ -3273,7 +3741,7 @@ struct InterruptListeners {
 
 impl InterruptListeners {
     /// Install the OS handlers now, before the agent turn can start.
-    fn install() -> Self {
+    pub(crate) fn install() -> Self {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{SignalKind, signal};
@@ -3293,7 +3761,7 @@ impl InterruptListeners {
     /// Resolves on Ctrl-C (SIGINT) and, on Unix, also on SIGTERM, so
     /// supervisors that cancel cake with SIGTERM (such as the cake-repl
     /// runner) take the same graceful interruption path as Ctrl-C.
-    async fn wait(&mut self) {
+    pub(crate) async fn wait(&mut self) {
         #[cfg(unix)]
         {
             match (&mut self.sigint, &mut self.sigterm) {
@@ -3429,7 +3897,10 @@ async fn main() -> std::process::ExitCode {
         },
     };
 
-    crate::clients::set_interactive_trust(tls_prompt_enabled(args.output_format));
+    crate::clients::set_interactive_trust(
+        tls_prompt_enabled(args.output_format)
+            && !matches!(args.command.as_ref(), Some(Commands::Serve(_))),
+    );
 
     let data_dir = match DataDir::new() {
         Ok(d) => d,

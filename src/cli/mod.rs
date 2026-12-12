@@ -23,6 +23,7 @@ pub mod report;
 pub mod request_reuse;
 mod run_mode;
 mod sandbox_grants;
+pub mod serve;
 mod session_factory;
 pub use session_factory::RunInputs;
 pub use session_factory::RunSession;
@@ -62,6 +63,7 @@ pub use mcp::McpCommand;
 pub use output::{CliOutputSink, TurnResult};
 pub use persistence::execute_persistence_plan;
 pub use replay::{ReplayCommand, ReplayError};
+pub use serve::ServeCommand;
 pub use sessions::SessionsCommand;
 pub use trust::TrustCommand;
 
@@ -123,6 +125,8 @@ pub enum Commands {
     Mcp(McpCommand),
     /// Replay an existing session transcript as stream-json events
     Replay(ReplayCommand),
+    /// Own one session and accept prompts over a newline-delimited JSON control channel
+    Serve(ServeCommand),
     /// Review, inspect, and revoke project configuration trust
     Trust(TrustCommand),
 }
@@ -149,6 +153,7 @@ impl Commands {
             Self::Init(_) => "init",
             Self::Mcp(_) => "mcp",
             Self::Replay(_) => "replay",
+            Self::Serve(_) => "serve",
             Self::Trust(_) => "trust",
         }
     }
@@ -158,7 +163,7 @@ impl Commands {
         use crate::config::trust::ProjectConfigUse;
         match self {
             Self::Doctor(_) | Self::Debug(_) | Self::Mcp(_) => ProjectConfigUse::Inspect,
-            Self::Bash(_) => ProjectConfigUse::Enforce,
+            Self::Bash(_) | Self::Serve(_) => ProjectConfigUse::Enforce,
             Self::Gates(command) => command.project_config_use(),
             Self::Sessions(_) | Self::Init(_) | Self::Replay(_) | Self::Trust(_) => {
                 ProjectConfigUse::Unused
@@ -192,6 +197,7 @@ impl Commands {
             Self::Init(command) => command.run(data_dir, options).await,
             Self::Mcp(command) => command.run(data_dir, options).await,
             Self::Replay(command) => command.run(data_dir, options).await,
+            Self::Serve(_) => anyhow::bail!("serve requires the agent run context"),
             Self::Trust(command) => command.run(data_dir, options).await,
         }
     }

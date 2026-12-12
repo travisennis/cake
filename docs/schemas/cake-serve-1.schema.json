@@ -1,0 +1,231 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/travisennis/cake/docs/schemas/cake-serve-1.schema.json",
+  "title": "cake-serve/1 control protocol",
+  "description": "Wire schema for the cake serve NDJSON control protocol. Validate any client or server frame with #/$defs/frame. Unknown fields and unknown feature names are tolerated for additive evolution. The prompt content ceiling is expressed in characters here; the implementation also enforces 10 MiB of UTF-8 bytes. Stream-json task records are versioned independently in docs/integrations.md.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/frame"
+    }
+  ],
+  "$defs": {
+    "frame": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ready"
+        },
+        {
+          "$ref": "#/$defs/idle"
+        },
+        {
+          "$ref": "#/$defs/prompt_accepted"
+        },
+        {
+          "$ref": "#/$defs/queued"
+        },
+        {
+          "$ref": "#/$defs/prompt_cancelled"
+        },
+        {
+          "$ref": "#/$defs/serve_error"
+        },
+        {
+          "$ref": "#/$defs/prompt"
+        },
+        {
+          "$ref": "#/$defs/interrupt"
+        },
+        {
+          "$ref": "#/$defs/shutdown"
+        }
+      ]
+    },
+    "frame_type": {
+      "type": "string"
+    },
+    "timestamp": {
+      "type": "string",
+      "description": "RFC 3339 timestamp with an offset."
+    },
+    "outcome": {
+      "enum": ["success", "error", "interrupted"]
+    },
+    "ready": {
+      "type": "object",
+      "description": "Emitted exactly once, after configuration, tools, hooks, and the session lock are ready.",
+      "required": ["type", "protocol", "version", "session_id", "resumed", "cwd", "features"],
+      "properties": {
+        "type": {
+          "const": "ready"
+        },
+        "protocol": {
+          "const": "cake-serve"
+        },
+        "version": {
+          "const": 1
+        },
+        "session_id": {
+          "type": "string",
+          "description": "Session UUID owned by this process."
+        },
+        "resumed": {
+          "type": "boolean"
+        },
+        "cwd": {
+          "type": "string",
+          "description": "Session working directory."
+        },
+        "features": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Additive capability names. Unknown names must be ignored."
+        }
+      }
+    },
+    "idle": {
+      "type": "object",
+      "description": "Closes every task boundary. The owner is ready for another prompt.",
+      "required": ["type", "outcome"],
+      "properties": {
+        "type": {
+          "const": "idle"
+        },
+        "last_task_id": {
+          "type": "string",
+          "description": "Absent when no task has started."
+        },
+        "outcome": {
+          "$ref": "#/$defs/outcome"
+        }
+      }
+    },
+    "prompt_accepted": {
+      "type": "object",
+      "description": "Acknowledges one valid prompt frame.",
+      "required": ["type", "id"],
+      "properties": {
+        "type": {
+          "const": "prompt_accepted"
+        },
+        "id": {
+          "$ref": "#/$defs/prompt_id"
+        }
+      }
+    },
+    "queued": {
+      "type": "object",
+      "description": "Follows prompt_accepted when the prompt cannot start immediately.",
+      "required": ["type", "id", "position", "queue_depth"],
+      "properties": {
+        "type": {
+          "const": "queued"
+        },
+        "id": {
+          "$ref": "#/$defs/prompt_id"
+        },
+        "position": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "queue_depth": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "prompt_cancelled": {
+      "type": "object",
+      "description": "The terminal outcome for an accepted prompt that never started.",
+      "required": ["type", "id", "reason"],
+      "properties": {
+        "type": {
+          "const": "prompt_cancelled"
+        },
+        "id": {
+          "$ref": "#/$defs/prompt_id"
+        },
+        "reason": {
+          "type": "string",
+          "description": "Known values include interrupted, shutdown, eof, and setup_failed. Tolerate additions."
+        }
+      }
+    },
+    "serve_error": {
+      "type": "object",
+      "description": "A protocol, prompt, queue, or fatal owner error. Nonfatal errors keep the connection open.",
+      "required": ["type", "code", "message", "fatal"],
+      "properties": {
+        "type": {
+          "const": "serve_error"
+        },
+        "code": {
+          "type": "string",
+          "description": "Stable machine-readable code. Known values include invalid_json, invalid_frame, invalid_prompt, unsupported_frame, duplicate_prompt_id, queue_full, task_setup_failed, input_failed, and fatal. Tolerate additions."
+        },
+        "message": {
+          "type": "string"
+        },
+        "fatal": {
+          "type": "boolean"
+        },
+        "prompt_id": {
+          "$ref": "#/$defs/prompt_id"
+        },
+        "request_type": {
+          "type": "string"
+        }
+      }
+    },
+    "prompt": {
+      "type": "object",
+      "description": "Client frame that starts one task or queues behind the active task.",
+      "required": ["type", "id", "content"],
+      "properties": {
+        "type": {
+          "const": "prompt"
+        },
+        "id": {
+          "$ref": "#/$defs/prompt_id"
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 10485760,
+          "description": "Must not be whitespace-only."
+        }
+      }
+    },
+    "interrupt": {
+      "type": "object",
+      "description": "Cancels the active task and keeps the owner alive.",
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "const": "interrupt"
+        },
+        "keep_queue": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "shutdown": {
+      "type": "object",
+      "description": "Cancels active work and exits cleanly. Stdin EOF has the same effect.",
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "const": "shutdown"
+        }
+      }
+    },
+    "prompt_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Unique among outstanding prompts."
+    }
+  }
+}
