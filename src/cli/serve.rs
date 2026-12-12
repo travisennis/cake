@@ -5,12 +5,12 @@
 //! share stdout; diagnostics stay on stderr.
 
 use std::collections::{HashSet, VecDeque};
+use std::io::BufRead;
 use std::path::PathBuf;
 
 use anyhow::Context;
 use serde::Serialize;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 
 use crate::InterruptListeners;
@@ -566,28 +566,39 @@ pub fn emit_startup_error(error: &anyhow::Error) -> anyhow::Result<()> {
     })
 }
 
+/// Read control frames on a detached OS thread. A pending `spawn_blocking`
+/// stdin read would keep the Tokio runtime from finishing shutdown after a
+/// signal, so serve uses a plain thread that the process exit can abandon.
 fn spawn_input() -> mpsc::Receiver<Inbound> {
     let (sender, receiver) = mpsc::channel(64);
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(tokio::io::stdin()).lines();
-        loop {
-            match lines.next_line().await {
-                Ok(Some(line)) => {
-                    if sender.send(Inbound::Line(line)).await.is_err() {
+    let error_sender = sender.clone();
+    let spawned = std::thread::Builder::new()
+        .name("cake-serve-stdin".to_string())
+        .spawn(move || {
+            let mut lines = std::io::stdin().lock().lines();
+            loop {
+                match lines.next() {
+                    Some(Ok(line)) => {
+                        if sender.blocking_send(Inbound::Line(line)).is_err() {
+                            break;
+                        }
+                    },
+                    None => {
+                        drop(sender.blocking_send(Inbound::Eof));
                         break;
-                    }
-                },
-                Ok(None) => {
-                    drop(sender.send(Inbound::Eof).await);
-                    break;
-                },
-                Err(error) => {
-                    drop(sender.send(Inbound::ReadError(error.to_string())).await);
-                    break;
-                },
+                    },
+                    Some(Err(error)) => {
+                        drop(sender.blocking_send(Inbound::ReadError(error.to_string())));
+                        break;
+                    },
+                }
             }
-        }
-    });
+        });
+    if let Err(error) = spawned {
+        drop(error_sender.try_send(Inbound::ReadError(format!(
+            "failed to start the stdin reader: {error}"
+        ))));
+    }
     receiver
 }
 
