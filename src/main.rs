@@ -59,8 +59,8 @@ use crate::session_telemetry::{
 };
 
 use crate::types::{
-    ContextIdentity, CutOffError, LimitExceededError, Role, SessionRecord, SessionRunConfig,
-    StreamRecord, TaskOutcome, prompt_prefix_hash,
+    ContextIdentity, CutOffError, ImagePart, LimitExceededError, Role, SessionRecord,
+    SessionRunConfig, StreamRecord, TaskOutcome, prompt_prefix_hash,
 };
 
 use clap::{ArgGroup, Parser, ValueEnum};
@@ -1675,12 +1675,39 @@ impl CodingAssistant {
         content: &str,
         follow_ups_allowed: bool,
     ) -> anyhow::Result<TurnResult> {
+        Self::run_agent_turns_with_images(
+            client,
+            hook_runner,
+            output,
+            content,
+            Vec::new(),
+            follow_ups_allowed,
+        )
+        .await
+    }
+
+    async fn run_agent_turns_with_images(
+        client: &mut Agent,
+        hook_runner: Option<&Arc<HookRunner>>,
+        output: CliOutputSink,
+        content: &str,
+        images: Vec<ImagePart>,
+        follow_ups_allowed: bool,
+    ) -> anyhow::Result<TurnResult> {
         let start = Instant::now();
 
         let mut follow_ups = StopFollowUpState::new(content, follow_ups_allowed);
+        let mut pending_images = images;
 
         let result = loop {
-            let result = client.send(follow_ups.prompt().to_owned()).await;
+            let prompt = follow_ups.prompt().to_owned();
+            let result = if pending_images.is_empty() {
+                client.send(prompt).await
+            } else {
+                client
+                    .send_with_images(prompt, std::mem::take(&mut pending_images))
+                    .await
+            };
             let Ok(text) = &result else {
                 break result;
             };
@@ -2633,9 +2660,14 @@ impl SessionRuntime {
     }
 
     /// Run one serve task (one prompt) and return its outcome.
-    async fn run_task(&mut self, prompt_id: &str, content: &str) -> TaskRunState {
+    async fn run_task(
+        &mut self,
+        prompt_id: &str,
+        content: String,
+        images: Vec<ImagePart>,
+    ) -> TaskRunState {
         self.begin_task(prompt_id);
-        let setup = self.start_and_prepare(content).await;
+        let setup = self.start_and_prepare(&content).await;
         let outcome = if let Err(error) = setup {
             InvocationOutcome::SetupFailure {
                 error,
@@ -2643,11 +2675,12 @@ impl SessionRuntime {
             }
         } else {
             Self::invocation_outcome(
-                CodingAssistant::run_agent_turns(
+                CodingAssistant::run_agent_turns_with_images(
                     &mut self.agent,
                     self.hook_runner.as_ref(),
                     self.output,
-                    content,
+                    &content,
+                    images,
                     self.follow_ups_allowed,
                 )
                 .await,
@@ -2662,6 +2695,12 @@ impl SessionRuntime {
             .await;
         self.lifecycle.render_complete();
         self.finish_task_result(finished, task_started)
+    }
+
+    /// Build the prompt-attachment validator for this owner.
+    pub(crate) fn prompt_image_validator(&self) -> crate::clients::PromptImageValidator {
+        self.agent
+            .prompt_image_validator(self.data_dir.session_blob_store(self.session.id))
     }
 
     fn invocation_outcome(

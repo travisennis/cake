@@ -19,7 +19,9 @@ mod chat_stream;
 mod chat_types;
 pub mod compaction;
 pub mod image_budget;
+mod image_source;
 pub mod mcp;
+mod prompt_images;
 mod provider_edge;
 mod provider_strategy;
 mod provider_stream;
@@ -36,6 +38,7 @@ mod tools;
 pub use agent::Agent;
 #[doc(inline)]
 pub use backend::ToolChoice;
+pub use prompt_images::{PromptImageSource, PromptImageValidator};
 pub use tls::set_interactive_trust;
 pub use tls::validate_environment as validate_tls_environment;
 pub use tools::ToolContext;

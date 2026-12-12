@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/travisennis/cake/docs/schemas/cake-serve-1.schema.json",
   "title": "cake-serve/1 control protocol",
-  "description": "Wire schema for the cake serve NDJSON control protocol. Validate any client or server frame with #/$defs/frame. Unknown fields and unknown feature names are tolerated for additive evolution. The prompt content ceiling is expressed in characters here; the implementation also enforces 10 MiB of UTF-8 bytes. Stream-json task records are versioned independently in docs/integrations.md.",
+  "description": "Wire schema for the cake serve NDJSON control protocol. Validate any client or server frame with #/$defs/frame. Unknown fields and unknown feature names are tolerated for additive evolution. The prompt content ceiling is expressed in characters here; the implementation also enforces 10 MiB of UTF-8 bytes. A prompt may also carry an images array: a vision-capable owner accepts absolute session-file paths, inline base64 bytes, or content-addressed blob references, validates their grants and image budgets before prompt_accepted, and rejects an invalid attachment with invalid_image. Stream-json task records are versioned independently in docs/integrations.md.",
   "oneOf": [
     {
       "$ref": "#/$defs/frame"
@@ -80,7 +80,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Additive capability names. Unknown names must be ignored."
+          "description": "Additive capability names. Known names are prompt_queue, keep_queue, prompt_cancelled, and image_attachments; image_attachments is present only when the selected model accepts image input. Unknown names must be ignored."
         }
       }
     },
@@ -162,7 +162,7 @@
         },
         "code": {
           "type": "string",
-          "description": "Stable machine-readable code. Known values include invalid_json, invalid_frame, invalid_prompt, unsupported_frame, duplicate_prompt_id, queue_full, task_setup_failed, input_failed, and fatal. Tolerate additions."
+          "description": "Stable machine-readable code. Known values include invalid_json, invalid_frame, invalid_prompt, invalid_image, unsupported_frame, duplicate_prompt_id, queue_full, task_setup_failed, input_failed, and fatal. Tolerate additions."
         },
         "message": {
           "type": "string"
@@ -180,7 +180,7 @@
     },
     "prompt": {
       "type": "object",
-      "description": "Client frame that starts one task or queues behind the active task.",
+      "description": "Client frame that starts one task or queues behind the active task. An invalid image is rejected with invalid_image before acceptance and has no outcome.",
       "required": ["type", "id", "content"],
       "properties": {
         "type": {
@@ -194,6 +194,14 @@
           "minLength": 1,
           "maxLength": 10485760,
           "description": "Must not be whitespace-only."
+        },
+        "images": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "$ref": "#/$defs/prompt_image"
+          },
+          "description": "Optional image attachments. The owner validates count, access, media type, source size, and the [images] request budget before accepting the prompt."
         }
       }
     },
@@ -226,6 +234,76 @@
       "minLength": 1,
       "maxLength": 128,
       "description": "Unique among outstanding prompts."
+    },
+    "prompt_image": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/prompt_image_path"
+        },
+        {
+          "$ref": "#/$defs/prompt_image_base64"
+        },
+        {
+          "$ref": "#/$defs/prompt_image_blob"
+        }
+      ]
+    },
+    "prompt_image_path": {
+      "type": "object",
+      "required": ["type", "path"],
+      "properties": {
+        "type": {
+          "const": "path"
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Absolute path inside the session's read grants. The credential policy and regular-file check apply."
+        },
+        "media_type": {
+          "$ref": "#/$defs/image_media_type"
+        }
+      }
+    },
+    "prompt_image_base64": {
+      "type": "object",
+      "required": ["type", "data_base64"],
+      "properties": {
+        "type": {
+          "const": "base64"
+        },
+        "data_base64": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 44739244,
+          "description": "Standard base64 image bytes without a data: URL prefix. The decoded source is capped at 32 MiB."
+        },
+        "media_type": {
+          "$ref": "#/$defs/image_media_type"
+        }
+      }
+    },
+    "prompt_image_blob": {
+      "type": "object",
+      "required": ["type", "content_id"],
+      "properties": {
+        "type": {
+          "const": "blob"
+        },
+        "content_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Lowercase SHA-256 digest in this session's blob store."
+        },
+        "media_type": {
+          "$ref": "#/$defs/image_media_type"
+        }
+      }
+    },
+    "image_media_type": {
+      "enum": ["image/png", "image/jpeg", "image/gif", "image/webp"],
+      "description": "Optional. When present it must match the type detected from the image bytes."
     }
   }
 }

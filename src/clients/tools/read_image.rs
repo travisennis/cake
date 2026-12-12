@@ -1,12 +1,10 @@
-use std::io::Read as _;
 use std::path::Path;
 
 use base64::Engine as _;
 use serde::Deserialize;
 
-use crate::clients::image_budget::{
-    MAX_SOURCE_PIXELS, is_supported_media_type, prepare_image, source_dimensions,
-};
+use crate::clients::image_budget::{MAX_SOURCE_PIXELS, prepare_image, source_dimensions};
+use crate::clients::image_source::{detect_media_type, detect_supported_media_type, read_bounded};
 use crate::clients::tools::{
     ToolContext, file_access::validate_regular_file, resolve_path_for_read_scheduling,
     validate_path_in_cwd,
@@ -71,10 +69,10 @@ pub(super) fn execute_read_image(
 
     let bytes = read_bounded(&path, context.limits.read_image_max_bytes)?;
 
-    let Some(media_type) = detect_image_media_type(&bytes) else {
+    let Some(media_type) = detect_supported_media_type(&bytes) else {
         return Err(unsupported_image_error(
             &path,
-            detect_mime_type(&bytes).unwrap_or("an unknown format"),
+            detect_media_type(&bytes).unwrap_or("an unknown format"),
         ));
     };
 
@@ -111,34 +109,6 @@ pub(super) fn execute_read_image(
     })
 }
 
-/// Read a file's bytes, enforcing the configured image size cap.
-///
-/// The read stops at `cap + 1` bytes, so memory stays bounded no matter how
-/// large the file is; a file longer than the cap is rejected with a
-/// model-visible error instead of being returned. `None` disables the cap.
-fn read_bounded(path: &Path, cap: Option<usize>) -> Result<Vec<u8>, String> {
-    let Some(cap) = cap else {
-        return std::fs::read(path)
-            .map_err(|e| format!("Failed to read file '{}': {e}", path.display()));
-    };
-
-    let file = std::fs::File::open(path)
-        .map_err(|e| format!("Failed to read file '{}': {e}", path.display()))?;
-    let mut bytes = Vec::new();
-    file.take(cap as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("Failed to read file '{}': {e}", path.display()))?;
-
-    if bytes.len() > cap {
-        return Err(format!(
-            "Image file is too large: {} exceeds the read_image_max_bytes limit of {cap} bytes",
-            path.display()
-        ));
-    }
-
-    Ok(bytes)
-}
-
 /// Probe the source header and reject a decompression-bomb-sized claim.
 fn checked_source_dimensions(
     path: &Path,
@@ -167,16 +137,6 @@ fn oversized_source_error(path: &Path, width: u32, height: u32, pixels: u64) -> 
         "Image dimensions are too large: {} is {width}x{height} ({pixels} pixels), above the {MAX_SOURCE_PIXELS}-pixel source limit; crop or resize the image before using ReadImage.",
         path.display()
     )
-}
-
-/// Detect the MIME type of raw file bytes using content-based detection.
-fn detect_mime_type(data: &[u8]) -> Option<&'static str> {
-    infer::get(data).map(|kind| kind.mime_type())
-}
-
-/// Return the MIME type only when the bytes are in a supported image format.
-fn detect_image_media_type(data: &[u8]) -> Option<&'static str> {
-    detect_mime_type(data).filter(|media_type| is_supported_media_type(media_type))
 }
 
 /// Model-visible error for a file `ReadImage` will not send.

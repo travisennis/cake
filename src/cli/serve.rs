@@ -5,8 +5,9 @@
 //! share stdout; diagnostics stay on stderr.
 
 use std::collections::{HashSet, VecDeque};
-use std::io::BufRead;
-use std::path::PathBuf;
+use std::io::{self, BufRead};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Context;
 use serde::Serialize;
@@ -19,13 +20,19 @@ use crate::ServeTaskOutcome;
 use crate::SessionRuntime;
 use crate::TaskRunState;
 use crate::cli::CliOutputSink;
+use crate::clients::{PromptImageSource, PromptImageValidator};
+use crate::types::ImagePart;
 
 const PROTOCOL: &str = "cake-serve";
 const VERSION: u32 = 1;
 const MAX_PROMPT_BYTES: usize = 10 * 1024 * 1024;
 const MAX_PROMPT_ID_BYTES: usize = 128;
+const MAX_PROMPT_IMAGES: usize = 256;
+const MAX_IMAGE_PATH_BYTES: usize = 4096;
+const MAX_MEDIA_TYPE_BYTES: usize = 64;
 const MAX_QUEUED_PROMPTS: usize = 32;
-const MAX_QUEUED_BYTES: usize = 10 * 1024 * 1024;
+const MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 /// Own one session and accept prompts over a newline-delimited JSON control
 /// channel on stdio.
@@ -99,6 +106,7 @@ enum ServeFrame {
 struct PromptInput {
     id: String,
     content: String,
+    images: Vec<PromptImageSource>,
 }
 
 #[derive(Debug)]
@@ -119,13 +127,21 @@ struct FrameError {
 struct QueuedPrompt {
     id: String,
     content: String,
+    images: Vec<ImagePart>,
+    bytes: usize,
 }
 
-impl From<PromptInput> for QueuedPrompt {
-    fn from(prompt: PromptInput) -> Self {
+impl QueuedPrompt {
+    fn new(id: String, content: String, images: Vec<ImagePart>) -> Self {
+        let image_bytes = images.iter().fold(0usize, |total, image| {
+            total.saturating_add(image.data_base64.len())
+        });
+        let bytes = content.len().saturating_add(image_bytes);
         Self {
-            id: prompt.id,
-            content: prompt.content,
+            id,
+            content,
+            images,
+            bytes,
         }
     }
 }
@@ -138,18 +154,19 @@ struct PromptQueue {
 
 impl PromptQueue {
     fn push(&mut self, prompt: QueuedPrompt) -> Result<usize, QueuedPrompt> {
-        let bytes = prompt.content.len();
-        if self.prompts.len() >= MAX_QUEUED_PROMPTS || self.bytes + bytes > MAX_QUEUED_BYTES {
+        if self.prompts.len() >= MAX_QUEUED_PROMPTS
+            || self.bytes.saturating_add(prompt.bytes) > MAX_QUEUED_BYTES
+        {
             return Err(prompt);
         }
-        self.bytes += bytes;
+        self.bytes = self.bytes.saturating_add(prompt.bytes);
         self.prompts.push_back(prompt);
         Ok(self.prompts.len())
     }
 
     fn pop_front(&mut self) -> Option<QueuedPrompt> {
         let prompt = self.prompts.pop_front()?;
-        self.bytes = self.bytes.saturating_sub(prompt.content.len());
+        self.bytes = self.bytes.saturating_sub(prompt.bytes);
         Some(prompt)
     }
 
@@ -187,10 +204,11 @@ struct ServeLoop {
     outstanding: HashSet<String>,
     last_task_id: Option<String>,
     pending_start: Option<QueuedPrompt>,
+    images: Arc<PromptImageValidator>,
 }
 
 impl ServeLoop {
-    fn new() -> Self {
+    fn new(images: Arc<PromptImageValidator>) -> Self {
         let inbound = spawn_input();
         Self {
             inbound,
@@ -199,6 +217,7 @@ impl ServeLoop {
             outstanding: HashSet::new(),
             last_task_id: None,
             pending_start: None,
+            images,
         }
     }
 
@@ -216,14 +235,19 @@ impl ServeLoop {
         prompt: QueuedPrompt,
     ) -> anyhow::Result<bool> {
         let prompt_id = prompt.id.clone();
+        let validator = Arc::clone(&self.images);
         let wait = wait_active(
             runtime,
             &prompt_id,
-            &prompt.content,
-            &mut self.inbound,
-            &mut self.signals,
-            &mut self.queue,
-            &mut self.outstanding,
+            prompt.content,
+            prompt.images,
+            ActiveInputs {
+                inbound: &mut self.inbound,
+                signals: &mut self.signals,
+                queue: &mut self.queue,
+                outstanding: &mut self.outstanding,
+                image_validator: validator.as_ref(),
+            },
         )
         .await?;
         self.outstanding.remove(&prompt_id);
@@ -441,13 +465,25 @@ impl ServeLoop {
         if self.outstanding.contains(&prompt.id) {
             return Self::reject_duplicate(prompt.id);
         }
+        let images = match self.images.validate(&prompt.images) {
+            Ok(images) => images,
+            Err(message) => {
+                return emit(&serve_error(
+                    "invalid_image",
+                    message,
+                    false,
+                    Some(prompt.id),
+                    None,
+                ));
+            },
+        };
         self.outstanding.insert(prompt.id.clone());
         if !emit(&ServeFrame::PromptAccepted {
             id: prompt.id.clone(),
         })? {
             return Ok(false);
         }
-        self.pending_start = Some(prompt.into());
+        self.pending_start = Some(QueuedPrompt::new(prompt.id, prompt.content, images));
         Ok(true)
     }
 
@@ -530,14 +566,19 @@ impl ServeLoop {
 
 /// Run the serve control loop for a prepared runtime.
 pub async fn run(runtime: &mut SessionRuntime, resumed: bool) -> anyhow::Result<()> {
-    let mut state = ServeLoop::new();
+    let images = Arc::new(runtime.prompt_image_validator());
+    let mut state = ServeLoop::new(Arc::clone(&images));
+    let mut features = vec!["prompt_queue", "keep_queue", "prompt_cancelled"];
+    if images.supports_images() {
+        features.push("image_attachments");
+    }
     let ready = ServeFrame::Ready {
         protocol: PROTOCOL,
         version: VERSION,
         session_id: runtime.session.id.to_string(),
         resumed,
         cwd: runtime.prepared.current_dir.clone(),
-        features: vec!["prompt_queue", "keep_queue", "prompt_cancelled"],
+        features,
     };
     if !emit(&ready)? {
         return Ok(());
@@ -575,19 +616,29 @@ fn spawn_input() -> mpsc::Receiver<Inbound> {
     let spawned = std::thread::Builder::new()
         .name("cake-serve-stdin".to_string())
         .spawn(move || {
-            let mut lines = std::io::stdin().lock().lines();
+            let mut reader = std::io::stdin().lock();
+            let mut buffer = Vec::new();
             loop {
-                match lines.next() {
-                    Some(Ok(line)) => {
-                        if sender.blocking_send(Inbound::Line(line)).is_err() {
+                match read_line_bounded(&mut reader, &mut buffer) {
+                    Ok(Some(_)) => {
+                        let Ok(line) = std::str::from_utf8(&buffer) else {
+                            drop(sender.blocking_send(Inbound::ReadError(
+                                "control frame is not valid UTF-8".to_string(),
+                            )));
+                            break;
+                        };
+                        if sender
+                            .blocking_send(Inbound::Line(line.to_owned()))
+                            .is_err()
+                        {
                             break;
                         }
                     },
-                    None => {
+                    Ok(None) => {
                         drop(sender.blocking_send(Inbound::Eof));
                         break;
                     },
-                    Some(Err(error)) => {
+                    Err(error) => {
                         drop(sender.blocking_send(Inbound::ReadError(error.to_string())));
                         break;
                     },
@@ -602,16 +653,59 @@ fn spawn_input() -> mpsc::Receiver<Inbound> {
     receiver
 }
 
+fn read_line_bounded(reader: &mut impl BufRead, buffer: &mut Vec<u8>) -> io::Result<Option<usize>> {
+    buffer.clear();
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok((total > 0).then_some(total));
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let take = newline.unwrap_or(available.len());
+        if total.saturating_add(take) > MAX_FRAME_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("control frame exceeds {MAX_FRAME_BYTES} bytes"),
+            ));
+        }
+        buffer.extend_from_slice(&available[..take]);
+        total += take;
+        reader.consume(take);
+        if newline.is_some() {
+            reader.consume(1);
+            if buffer.last() == Some(&b'\r') {
+                buffer.pop();
+                total = total.saturating_sub(1);
+            }
+            return Ok(Some(total));
+        }
+    }
+}
+
+struct ActiveInputs<'a> {
+    inbound: &'a mut mpsc::Receiver<Inbound>,
+    signals: &'a mut InterruptListeners,
+    queue: &'a mut PromptQueue,
+    outstanding: &'a mut HashSet<String>,
+    image_validator: &'a PromptImageValidator,
+}
+
 async fn wait_active(
     runtime: &mut SessionRuntime,
     prompt_id: &str,
-    content: &str,
-    inbound: &mut mpsc::Receiver<Inbound>,
-    signals: &mut InterruptListeners,
-    queue: &mut PromptQueue,
-    outstanding: &mut HashSet<String>,
+    content: String,
+    images: Vec<ImagePart>,
+    inputs: ActiveInputs<'_>,
 ) -> anyhow::Result<ActiveWait> {
-    let task = runtime.run_task(prompt_id, content);
+    let ActiveInputs {
+        inbound,
+        signals,
+        queue,
+        outstanding,
+        image_validator,
+    } = inputs;
+    let task = runtime.run_task(prompt_id, content, images);
     tokio::pin!(task);
     loop {
         tokio::select! {
@@ -620,7 +714,7 @@ async fn wait_active(
             frame = inbound.recv() => {
                 match frame.unwrap_or(Inbound::Eof) {
                     Inbound::Line(line) => {
-                        if let Some(event) = active_line(&line, queue, outstanding)? {
+                        if let Some(event) = active_line(&line, queue, outstanding, image_validator)? {
                             return Ok(event);
                         }
                     }
@@ -648,10 +742,11 @@ fn active_line(
     line: &str,
     queue: &mut PromptQueue,
     outstanding: &mut HashSet<String>,
+    image_validator: &PromptImageValidator,
 ) -> anyhow::Result<Option<ActiveWait>> {
     match parse_frame(line) {
         Ok(ClientFrame::Prompt(prompt)) => {
-            if !queue_prompt(prompt, queue, outstanding)? {
+            if !queue_prompt(prompt, queue, outstanding, image_validator)? {
                 return Ok(Some(ActiveWait::TransportClosed));
             }
             Ok(None)
@@ -677,6 +772,7 @@ fn queue_prompt(
     prompt: PromptInput,
     queue: &mut PromptQueue,
     outstanding: &mut HashSet<String>,
+    image_validator: &PromptImageValidator,
 ) -> anyhow::Result<bool> {
     if outstanding.contains(&prompt.id) {
         return emit(&serve_error(
@@ -687,8 +783,20 @@ fn queue_prompt(
             None,
         ));
     }
+    let images = match image_validator.validate(&prompt.images) {
+        Ok(images) => images,
+        Err(message) => {
+            return emit(&serve_error(
+                "invalid_image",
+                message,
+                false,
+                Some(prompt.id),
+                None,
+            ));
+        },
+    };
     let id = prompt.id.clone();
-    match queue.push(prompt.into()) {
+    match queue.push(QueuedPrompt::new(prompt.id, prompt.content, images)) {
         Ok(position) => {
             outstanding.insert(id.clone());
             if !emit(&ServeFrame::PromptAccepted { id: id.clone() })? {
@@ -809,10 +917,148 @@ fn parse_prompt(object: &serde_json::Map<String, Value>) -> Result<ClientFrame, 
             request_type: Some("prompt".to_string()),
         });
     }
+    let images = parse_prompt_images(object.get("images"))?;
     Ok(ClientFrame::Prompt(PromptInput {
         id: id.to_string(),
         content: content.to_string(),
+        images,
     }))
+}
+
+fn parse_prompt_images(value: Option<&Value>) -> Result<Vec<PromptImageSource>, FrameError> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let Some(array) = value.as_array() else {
+        return Err(image_error("prompt images must be an array".to_string()));
+    };
+    if array.len() > MAX_PROMPT_IMAGES {
+        return Err(image_error(format!(
+            "prompt contains more than {MAX_PROMPT_IMAGES} images"
+        )));
+    }
+    array
+        .iter()
+        .enumerate()
+        .map(|(index, value)| parse_prompt_image(index, value))
+        .collect()
+}
+
+fn parse_prompt_image(index: usize, value: &Value) -> Result<PromptImageSource, FrameError> {
+    let number = index + 1;
+    let Some(object) = value.as_object() else {
+        return Err(image_error(format!(
+            "prompt image {number} must be an object"
+        )));
+    };
+    let Some(kind) = object.get("type").and_then(Value::as_str) else {
+        return Err(image_error(format!(
+            "prompt image {number} is missing a string 'type' field"
+        )));
+    };
+    let media_type = parse_image_media_type(object, number)?;
+    match kind {
+        "path" => parse_path_image(object, number, media_type),
+        "base64" => parse_base64_image(object, number, media_type),
+        "blob" => parse_blob_image(object, number, media_type),
+        other => Err(image_error(format!(
+            "prompt image {number} has unsupported type '{other}'; expected path, base64, or blob"
+        ))),
+    }
+}
+
+fn parse_path_image(
+    object: &serde_json::Map<String, Value>,
+    number: usize,
+    media_type: Option<String>,
+) -> Result<PromptImageSource, FrameError> {
+    let Some(path) = object.get("path").and_then(Value::as_str) else {
+        return Err(image_error(format!(
+            "prompt image {number} is missing a string 'path' field"
+        )));
+    };
+    if path.is_empty() || path.len() > MAX_IMAGE_PATH_BYTES {
+        return Err(image_error(format!(
+            "prompt image {number} path must be 1..={MAX_IMAGE_PATH_BYTES} bytes"
+        )));
+    }
+    if !Path::new(path).is_absolute() {
+        return Err(image_error(format!(
+            "prompt image {number} path must be absolute: '{path}'"
+        )));
+    }
+    Ok(PromptImageSource::Path {
+        path: path.to_string(),
+        media_type,
+    })
+}
+
+fn parse_base64_image(
+    object: &serde_json::Map<String, Value>,
+    number: usize,
+    media_type: Option<String>,
+) -> Result<PromptImageSource, FrameError> {
+    let Some(data_base64) = object.get("data_base64").and_then(Value::as_str) else {
+        return Err(image_error(format!(
+            "prompt image {number} is missing a string 'data_base64' field"
+        )));
+    };
+    if data_base64.is_empty() {
+        return Err(image_error(format!(
+            "prompt image {number} has empty base64 data"
+        )));
+    }
+    Ok(PromptImageSource::Base64 {
+        data_base64: data_base64.to_string(),
+        media_type,
+    })
+}
+
+fn parse_blob_image(
+    object: &serde_json::Map<String, Value>,
+    number: usize,
+    media_type: Option<String>,
+) -> Result<PromptImageSource, FrameError> {
+    let Some(content_id) = object.get("content_id").and_then(Value::as_str) else {
+        return Err(image_error(format!(
+            "prompt image {number} is missing a string 'content_id' field"
+        )));
+    };
+    if content_id.len() != 64 {
+        return Err(image_error(format!(
+            "prompt image {number} content_id must be a 64-character lowercase SHA-256 digest"
+        )));
+    }
+    Ok(PromptImageSource::Blob {
+        content_id: content_id.to_string(),
+        media_type,
+    })
+}
+
+fn parse_image_media_type(
+    object: &serde_json::Map<String, Value>,
+    number: usize,
+) -> Result<Option<String>, FrameError> {
+    match object.get("media_type") {
+        None => Ok(None),
+        Some(Value::String(value)) if !value.is_empty() && value.len() <= MAX_MEDIA_TYPE_BYTES => {
+            Ok(Some(value.clone()))
+        },
+        Some(Value::String(_)) => Err(image_error(format!(
+            "prompt image {number} media_type must be 1..={MAX_MEDIA_TYPE_BYTES} bytes"
+        ))),
+        Some(_) => Err(image_error(format!(
+            "prompt image {number} media_type must be a string"
+        ))),
+    }
+}
+
+fn image_error(message: String) -> FrameError {
+    FrameError {
+        code: "invalid_image",
+        message,
+        request_type: Some("prompt".to_string()),
+    }
 }
 
 const fn serve_error(

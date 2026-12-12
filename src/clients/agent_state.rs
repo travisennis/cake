@@ -1025,8 +1025,9 @@ impl ConversationState {
         &mut self,
         content: String,
         source_task: Option<&str>,
+        images: Vec<ImagePart>,
     ) -> ConversationItem {
-        self.push_user_message_with_origin(content, MessageOrigin::User, source_task)
+        self.push_user_message_with_origin(content, MessageOrigin::User, source_task, images)
     }
 
     /// Append a Cake-authored user-role message, such as a correction prompt.
@@ -1035,7 +1036,12 @@ impl ConversationState {
         content: String,
         source_task: Option<&str>,
     ) -> ConversationItem {
-        self.push_user_message_with_origin(content, MessageOrigin::Synthetic, source_task)
+        self.push_user_message_with_origin(
+            content,
+            MessageOrigin::Synthetic,
+            source_task,
+            Vec::new(),
+        )
     }
 
     fn push_user_message_with_origin(
@@ -1043,6 +1049,7 @@ impl ConversationState {
         content: String,
         origin: MessageOrigin,
         source_task: Option<&str>,
+        images: Vec<ImagePart>,
     ) -> ConversationItem {
         let item = ConversationItem::Message {
             role: Role::User,
@@ -1050,11 +1057,11 @@ impl ConversationState {
             id: None,
             status: None,
             timestamp: Some(Timestamp::now()),
-            images: Vec::new(),
+            images,
         };
         self.records.append(
             item.clone(),
-            RecordProvenance::consumed(source_task.map(str::to_owned)).with_origin(origin),
+            RecordProvenance::live(&item, source_task.map(str::to_owned), None).with_origin(origin),
             None,
         );
         item

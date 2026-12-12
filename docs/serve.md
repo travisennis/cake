@@ -1,6 +1,6 @@
 # Serve control protocol
 
-`cake serve` is a long-lived owner for one session. It accepts prompts, runs one task at a time, and returns to idle instead of exiting. The first protocol version is text-only newline-delimited JSON (NDJSON) over stdio.
+`cake serve` is a long-lived owner for one session. It accepts prompts, runs one task at a time, and returns to idle instead of exiting. The first protocol version is newline-delimited JSON (NDJSON) over stdio. Prompts are text by default; a vision-capable model also accepts optional image attachments.
 
 ```bash
 cake serve --session new --stdio
@@ -13,7 +13,7 @@ Startup inputs are fixed for the owner's lifetime: the working directory, enviro
 
 ## Transport
 
-stdout carries exactly one JSON object per line: serve control frames and the same task-scoped stream-json records a one-shot run emits. stderr carries diagnostics. Control frames are wire-only and are never written to the session file. Consumers must process records by `type`, preserve order, tolerate unknown optional fields and unknown frame types, and use prompt and task IDs for correlation.
+stdout carries exactly one JSON object per line: serve control frames and the same task-scoped stream-json records a one-shot run emits. stderr carries diagnostics. Control frames are wire-only and are never written to the session file. Consumers must process records by `type`, preserve order, tolerate unknown optional fields and unknown frame types, and use prompt and task IDs for correlation. A single control frame is limited to 64 MiB.
 
 The [cake-serve/1 schema](schemas/cake-serve-1.schema.json) validates every control frame in both directions. Task records emitted between `task_start` and `task_complete` follow the stream-json contract and are versioned there, not by this schema. The empty-prompt rejection below is intentionally invalid and is not a valid client frame.
 
@@ -28,7 +28,7 @@ The owner emits one `ready` frame after it has resolved configuration, loaded to
 - `session_id` is the session the owner will write.
 - `resumed` is true for `--session <UUID>` and false for `--session new`.
 - `cwd` is the session's working directory, not necessarily the process's original directory.
-- `features` lists additive capabilities. A client must ignore features it does not know and must not send a frame that needs a feature the owner omits.
+- `features` lists additive capabilities. A client must ignore features it does not know and must not send a frame that needs a feature the owner omits. Known features are `prompt_queue`, `keep_queue`, `prompt_cancelled`, and `image_attachments`. `image_attachments` is present only when the selected model accepts image input.
 
 After `ready`, the owner is idle. It does not emit an initial `idle` frame.
 
@@ -41,6 +41,26 @@ After `ready`, the owner is idle. It does not emit an initial `idle` frame.
 ```
 
 `id` is required, unique among outstanding prompts, and at most 128 bytes. `content` is required, non-empty, and at most 10 MiB. Each valid prompt receives `prompt_accepted` with the same `id`, followed by `queued` when it cannot start immediately. An invalid prompt is rejected with a nonfatal `serve_error`; it is not accepted and has no outcome.
+
+#### Image attachments
+
+A prompt may also carry an optional `images` array. `content` remains required; the array adds images to the same user message.
+
+```json
+{"type":"prompt","id":"p2","content":"What is wrong in this screenshot?","images":[{"type":"path","path":"/work/shot.png"}]}
+```
+
+Each entry has a `type` and one source field:
+
+- `path` reads an absolute file path under the session's existing read grants, credential policy, and regular-file checks. The source cap is the lower of `[limits].read_image_max_bytes` and 32 MiB.
+- `base64` carries standard base64 image bytes in `data_base64`, with no `data:` URL prefix.
+- `blob` names a lowercase 64-character SHA-256 `content_id` in this session's blob store.
+
+Every entry may declare `media_type`. When present it must be `image/png`, `image/jpeg`, `image/gif`, or `image/webp` and must match the type detected from the bytes. The owner detects the type when it is absent. A prompt may carry at most the configured `[images].max_images` and at most 256 entries; the whole prompt must fit `[images].max_bytes` and `[images].max_pixels`, and at most 32 MiB of source image bytes are read across the prompt. An image that would be omitted by the request planner rejects the prompt instead of being silently dropped.
+
+A text-only model does not advertise `image_attachments`, and a prompt that carries images is rejected with `invalid_image`. An accepted image becomes part of the user `message` record's `images` array, is externalized to the session blob store, and follows the same request budget and downscale path as a tool image. Non-image documents stay as explicit file references in `content` and are subject to the same read grants when the model opens them.
+
+An invalid image is rejected before `prompt_accepted` with a nonfatal `serve_error` whose `code` is `invalid_image` and whose `prompt_id` names the frame. The prompt is not accepted and has no outcome.
 
 ### `interrupt`
 
@@ -81,7 +101,7 @@ A broken transport leaves any outstanding outcome unknown. The owner never silen
 {"type":"queued","id":"p2","position":1,"queue_depth":1}
 ```
 
-`position` is 1-based. The queue is FIFO and bounded to 32 prompts and 10 MiB of content. A prompt that would exceed either bound is rejected with a nonfatal `serve_error` whose `code` is `queue_full`; it is not accepted. A duplicate outstanding ID is rejected with `duplicate_prompt_id`.
+`position` is 1-based. The queue is FIFO and bounded to 32 prompts and 64 MiB of prompt text plus encoded image bytes. A prompt that would exceed either bound is rejected with a nonfatal `serve_error` whose `code` is `queue_full`; it is not accepted. A duplicate outstanding ID is rejected with `duplicate_prompt_id`.
 
 ### `idle`
 
@@ -105,7 +125,7 @@ The reason is a human-readable string. The current set is `interrupted`, `shutdo
 {"type":"serve_error","code":"queue_full","message":"the prompt queue is full","fatal":false,"prompt_id":"p3"}
 ```
 
-`code` is a stable machine-readable string. Current codes are `invalid_json`, `invalid_frame`, `invalid_prompt`, `unsupported_frame`, `duplicate_prompt_id`, `queue_full`, `task_setup_failed`, `input_failed`, and `fatal`. `prompt_id` and `request_type` are optional. A nonfatal error never ends the owner. A fatal error is followed by process exit; startup failures are reported this way when stdout is still writable.
+`code` is a stable machine-readable string. Current codes are `invalid_json`, `invalid_frame`, `invalid_prompt`, `invalid_image`, `unsupported_frame`, `duplicate_prompt_id`, `queue_full`, `task_setup_failed`, `input_failed`, and `fatal`. `prompt_id` and `request_type` are optional. A nonfatal error never ends the owner. A fatal error is followed by process exit; startup failures are reported this way when stdout is still writable.
 
 ## Task records
 
@@ -148,6 +168,21 @@ Startup and one task:
 {"type":"idle","last_task_id":"8a2b1c4d-6e7f-4a90-8b1c-2d3e4f5a6b7c","outcome":"success"}
 ```
 
+Image attachment (requires `image_attachments`):
+
+```json
+{"type":"ready","protocol":"cake-serve","version":1,"session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","resumed":false,"cwd":"/work/project","features":["prompt_queue","keep_queue","prompt_cancelled","image_attachments"]}
+{"type":"prompt","id":"p6","content":"What is wrong in this screenshot?","images":[{"type":"path","path":"/work/shot.png"}]}
+{"type":"prompt_accepted","id":"p6"}
+{"type":"task_start","session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","task_id":"8a2b1c4d-6e7f-4a90-8b1c-2d3e4f5a6b7c","prompt_id":"p6","timestamp":"2026-12-12T12:05:00Z"}
+{"type":"message","role":"user","content":"What is wrong in this screenshot?","images":[{"media_type":"image/png","data_base64":"iVBORw0KGgo..."}]}
+{"type":"message","role":"assistant","content":"The toolbar overlaps the title."}
+{"type":"task_complete","subtype":"success","duration_ms":1500,"turn_count":1,"tool_call_count":0,"session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","task_id":"8a2b1c4d-6e7f-4a90-8b1c-2d3e4f5a6b7c","usage":{"input_tokens":180,"output_tokens":20,"total_tokens":200}}
+{"type":"idle","last_task_id":"8a2b1c4d-6e7f-4a90-8b1c-2d3e4f5a6b7c","outcome":"success"}
+```
+
+The user `message` record echoes the accepted images inline, as stream-json does for tool images. The session file stores the same images through the ordinary payload-blob path.
+
 Queueing while a task runs:
 
 ```json
@@ -175,6 +210,15 @@ Rejection:
 {"type":"prompt","id":"p4","content":""}
 {"type":"serve_error","code":"invalid_prompt","message":"prompt content must not be empty","fatal":false}
 ```
+
+Image rejection:
+
+```json
+{"type":"prompt","id":"p7","content":"Summarize this.","images":[{"type":"path","path":"/work/notes.txt"}]}
+{"type":"serve_error","code":"invalid_image","message":"prompt image 1 is not a recognized image; use PNG, JPEG, GIF, or WebP","fatal":false,"prompt_id":"p7"}
+```
+
+The rejected prompt has no `prompt_accepted` and no task outcome.
 
 Shutdown:
 
@@ -207,7 +251,7 @@ To start a new conversation, retire the current owner and launch a new `cake ser
 
 ## Compatibility
 
-One-shot invocations keep their text, JSON, and stream-json behavior. Serve forces NDJSON regardless of `--output-format`; control frames never enter the session file. `task_start.prompt_id` is additive and absent in one-shot runs. The stream-json record vocabulary is versioned independently from this control protocol; see [Integrations](integrations.md#stream-json) and issue #197 for the public stream schema.
+One-shot invocations keep their text, JSON, and stream-json behavior. Serve forces NDJSON regardless of `--output-format`; control frames never enter the session file. `task_start.prompt_id` is additive and absent in one-shot runs. A text-only prompt frame is byte-identical to the earlier protocol, and a client that never sends `images` sees no change. Image support is additive: `image_attachments` advertises it, `prompt.images` is optional, and an accepted image joins the existing `message.images` record. The stream-json record vocabulary is versioned independently from this control protocol; see [Integrations](integrations.md#stream-json) and issue #197 for the public stream schema.
 
 ## See also
 

@@ -159,20 +159,38 @@ impl Agent {
         }
     }
 
-    /// Sends a message and runs the agent loop until completion.
-    ///
-    /// The agent will process the message, execute any tool calls, and continue
-    /// until the model produces a final response without requesting more tools.
+    /// Sends a text-only message and runs the agent loop until completion.
     ///
     /// # Errors
     ///
     /// Returns an error if the API request fails, the response cannot be parsed,
     /// or a tool execution fails critically.
     pub async fn send(&mut self, content: String) -> anyhow::Result<String> {
+        self.send_with_images(content, Vec::new()).await
+    }
+
+    /// Sends a message with optional image attachments and runs the agent loop
+    /// until completion.
+    ///
+    /// The images join the user message before the first request, so they follow
+    /// the same persistence, stream, and request-budget path as any other
+    /// message image.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the API request fails, the response cannot be parsed,
+    /// or a tool execution fails critically.
+    pub async fn send_with_images(
+        &mut self,
+        content: String,
+        images: Vec<ImagePart>,
+    ) -> anyhow::Result<String> {
         self.scoped_agents_loaded.clear();
         let invocation_start = self.conversation.history().len();
         let task_id = self.task_id.to_string();
-        let user_item = self.conversation.push_user_message(content, Some(&task_id));
+        let user_item = self
+            .conversation
+            .push_user_message(content, Some(&task_id), images);
         self.stream_item(&user_item)?;
         let mut compaction = super::compaction::InvocationCompactionState::new(
             invocation_start,

@@ -1354,6 +1354,21 @@ impl Agent {
         self
     }
 
+    /// Build the prompt-attachment validator for a serve owner.
+    pub(crate) fn prompt_image_validator(
+        &self,
+        blobs: crate::config::BlobStore,
+    ) -> crate::clients::PromptImageValidator {
+        crate::clients::PromptImageValidator::new(
+            Arc::clone(&self.tool_context),
+            self.image_policy,
+            self.config.model_config.supports_images,
+            self.model_name().to_string(),
+            self.tool_context.limits.read_image_max_bytes,
+            blobs,
+        )
+    }
+
     /// Validate and apply the loaded automatic compaction policy and an
     /// optional separate summarizer configuration.
     ///
