@@ -1020,6 +1020,38 @@ impl ConversationState {
         std::mem::take(&mut self.pending_repairs)
     }
 
+    /// Close every function call the live conversation left without an output.
+    ///
+    /// A live owner keeps one conversation across tasks, so an interrupt or a
+    /// failed batch can record a call whose result never reaches history. The
+    /// next provider request would then carry an incomplete exchange. Append
+    /// one synthetic failed output per open call, exactly once, and return the
+    /// items the caller must stream and persist. Existing outputs stay
+    /// untouched, and no tool runs again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when an unfinished call sits before the active
+    /// checkpoint boundary, or when pairing is ambiguous.
+    pub(super) fn repair_unfinished_tool_calls(&mut self) -> anyhow::Result<Vec<ConversationItem>> {
+        if let Some(checkpoint) = self.checkpoint.as_ref() {
+            ensure_no_open_calls(
+                self.records
+                    .items()
+                    .get(..checkpoint.boundary())
+                    .unwrap_or_default(),
+            )?;
+        }
+        let repairs = repair_items_for_incomplete_calls(self.records.items())?;
+        self.records.append_all(
+            repairs
+                .iter()
+                .cloned()
+                .map(|item| (item, RecordProvenance::consumed(None))),
+        );
+        Ok(repairs)
+    }
+
     /// Append the real user input for a new invocation.
     pub(super) fn push_user_message(
         &mut self,
@@ -1257,14 +1289,17 @@ pub(super) const fn accumulate_usage(total_usage: &mut Usage, turn_usage: Option
     }
 }
 
-/// Model-visible output for a function call the previous process abandoned.
+/// Model-visible output for a function call that never recorded a result.
 ///
-/// The wording is part of what the model sees on resume; keep it stable.
+/// The wording is part of what the model sees after an interrupt, a failed
+/// batch, or a resume; keep it stable. It acknowledges that the side effects
+/// are unknown instead of inviting the model to repeat a call that may have
+/// already run.
 fn incomplete_tool_call_repair_output(name: &str, call_id: &str) -> String {
     format!(
-        "not executed: the previous cake process ended before {name}({call_id}) \
-         recorded a result. Assume the tool did not run, and call it again if \
-         its result is still needed."
+        "result unknown: {name}({call_id}) has no recorded output because cake \
+         stopped before recording one. The tool may have run and changed files \
+         or external state; inspect the current state before calling it again."
     )
 }
 

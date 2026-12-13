@@ -1415,6 +1415,34 @@ impl Agent {
         Ok(self)
     }
 
+    /// Close every tool call the conversation left without an output.
+    ///
+    /// A live owner keeps one conversation across tasks, so an interrupt or a
+    /// failed batch can leave a recorded call with no result. The next provider
+    /// request would carry an incomplete exchange. Each open call receives one
+    /// synthetic failed output; completed outputs are preserved and no tool
+    /// runs again. Call this at task teardown, before idle, and before the next
+    /// prompt.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when pairing is ambiguous, an unfinished call predates
+    /// the active checkpoint, or a repair record cannot be persisted or
+    /// streamed. Every repair is appended to the conversation before the first
+    /// write, so a partial write never duplicates a later repair.
+    pub fn repair_unfinished_tool_calls(&mut self) -> anyhow::Result<()> {
+        let repairs = self.conversation.repair_unfinished_tool_calls()?;
+        let mut first_error = None;
+        for item in repairs {
+            if let Err(error) = self.stream_item(&item)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
     /// Rebuild the retrieval index from the canonical conversation history.
     fn sync_tool_output_store(&self) {
         self.tool_outputs

@@ -1851,9 +1851,9 @@ impl CodingAssistant {
         Ok(stable_developer_count)
     }
 
-    /// Run the per-task setup: the prompt-submit hook, the first task's output
-    /// schema context, its context records, the task-start record, and history
-    /// repair.
+    /// Run the per-task setup: unfinished tool-call repair, the prompt-submit
+    /// hook, the first task's output schema context, its context records, the
+    /// task-start record, and restored-history repair.
     async fn prepare_task(
         client: &mut Agent,
         hook_runner: Option<&Arc<HookRunner>>,
@@ -1862,6 +1862,7 @@ impl CodingAssistant {
         emitted: &mut usize,
         append_output_schema: bool,
     ) -> anyhow::Result<()> {
+        client.repair_unfinished_tool_calls()?;
         if let Some(runner) = hook_runner {
             let contexts = runner.user_prompt_submit(content).await?;
             client.append_developer_context(contexts);
@@ -2688,13 +2689,14 @@ impl SessionRuntime {
             )
         };
 
+        let repair = self.agent.repair_unfinished_tool_calls();
         let task_started = self.lifecycle.task_started();
         let finished = self
             .lifecycle
             .finish(&mut self.agent, self.hook_runner.as_ref(), outcome)
             .await;
         self.lifecycle.render_complete();
-        self.finish_task_result(finished, task_started)
+        self.finish_task_result(finished, task_started, repair)
     }
 
     /// Build the prompt-attachment validator for this owner.
@@ -2717,8 +2719,12 @@ impl SessionRuntime {
         &mut self,
         finished: anyhow::Result<TurnResult>,
         task_started: bool,
+        repair: anyhow::Result<()>,
     ) -> TaskRunState {
         if let Some(error) = self.writer_failure() {
+            return TaskRunState::Fatal(error);
+        }
+        if let Some(error) = Self::repair_failure(repair) {
             return TaskRunState::Fatal(error);
         }
         match finished {
@@ -2751,6 +2757,7 @@ impl SessionRuntime {
 
     /// Close the active task after the serve loop cancels it.
     async fn finish_interrupted(&mut self) -> TaskRunState {
+        let repair = self.agent.repair_unfinished_tool_calls();
         let task_started = self.lifecycle.task_started();
         let finished = self
             .lifecycle
@@ -2764,6 +2771,9 @@ impl SessionRuntime {
             .await;
         self.lifecycle.render_complete();
         if let Some(error) = self.writer_failure() {
+            return TaskRunState::Fatal(error);
+        }
+        if let Some(error) = Self::repair_failure(repair) {
             return TaskRunState::Fatal(error);
         }
 
@@ -2815,6 +2825,18 @@ impl SessionRuntime {
         self.session_writer
             .as_ref()
             .and_then(|writer| writer.ensure_healthy().err())
+    }
+
+    /// A repair error that must stop the owner.
+    ///
+    /// A closed stdout means the client is gone; the repair was still appended
+    /// to the conversation and persisted, and the transport ends the owner.
+    fn repair_failure(repair: anyhow::Result<()>) -> Option<anyhow::Error> {
+        match repair {
+            Ok(()) => None,
+            Err(error) if CliOutputSink::is_closed_output(&error) => None,
+            Err(error) => Some(error),
+        }
     }
 
     fn begin_task(&mut self, prompt_id: &str) {

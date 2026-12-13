@@ -135,6 +135,8 @@ Between `task_start` and `task_complete`, the owner emits the existing stream-js
 
 `task_start.task_id` and `task_complete.task_id` match for one task and change between tasks. `prompt_accepted.id` correlates the control frame; `task_start` correlates the task. `task_complete` remains the outcome channel for provider, tool, limit, and output-schema failures. A recoverable task failure returns the owner to idle; it does not exit.
 
+An interrupted task, a limit failure, or another failed batch can leave a recorded tool call without its output. Before the task closes and the owner returns to idle, the owner appends one synthetic failed `function_call_output` for each open call. Existing outputs are preserved and no tool is rerun; the output states that the result is unknown and that the tool may have changed files or external state. Each repair is persisted once, so the next provider request and a later resume see a complete exchange.
+
 ## Lifecycle
 
 - `SessionStart` runs once, on the first prompt, with the existing `source`.
