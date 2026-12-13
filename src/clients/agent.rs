@@ -1577,10 +1577,12 @@ impl Agent {
     }
 
     /// Append developer context stating the output-schema requirement for the
-    /// final response. No-op when no schema is attached.
-    pub fn append_output_schema_context(&mut self) {
+    /// final response. Returns the item so the caller can persist its
+    /// prompt-context record at the append point. Empty when no schema is
+    /// attached.
+    pub fn append_output_schema_context(&mut self) -> Vec<ConversationItem> {
         let Some(schema) = &self.output_schema else {
-            return;
+            return Vec::new();
         };
         let schema_json =
             serde_json::to_string_pretty(&schema.raw).unwrap_or_else(|_| schema.raw.to_string());
@@ -1594,7 +1596,7 @@ impl Agent {
         );
         let task_id = self.task_id.to_string();
         self.conversation
-            .append_developer_context(vec![message], Some(&task_id));
+            .append_developer_context(vec![message], Some(&task_id))
     }
 
     /// Enables streaming JSON output with a callback that can stop the run.
@@ -1669,6 +1671,13 @@ impl Agent {
             return Ok(());
         }
         self.observer.stream_item(item)
+    }
+
+    fn stream_item_without_persisting(&self, item: &ConversationItem) -> anyhow::Result<()> {
+        let Some(sink) = self.observer.streaming_sink() else {
+            return Ok(());
+        };
+        sink.emit(&StreamRecord::from_conversation_item(item))
     }
 
     fn stream_item_with_replay(
@@ -1753,34 +1762,8 @@ impl Agent {
     }
 
     /// Emit the stable prompt-context records before hooks append their
-    /// context. The returned count lets the caller emit only hook and
-    /// output-schema context afterward.
-    pub fn emit_stable_prompt_context_records(&mut self) -> anyhow::Result<usize> {
-        let developer_count = self.conversation.leading_developer_count();
-        self.emit_prompt_context_records_range(0, developer_count)?;
-        self.prompt_prefix_stable_developer_count = developer_count;
-        Ok(developer_count)
-    }
-
-    /// Number of leading Developer messages currently in the conversation.
-    pub fn leading_developer_count(&self) -> usize {
-        self.conversation.leading_developer_count()
-    }
-
-    /// Emit prompt-context records after the stable group, for hook and
-    /// output-schema Developer messages appended during task setup.
-    pub fn emit_prompt_context_records_after(&mut self, skip: usize) -> anyhow::Result<()> {
-        self.emit_prompt_context_records_range(skip, usize::MAX)
-    }
-
-    fn emit_prompt_context_records_range(
-        &mut self,
-        skip: usize,
-        take: usize,
-    ) -> anyhow::Result<()> {
-        let timestamp = crate::types::Timestamp::now();
-        let session_id = self.session_id.to_string();
-        let task_id = self.task_id.to_string();
+    /// context.
+    pub fn emit_stable_prompt_context_records(&mut self) -> anyhow::Result<()> {
         let contents: Vec<String> = self
             .conversation
             .history()
@@ -1802,32 +1785,79 @@ impl Agent {
                 } => Some(content.clone()),
                 _ => None,
             })
-            .skip(skip)
-            .take(take)
             .collect();
-        for content in contents {
-            self.observer
-                .persist_record(&SessionRecord::PromptContext {
-                    session_id: session_id.clone(),
-                    task_id: task_id.clone(),
+        let developer_count = contents.len();
+        self.persist_prompt_context_contents(contents)?;
+        self.prompt_prefix_stable_developer_count = developer_count;
+        Ok(())
+    }
+
+    /// Persist developer-context items appended by a hook or the output
+    /// schema. Prompt-context records are audit-only and keep the task that
+    /// appended them.
+    pub fn persist_prompt_context_records(
+        &mut self,
+        items: &[ConversationItem],
+    ) -> anyhow::Result<()> {
+        let contents: Vec<String> = items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::Message {
                     role: Role::Developer,
                     content,
-                    timestamp,
-                })?;
+                    ..
+                } => Some(content.clone()),
+                _ => None,
+            })
+            .collect();
+        self.persist_prompt_context_contents(contents)
+    }
+
+    fn persist_prompt_context_contents(
+        &mut self,
+        contents: impl IntoIterator<Item = String>,
+    ) -> anyhow::Result<()> {
+        let timestamp = crate::types::Timestamp::now();
+        let session_id = self.session_id.to_string();
+        let task_id = self.task_id.to_string();
+        for content in contents {
+            self.persist_record(&SessionRecord::PromptContext {
+                session_id: session_id.clone(),
+                task_id: task_id.clone(),
+                role: Role::Developer,
+                content,
+                timestamp,
+            })?;
         }
         Ok(())
     }
 
-    /// Emit the repair outputs synthesized while restoring history.
+    /// Persist the repair outputs synthesized while restoring history and
+    /// return them for streaming once the task boundary opens.
     ///
     /// A restored conversation can contain a function call whose output the
     /// previous process never persisted. Restoring history closes each such
-    /// call in memory; this appends the same items to the session file so
-    /// later restores read a well-formed history. No-op for a fresh session or
-    /// a restored one whose calls are all matched.
-    pub fn emit_history_repair_records(&mut self) -> anyhow::Result<()> {
-        for item in self.conversation.take_pending_repairs() {
-            self.stream_item(&item)?;
+    /// call in memory. Persist those outputs before any new prompt context so
+    /// the session file's audit order matches live history, then stream them
+    /// after `task_start` so they stay inside the task that continues the
+    /// conversation.
+    pub fn persist_history_repair_records(&mut self) -> anyhow::Result<Vec<ConversationItem>> {
+        let repairs = self.conversation.take_pending_repairs();
+        for item in &repairs {
+            self.persist_record(&SessionRecord::from(StreamRecord::from_conversation_item(
+                item,
+            )))?;
+        }
+        Ok(repairs)
+    }
+
+    /// Stream already-persisted repair outputs without writing them again.
+    pub fn stream_history_repair_records(
+        &self,
+        repairs: &[ConversationItem],
+    ) -> anyhow::Result<()> {
+        for item in repairs {
+            self.stream_item_without_persisting(item)?;
         }
         Ok(())
     }

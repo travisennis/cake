@@ -456,32 +456,6 @@ impl ConversationState {
             .collect()
     }
 
-    /// Number of leading Developer messages in the prompt prefix.
-    pub(super) fn leading_developer_count(&self) -> usize {
-        self.records
-            .items()
-            .iter()
-            .take_while(|item| {
-                matches!(
-                    item,
-                    ConversationItem::Message {
-                        role: Role::System | Role::Developer,
-                        ..
-                    }
-                )
-            })
-            .filter(|item| {
-                matches!(
-                    item,
-                    ConversationItem::Message {
-                        role: Role::Developer,
-                        ..
-                    }
-                )
-            })
-            .count()
-    }
-
     /// Replace the leading prompt messages in place, preserving the checkpoint
     /// boundary because the caller only reuses a prefix with the same length.
     pub(super) fn replace_leading_prompt(

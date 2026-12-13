@@ -59,8 +59,8 @@ use crate::session_telemetry::{
 };
 
 use crate::types::{
-    ContextIdentity, CutOffError, ImagePart, LimitExceededError, Role, SessionRecord,
-    SessionRunConfig, StreamRecord, TaskOutcome, prompt_prefix_hash,
+    ContextIdentity, ConversationItem, CutOffError, ImagePart, LimitExceededError, Role,
+    SessionRecord, SessionRunConfig, StreamRecord, TaskOutcome, prompt_prefix_hash,
 };
 
 use clap::{ArgGroup, Parser, ValueEnum};
@@ -1826,29 +1826,40 @@ impl CodingAssistant {
         session_start_source: &HookSource,
         content: &str,
     ) -> anyhow::Result<()> {
-        let mut emitted =
+        let history_repairs =
             Self::start_session(client, hook_runner, session_start_source, content).await?;
-        Self::prepare_task(client, hook_runner, lifecycle, content, &mut emitted, true).await?;
+        Self::prepare_task(
+            client,
+            hook_runner,
+            lifecycle,
+            content,
+            &history_repairs,
+            true,
+        )
+        .await?;
         Ok(())
     }
 
     /// Run the process-scoped session start once, before the first task.
     ///
-    /// Returns the number of leading Developer messages already emitted as
-    /// prompt-context records so the first per-task preparation can start
-    /// after them.
+    /// Persists the stable prompt context, then any restore repairs, then the
+    /// `SessionStart` hook context. The returned repairs stream after the first
+    /// task's `task_start` so the session file keeps the live order without
+    /// sending conversation items before the task boundary.
     async fn start_session(
         client: &mut Agent,
         hook_runner: Option<&Arc<HookRunner>>,
         session_start_source: &HookSource,
         content: &str,
-    ) -> anyhow::Result<usize> {
-        let stable_developer_count = client.emit_stable_prompt_context_records()?;
+    ) -> anyhow::Result<Vec<ConversationItem>> {
+        client.emit_stable_prompt_context_records()?;
+        let history_repairs = client.persist_history_repair_records()?;
         if let Some(runner) = hook_runner {
             let contexts = runner.session_start(session_start_source, content).await?;
-            client.append_developer_context(contexts);
+            let items = client.append_developer_context(contexts);
+            client.persist_prompt_context_records(&items)?;
         }
-        Ok(stable_developer_count)
+        Ok(history_repairs)
     }
 
     /// Run the per-task setup: unfinished tool-call repair, the prompt-submit
@@ -1859,21 +1870,21 @@ impl CodingAssistant {
         hook_runner: Option<&Arc<HookRunner>>,
         lifecycle: &mut InvocationLifecycle,
         content: &str,
-        emitted: &mut usize,
+        history_repairs: &[ConversationItem],
         append_output_schema: bool,
     ) -> anyhow::Result<()> {
         client.repair_unfinished_tool_calls()?;
         if let Some(runner) = hook_runner {
             let contexts = runner.user_prompt_submit(content).await?;
-            client.append_developer_context(contexts);
+            let items = client.append_developer_context(contexts);
+            client.persist_prompt_context_records(&items)?;
         }
         if append_output_schema {
-            client.append_output_schema_context();
+            let items = client.append_output_schema_context();
+            client.persist_prompt_context_records(&items)?;
         }
-        client.emit_prompt_context_records_after(*emitted)?;
-        *emitted = client.leading_developer_count();
         lifecycle.start_task(client)?;
-        client.emit_history_repair_records()?;
+        client.stream_history_repair_records(history_repairs)?;
         Ok(())
     }
 
@@ -2588,7 +2599,6 @@ struct SessionRuntime {
     task_started_at: Instant,
     session_started: bool,
     session_ended: bool,
-    prompt_context_emitted: usize,
     follow_ups_allowed: bool,
     profile: Option<String>,
     provider_identity: Option<crate::types::ProviderIdentity>,
@@ -2867,8 +2877,8 @@ impl SessionRuntime {
 
     async fn start_and_prepare(&mut self, content: &str) -> anyhow::Result<()> {
         let first_task = !self.session_started;
-        if first_task {
-            self.prompt_context_emitted = CodingAssistant::start_session(
+        let history_repairs = if first_task {
+            let repairs = CodingAssistant::start_session(
                 &mut self.agent,
                 self.hook_runner.as_ref(),
                 &self.session_start_source,
@@ -2876,13 +2886,16 @@ impl SessionRuntime {
             )
             .await?;
             self.session_started = true;
-        }
+            repairs
+        } else {
+            Vec::new()
+        };
         CodingAssistant::prepare_task(
             &mut self.agent,
             self.hook_runner.as_ref(),
             &mut self.lifecycle,
             content,
-            &mut self.prompt_context_emitted,
+            &history_repairs,
             first_task,
         )
         .await?;
@@ -3535,7 +3548,6 @@ impl CodingAssistant {
             task_started_at: Instant::now(),
             session_started: false,
             session_ended: false,
-            prompt_context_emitted: 0,
             follow_ups_allowed,
             profile: self.profile.clone(),
             provider_identity: effective_provider_identity,
