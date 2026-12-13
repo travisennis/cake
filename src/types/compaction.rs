@@ -235,6 +235,10 @@ pub enum PinReason {
     /// Observed skill instructions the exchange must keep verbatim.
     SkillInstructions { name: String, path: PathBuf },
     /// An image result not yet included in an accepted main request.
+    ///
+    /// Legacy checkpoints use this pin. New checkpoints carry
+    /// [`RetainedRecord::unconsumed_images`] so image consumption cannot clear
+    /// an independent user-input pin.
     UnconsumedImage,
 }
 
@@ -269,6 +273,12 @@ pub struct RetainedRecord {
     /// Why selection may not retire this record or its exchange.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<PinReason>,
+    /// Whether any image on this record has not reached an accepted main request.
+    ///
+    /// This is independent of `pin`, so an image-bearing user prompt can keep
+    /// its `UserInput` pin after the image is delivered.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unconsumed_images: bool,
     /// The task that owned the retained content, when it is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_task: Option<String>,
@@ -280,7 +290,20 @@ pub struct RetainedRecord {
     pub skill_read: Option<SkillRead>,
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires a reference"
+)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 impl RetainedRecord {
+    /// Whether selection must keep this record and its complete exchange.
+    pub const fn is_pinned(&self) -> bool {
+        self.pin.is_some() || self.unconsumed_images
+    }
+
     /// Convert the retained payload back into its provider-neutral item.
     pub fn to_conversation_item(&self) -> ConversationItem {
         match &self.record {
@@ -327,7 +350,25 @@ impl RetainedRecord {
             self.output_data().is_some() || self.skill_read.is_none(),
             "Compaction checkpoint skill_read is only valid on a retained function call output"
         );
-        self.validate_pin()
+        self.validate_pin()?;
+        self.validate_image_state()
+    }
+
+    fn validate_image_state(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.unconsumed_images || self.carries_images(),
+            "Compaction checkpoint unconsumed_images is only valid on a retained message or \
+             function call output carrying images"
+        );
+        Ok(())
+    }
+
+    fn carries_images(&self) -> bool {
+        self.message_data()
+            .is_some_and(|data| !data.images.is_empty())
+            || self
+                .output_data()
+                .is_some_and(|data| !data.images.is_empty())
     }
 
     fn validate_pin(&self) -> anyhow::Result<()> {
@@ -404,14 +445,8 @@ impl RetainedRecord {
     }
 
     fn validate_unconsumed_image_pin(&self) -> anyhow::Result<()> {
-        let carries_images = self
-            .message_data()
-            .is_some_and(|data| !data.images.is_empty())
-            || self
-                .output_data()
-                .is_some_and(|data| !data.images.is_empty());
         anyhow::ensure!(
-            carries_images,
+            self.carries_images(),
             "Compaction checkpoint unconsumed_image pin is only valid on a retained message or \
              function call output carrying images"
         );
@@ -998,6 +1033,7 @@ pub fn historical_summary_record(checkpoint: &CompactionData) -> RetainedRecord 
             images: Vec::new(),
         }),
         pin: None,
+        unconsumed_images: false,
         source_task: Some(checkpoint.task_id.clone()),
         origin: Some(MessageOrigin::Synthetic),
         skill_read: None,

@@ -274,7 +274,6 @@ struct ActiveCheckpoint {
 #[derive(Debug)]
 struct RetainedRecordState {
     projection: Option<ToolOutputProjection>,
-    image_consumption: ImageConsumption,
 }
 
 impl ActiveCheckpoint {
@@ -331,10 +330,7 @@ impl ActiveCheckpoint {
                     | RetainedConversationRecord::Reasoning(_)
                     | RetainedConversationRecord::FunctionCall(_) => None,
                 };
-                RetainedRecordState {
-                    projection,
-                    image_consumption: retained_image_consumption(record),
-                }
+                RetainedRecordState { projection }
             })
             .collect();
         Ok(Self {
@@ -362,8 +358,8 @@ impl ActiveCheckpoint {
 
     fn retained_source(&self, index: usize) -> Option<(RetainedRecord, ImageConsumption)> {
         let record = self.checkpoint.retained.get(index)?;
-        let state = self.retained.get(index)?;
-        Some((record.clone(), state.image_consumption))
+        self.retained.get(index)?;
+        Some((record.clone(), retained_image_consumption(record)))
     }
 
     fn projection(&self, index: usize) -> Option<&ToolOutputProjection> {
@@ -373,19 +369,17 @@ impl ActiveCheckpoint {
     }
 
     fn mark_image_consumed(&mut self, index: usize) {
-        if let Some(state) = self.retained.get_mut(index) {
-            state.image_consumption = ImageConsumption::Consumed;
-        }
-        if let Some(record) = self.checkpoint.retained.get_mut(index)
-            && record.pin == Some(PinReason::UnconsumedImage)
-        {
-            record.pin = None;
+        if let Some(record) = self.checkpoint.retained.get_mut(index) {
+            record.unconsumed_images = false;
+            if record.pin == Some(PinReason::UnconsumedImage) {
+                record.pin = None;
+            }
         }
     }
 
     fn drop_images(&mut self) -> usize {
         let mut dropped = 0;
-        for (record, state) in self.checkpoint.retained.iter_mut().zip(&mut self.retained) {
+        for record in &mut self.checkpoint.retained {
             let images = match &mut record.record {
                 RetainedConversationRecord::Message(data) => &mut data.images,
                 RetainedConversationRecord::FunctionCallOutput(data) => &mut data.images,
@@ -397,7 +391,7 @@ impl ActiveCheckpoint {
             }
             dropped += images.len();
             images.clear();
-            state.image_consumption = ImageConsumption::Consumed;
+            record.unconsumed_images = false;
             if record.pin == Some(PinReason::UnconsumedImage) {
                 record.pin = None;
             }
@@ -1211,6 +1205,7 @@ fn retained_record_from_source(
     RetainedRecord {
         record,
         pin: None,
+        unconsumed_images: false,
         source_task: provenance.source_task.clone(),
         origin: provenance.origin,
         skill_read: provenance.skill_read.clone(),
@@ -1236,7 +1231,7 @@ const fn retained_role(record: &RetainedRecord) -> Option<Role> {
 }
 
 fn retained_image_consumption(record: &RetainedRecord) -> ImageConsumption {
-    if record.pin == Some(PinReason::UnconsumedImage) {
+    if record.unconsumed_images || record.pin == Some(PinReason::UnconsumedImage) {
         ImageConsumption::Unconsumed
     } else {
         ImageConsumption::Consumed

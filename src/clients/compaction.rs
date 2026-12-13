@@ -521,7 +521,7 @@ impl Exchange {
     fn contains_pin(&self, source: &[RetainedRecord]) -> bool {
         source[self.range.clone()]
             .iter()
-            .any(|record| record.pin.is_some())
+            .any(RetainedRecord::is_pinned)
     }
 }
 
@@ -681,7 +681,7 @@ fn pin_current_user_input(
 fn pin_skill_read(record: &mut RetainedRecord, current_task_id: &str) {
     if record.skill_read.is_some()
         && record.source_task.as_deref() == Some(current_task_id)
-        && record.pin.is_none()
+        && (record.pin.is_none() || record.pin == Some(PinReason::UnconsumedImage))
         && let Some(SkillRead { name, path }) = record.skill_read.clone()
     {
         record.pin = Some(PinReason::SkillInstructions { name, path });
@@ -691,8 +691,9 @@ fn pin_skill_read(record: &mut RetainedRecord, current_task_id: &str) {
 /// Normalize exact pins and image evidence for one projection.
 ///
 /// Prior-task invocation and skill pins stop applying. The current invocation's
-/// explicit pins are re-applied by source index, and image evidence either adds
-/// a conservative pin or clears one the accepted request satisfied.
+/// explicit pins are re-applied by source index. Image evidence independently
+/// sets or clears the record's unconsumed-images flag, so it cannot replace an
+/// identity pin.
 pub(super) fn normalize_source_pins(
     records: &mut [RetainedRecord],
     current_task_id: &str,
@@ -813,25 +814,24 @@ fn apply_image_consumption(
     index: usize,
     consumption: ImageConsumption,
 ) -> anyhow::Result<()> {
-    let images = record_images(record);
+    let has_images = !record_images(record).is_empty();
     anyhow::ensure!(
-        !images.is_empty() || record.pin != Some(PinReason::UnconsumedImage),
-        "compaction source index {index} has an unconsumed-image pin but carries no images"
+        has_images || (!record.unconsumed_images && record.pin != Some(PinReason::UnconsumedImage)),
+        "compaction source index {index} has unconsumed-image evidence but carries no images"
     );
-    match consumption {
-        ImageConsumption::Consumed => {
-            if record.pin == Some(PinReason::UnconsumedImage) {
-                record.pin = None;
-            }
-        },
+    if record.pin == Some(PinReason::UnconsumedImage) {
+        record.pin = None;
+    }
+    record.unconsumed_images = match consumption {
+        ImageConsumption::Consumed => false,
         ImageConsumption::Unconsumed | ImageConsumption::Unknown => {
             anyhow::ensure!(
-                !images.is_empty(),
+                has_images,
                 "compaction source index {index} has image-consumption evidence but no images"
             );
-            record.pin = Some(PinReason::UnconsumedImage);
+            true
         },
-    }
+    };
     Ok(())
 }
 
@@ -1219,9 +1219,9 @@ fn retained_excluding(
 /// Mark every source record that image planning must treat as pinned.
 ///
 /// A checkpoint can never retire a pinned exchange, so every image in one is
-/// pinned. A record's own pin also protects it.
+/// pinned. A record's own pin or unconsumed images also protect it.
 fn pinned_source_records(source: &[RetainedRecord], exchanges: &[Exchange]) -> Vec<bool> {
-    let mut pinned: Vec<bool> = source.iter().map(|record| record.pin.is_some()).collect();
+    let mut pinned: Vec<bool> = source.iter().map(RetainedRecord::is_pinned).collect();
     for exchange in exchanges {
         if exchange.contains_pin(source) {
             for index in exchange.range.clone() {
