@@ -38,7 +38,7 @@ use crate::session_telemetry::{
     SessionTelemetrySettings, SessionTelemetryWriter, SharedSessionTelemetryWriter,
 };
 use crate::types::{
-    ApiAttemptTerminalClass, ConversationItem, MessageAbortedData, PromptPrefixData,
+    ApiAttemptTerminalClass, ConversationItem, ImagePart, MessageAbortedData, PromptPrefixData,
     PromptPrefixDecision, ReplaySafety, ReportedUsage, Role, SessionRecord, StreamRecord,
     TaskCompleteData, TaskOutcome, TaskStartData, TurnUsageData, TurnUsagePurpose, Usage,
     UsagePresence, prompt_prefix_hash,
@@ -1486,6 +1486,25 @@ impl Agent {
             .iter()
             .map(ConversationItem::image_count)
             .sum()
+    }
+
+    /// The image sequence in the next normal request's projected history.
+    ///
+    /// Serve attachment admission combines this with the prompts already
+    /// queued so a new prompt sees the same source order the request planner
+    /// will. The returned parts are cloned because admission runs before the
+    /// task future borrows the conversation.
+    pub(crate) fn request_image_parts(&self) -> Vec<ImagePart> {
+        self.conversation
+            .request_context(self.tool_projection_available(TurnMode::Normal))
+            .iter()
+            .flat_map(|item| match item {
+                ConversationItem::Message { images, .. }
+                | ConversationItem::FunctionCallOutput { images, .. } => images.as_slice(),
+                ConversationItem::FunctionCall { .. } | ConversationItem::Reasoning { .. } => &[],
+            })
+            .cloned()
+            .collect()
     }
 
     /// Set the skill locations for path-watching `SkillActivated` records.

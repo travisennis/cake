@@ -234,6 +234,8 @@ impl ServeLoop {
         runtime: &mut SessionRuntime,
         prompt: QueuedPrompt,
     ) -> anyhow::Result<bool> {
+        let mut base_images = runtime.request_image_parts();
+        base_images.extend(prompt.images.iter().cloned());
         let prompt_id = prompt.id.clone();
         let validator = Arc::clone(&self.images);
         let wait = wait_active(
@@ -241,6 +243,7 @@ impl ServeLoop {
             &prompt_id,
             prompt.content,
             prompt.images,
+            &base_images,
             ActiveInputs {
                 inbound: &mut self.inbound,
                 signals: &mut self.signals,
@@ -450,7 +453,7 @@ impl ServeLoop {
         line: &str,
     ) -> anyhow::Result<bool> {
         match parse_frame(line) {
-            Ok(ClientFrame::Prompt(prompt)) => self.accept_idle_prompt(prompt),
+            Ok(ClientFrame::Prompt(prompt)) => self.accept_idle_prompt(runtime, prompt),
             Ok(ClientFrame::Interrupt { .. }) => Ok(true),
             Ok(ClientFrame::Shutdown) => {
                 drop(self.cancel_queue("shutdown"));
@@ -461,11 +464,17 @@ impl ServeLoop {
         }
     }
 
-    fn accept_idle_prompt(&mut self, prompt: PromptInput) -> anyhow::Result<bool> {
+    fn accept_idle_prompt(
+        &mut self,
+        runtime: &SessionRuntime,
+        prompt: PromptInput,
+    ) -> anyhow::Result<bool> {
         if self.outstanding.contains(&prompt.id) {
             return Self::reject_duplicate(prompt.id);
         }
-        let images = match self.images.validate(&prompt.images) {
+        let base_images = runtime.request_image_parts();
+        let prior: Vec<&ImagePart> = base_images.iter().collect();
+        let images = match self.images.validate(&prompt.images, &prior) {
             Ok(images) => images,
             Err(message) => {
                 return emit(&serve_error(
@@ -696,6 +705,7 @@ async fn wait_active(
     prompt_id: &str,
     content: String,
     images: Vec<ImagePart>,
+    base_images: &[ImagePart],
     inputs: ActiveInputs<'_>,
 ) -> anyhow::Result<ActiveWait> {
     let ActiveInputs {
@@ -714,7 +724,13 @@ async fn wait_active(
             frame = inbound.recv() => {
                 match frame.unwrap_or(Inbound::Eof) {
                     Inbound::Line(line) => {
-                        if let Some(event) = active_line(&line, queue, outstanding, image_validator)? {
+                        if let Some(event) = active_line(
+                            &line,
+                            queue,
+                            outstanding,
+                            image_validator,
+                            base_images,
+                        )? {
                             return Ok(event);
                         }
                     }
@@ -743,10 +759,11 @@ fn active_line(
     queue: &mut PromptQueue,
     outstanding: &mut HashSet<String>,
     image_validator: &PromptImageValidator,
+    base_images: &[ImagePart],
 ) -> anyhow::Result<Option<ActiveWait>> {
     match parse_frame(line) {
         Ok(ClientFrame::Prompt(prompt)) => {
-            if !queue_prompt(prompt, queue, outstanding, image_validator)? {
+            if !queue_prompt(prompt, queue, outstanding, image_validator, base_images)? {
                 return Ok(Some(ActiveWait::TransportClosed));
             }
             Ok(None)
@@ -773,6 +790,7 @@ fn queue_prompt(
     queue: &mut PromptQueue,
     outstanding: &mut HashSet<String>,
     image_validator: &PromptImageValidator,
+    base_images: &[ImagePart],
 ) -> anyhow::Result<bool> {
     if outstanding.contains(&prompt.id) {
         return emit(&serve_error(
@@ -783,7 +801,11 @@ fn queue_prompt(
             None,
         ));
     }
-    let images = match image_validator.validate(&prompt.images) {
+    let mut prior: Vec<&ImagePart> = base_images.iter().collect();
+    for queued in &queue.prompts {
+        prior.extend(queued.images.iter());
+    }
+    let images = match image_validator.validate(&prompt.images, &prior) {
         Ok(images) => images,
         Err(message) => {
             return emit(&serve_error(

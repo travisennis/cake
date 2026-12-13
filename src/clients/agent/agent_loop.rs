@@ -15,7 +15,7 @@ use crate::clients::agent_runner::AttemptState;
 use crate::clients::agent_state::{RecordProvenance, accumulate_usage};
 use crate::clients::backend::FinalOutputConstraint;
 use crate::clients::compaction::{FixedRequest, MeasuredInput, fixed_request_tokens};
-use crate::clients::image_budget::prune_request_with_plan;
+use crate::clients::image_budget::{ImagePlanEntry, prune_request_with_plan};
 use crate::clients::provider_edge::TurnRequest;
 use crate::clients::provider_stream::ProviderStreamSink;
 use crate::clients::retry::{RequestOverrides, RetryReason, RetryStatus, context_failure_code};
@@ -186,12 +186,14 @@ impl Agent {
         images: Vec<ImagePart>,
     ) -> anyhow::Result<String> {
         self.scoped_agents_loaded.clear();
+        let prompt_image_count = images.len();
         let invocation_start = self.conversation.history().len();
         let task_id = self.task_id.to_string();
         let user_item = self
             .conversation
             .push_user_message(content, Some(&task_id), images);
         self.stream_item(&user_item)?;
+        let mut prompt_images_to_check = Some(prompt_image_count);
         let mut compaction = super::compaction::InvocationCompactionState::new(
             invocation_start,
             invocation_start,
@@ -207,6 +209,8 @@ impl Agent {
 
             self.maybe_compact_before_request(state.turn_mode(), &mut compaction)
                 .await?;
+
+            self.ensure_prompt_images_once(&mut prompt_images_to_check)?;
 
             let provider_turn_start = self.conversation.history().len();
             let (turn, verdict) = self
@@ -236,6 +240,48 @@ impl Agent {
                 return Ok(document);
             }
         }
+    }
+
+    /// Fail before the first request when an accepted prompt image cannot be
+    /// delivered by the normal request projection.
+    ///
+    /// Admission plans the projected history at acceptance time. Queued work,
+    /// tool images from earlier tasks, or an active checkpoint can still consume
+    /// the budget before this task starts, so re-plan the exact trailing prompt
+    /// slots here. The task closes with an error `task_complete` rather than
+    /// sending a request that silently replaces the attachment with an omission
+    /// marker.
+    fn ensure_prompt_images_once(&self, pending: &mut Option<usize>) -> anyhow::Result<()> {
+        pending
+            .take()
+            .map_or(Ok(()), |count| self.ensure_prompt_images_emitted(count))
+    }
+
+    fn ensure_prompt_images_emitted(&self, count: usize) -> anyhow::Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let history = self
+            .conversation
+            .request_context(self.tool_projection_available(TurnMode::Normal));
+        let request = prune_request_with_plan(history, &self.image_policy)?;
+        let total = request.plan.entries.len();
+        anyhow::ensure!(
+            total >= count,
+            "prompt image plan has {total} slots for {count} attached images"
+        );
+        let start = total - count;
+        for (offset, entry) in request.plan.entries.iter().enumerate().skip(start) {
+            if let ImagePlanEntry::Omit { reason, .. } = entry {
+                let record = &request.plan.report.images[offset];
+                anyhow::bail!(
+                    "prompt image {} ({}) cannot be delivered: it would be omitted from the request ({reason}) because the conversation's image budget is full; compact the session or retry with fewer images",
+                    offset - start + 1,
+                    record.media_type
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Send one prebuilt request body for exact request reuse.

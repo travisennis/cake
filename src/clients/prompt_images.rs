@@ -101,10 +101,17 @@ impl PromptImageValidator {
 
     /// Resolve and validate every image reference for one prompt.
     ///
-    /// Returns the inline images that will join the user message, or a
-    /// human-readable reason the prompt must be rejected. The prompt is never
-    /// accepted with some of its images silently dropped.
-    pub(crate) fn validate(&self, sources: &[PromptImageSource]) -> Result<Vec<ImagePart>, String> {
+    /// `prior` is the image sequence in the projected request before this
+    /// prompt: retained history for an idle prompt, plus earlier queued
+    /// prompts while a task is active. Returns the inline images that will
+    /// join the user message, or a human-readable reason the prompt must be
+    /// rejected. The prompt is never accepted with some of its images silently
+    /// dropped.
+    pub(crate) fn validate(
+        &self,
+        sources: &[PromptImageSource],
+        prior: &[&ImagePart],
+    ) -> Result<Vec<ImagePart>, String> {
         if sources.is_empty() {
             return Ok(Vec::new());
         }
@@ -141,7 +148,7 @@ impl PromptImageValidator {
             });
         }
 
-        self.check_budget(&images)?;
+        self.check_budget(prior, &images)?;
         Ok(images)
     }
 
@@ -262,9 +269,11 @@ impl PromptImageValidator {
         Ok(())
     }
 
-    fn check_budget(&self, images: &[ImagePart]) -> Result<(), String> {
-        let slots: Vec<ImageSlot<'_>> = images
+    fn check_budget(&self, prior: &[&ImagePart], images: &[ImagePart]) -> Result<(), String> {
+        let slots: Vec<ImageSlot<'_>> = prior
             .iter()
+            .copied()
+            .chain(images.iter())
             .enumerate()
             .map(|(index, image)| ImageSlot {
                 ordinal: index + 1,
@@ -278,11 +287,11 @@ impl PromptImageValidator {
             .collect();
         let plan = plan_admitted_images(&slots, &self.policy)
             .map_err(|error| format!("prompt image budget validation failed: {error}"))?;
-        for (index, entry) in plan.entries.iter().enumerate() {
+        for (index, entry) in plan.entries.iter().skip(prior.len()).enumerate() {
             if let ImagePlanEntry::Omit { reason, .. } = entry {
-                let record = &plan.report.images[index];
+                let record = &plan.report.images[prior.len() + index];
                 return Err(format!(
-                    "prompt image {} ({}) would be omitted from the request ({reason}); reduce its size or send fewer images",
+                    "prompt image {} ({}) would be omitted from the request ({reason}) after retained history and queued prompts; reduce its size, compact the session, or send fewer images",
                     index + 1,
                     record.media_type
                 ));

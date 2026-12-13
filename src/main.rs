@@ -2715,6 +2715,11 @@ impl SessionRuntime {
             .prompt_image_validator(self.data_dir.session_blob_store(self.session.id))
     }
 
+    /// The image sequence in this owner's next normal request projection.
+    pub(crate) fn request_image_parts(&self) -> Vec<crate::types::ImagePart> {
+        self.agent.request_image_parts()
+    }
+
     fn invocation_outcome(
         result: anyhow::Result<TurnResult>,
         duration_ms: u64,
