@@ -441,6 +441,7 @@ impl Agent {
             image_consumption: &source.image_consumption,
             current_task_id: invocation.task_id.clone(),
             fixed: self.fixed_request_surface(turn_mode),
+            surface: self.request_surface(turn_mode),
             context_window: self.context_window(),
             measured: self.last_measurement().cloned(),
             supports_images: self.config.model_config.supports_images,

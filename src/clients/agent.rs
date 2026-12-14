@@ -16,7 +16,9 @@ use crate::clients::agent_observer::{AgentObserver, HealthCallback};
 use crate::clients::agent_runner::AgentRunner;
 use crate::clients::agent_state::{ConversationState, SourceRef, accumulate_usage};
 use crate::clients::backend::{Backend, ToolChoice};
-use crate::clients::compaction::{FixedRequest, MeasuredInput, fixed_request_tokens};
+use crate::clients::compaction::{
+    FixedRequest, MeasuredInput, MeasuredSurface, fixed_request_tokens,
+};
 use crate::clients::mcp::{LazyMcpRuntime, McpClient, McpServer, McpTool, McpToolState};
 use crate::clients::tool_output::{READ_TOOL_OUTPUT_NAME, ToolOutputStore};
 use crate::clients::tools::{
@@ -1291,20 +1293,32 @@ impl Agent {
     /// Drop the request measurement when the next task cannot reuse it.
     ///
     /// Between serve tasks the history only appends, so a measurement remains
-    /// the right anchor while its model and fixed request surface still match
-    /// and every covered item is still projected. Checkpoint activation
-    /// clears the measurement directly because it replaces the projection.
+    /// the right anchor while its effective request surface still matches and
+    /// every covered item is still projected. Checkpoint activation clears the
+    /// measurement directly because it replaces the projection.
     fn retain_compatible_measurement(&mut self) {
         let Some(measured) = self.last_measurement.as_ref() else {
             return;
         };
         let covered_item_count = measured.covered_item_count;
-        let fixed_tokens = measured.fixed_tokens;
-        let compatible = measured.model == self.config.model_config.model
-            && covered_item_count <= self.conversation.history().len();
-        let surface_matches = fixed_tokens == self.fixed_tokens_for_turn(TurnMode::Normal);
-        if !compatible || !surface_matches {
+        let surface = measured.surface.clone();
+        let compatible = covered_item_count <= self.conversation.history().len()
+            && surface == self.request_surface(TurnMode::Normal);
+        if !compatible {
             self.last_measurement = None;
+        }
+    }
+
+    /// The effective request surface for a turn mode.
+    ///
+    /// The fixed token estimate cannot stand in for this identity because two
+    /// different tool definitions can produce the same estimate.
+    fn request_surface(&self, turn_mode: TurnMode) -> MeasuredSurface {
+        MeasuredSurface {
+            model: self.config.model_config.model.clone(),
+            tool_registry_revision: self.tools.revision(),
+            tools_disabled: turn_mode.tools_disabled(),
+            schema_attached: self.native_constraint_attached(turn_mode),
         }
     }
 
@@ -1315,8 +1329,7 @@ impl Agent {
     fn fixed_tokens_for_turn(&mut self, turn_mode: TurnMode) -> u64 {
         let tools_disabled = turn_mode.tools_disabled();
         let registry_revision = self.tools.revision();
-        let schema_attached =
-            tools_disabled && self.native_constraint.is_enabled() && self.output_schema.is_some();
+        let schema_attached = self.native_constraint_attached(turn_mode);
         let cached = match self.fixed_tokens {
             Some(cache)
                 if cache.registry_revision == registry_revision

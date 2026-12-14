@@ -80,6 +80,24 @@ pub const SUMMARY_RESERVATION_BYTES: usize = 256 * 1024;
 /// The minimum reduction: `ceil(source / 10)`.
 pub const MIN_REDUCTION_DIVISOR: u64 = 10;
 
+/// The effective request surface a measurement describes.
+///
+/// The fixed token estimate is not an identity: two different tool definitions
+/// can serialize to the same estimate. A measurement may anchor a later
+/// request only while every field here still matches, including after an MCP
+/// refresh that changes the registry without changing the estimate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeasuredSurface {
+    /// The model whose provider measured the request.
+    pub model: String,
+    /// Monotonic revision of the model-facing tool definitions.
+    pub tool_registry_revision: u64,
+    /// Whether the request omitted tools entirely.
+    pub tools_disabled: bool,
+    /// Whether the request attached the native output-schema document.
+    pub schema_attached: bool,
+}
+
 /// A complete main-request measurement the estimator may anchor on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeasuredInput {
@@ -87,8 +105,8 @@ pub struct MeasuredInput {
     pub input_tokens: u64,
     /// Number of projected items that measurement covered.
     pub covered_item_count: usize,
-    /// The model the measurement belongs to.
-    pub model: String,
+    /// The request surface the measurement belongs to.
+    pub surface: MeasuredSurface,
     /// Fixed request tokens (tool schemas and output schema) for that request.
     pub fixed_tokens: u64,
     /// Whether the provider reported every required counter.
@@ -150,6 +168,8 @@ pub struct PreparationInput<'a> {
     /// The task that owns this invocation.
     pub current_task_id: String,
     pub fixed: FixedRequest<'a>,
+    /// The effective request surface the coming request will carry.
+    pub surface: MeasuredSurface,
     pub context_window: Option<u32>,
     /// The newest complete main-request usage. Activation of a checkpoint
     /// clears stale usage, so a later measurement already describes the new
@@ -1157,7 +1177,7 @@ fn measured_basis_is_valid(
 ) -> bool {
     measured.input_tokens > 0
         && measured.presence == UsagePresence::Complete
-        && measured.model == input.model.model
+        && measured.surface == input.surface
         && measured.fixed_tokens == fixed_tokens
         && measured.covered_item_count >= input.prompt_prefix_len
         && measured.covered_item_count <= item_count

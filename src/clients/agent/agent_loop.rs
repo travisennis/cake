@@ -12,7 +12,7 @@ use crate::clients::agent::{Agent, RequestCapture, TurnResult, record_turn_usage
 use crate::clients::agent_runner::AttemptState;
 use crate::clients::agent_state::{RecordProvenance, accumulate_usage};
 use crate::clients::backend::FinalOutputConstraint;
-use crate::clients::compaction::MeasuredInput;
+use crate::clients::compaction::{MeasuredInput, MeasuredSurface};
 use crate::clients::image_budget::{ImagePlanEntry, plan_prompt_images, prune_request_with_plan};
 use crate::clients::provider_edge::TurnRequest;
 use crate::clients::provider_stream::ProviderStreamSink;
@@ -1146,7 +1146,7 @@ impl Agent {
         }
     }
 
-    const fn native_constraint_attached(&self, turn_mode: TurnMode) -> bool {
+    pub(super) const fn native_constraint_attached(&self, turn_mode: TurnMode) -> bool {
         turn_mode.tools_disabled()
             && self.native_constraint.is_enabled()
             && self.output_schema.is_some()
@@ -1280,6 +1280,7 @@ impl Agent {
         state: &mut AttemptState,
     ) -> anyhow::Result<TurnResult> {
         let request_fixed_tokens = self.fixed_tokens_for_turn(turn_mode);
+        let request_surface = self.request_surface(turn_mode);
         let tool_definitions = tool_definitions_for_turn(&self.tools, turn_mode);
         let native_constraint_attached = self.native_constraint_attached(turn_mode);
         let constraint = final_output_constraint_for_turn(
@@ -1346,7 +1347,12 @@ impl Agent {
                     .map(|sink| sink as &mut dyn ProviderStreamSink),
             )
             .await?;
-        self.record_request_measurement(turn.usage.as_ref(), history.len(), request_fixed_tokens);
+        self.record_request_measurement(
+            turn.usage.as_ref(),
+            history.len(),
+            request_surface,
+            request_fixed_tokens,
+        );
         turn.consumed_sources = consumed_sources;
         Ok(turn)
     }
@@ -1355,6 +1361,7 @@ impl Agent {
         &mut self,
         usage: Option<&crate::types::ReportedUsage>,
         covered_item_count: usize,
+        surface: MeasuredSurface,
         fixed_tokens: u64,
     ) {
         let Some(usage) = usage else {
@@ -1367,7 +1374,7 @@ impl Agent {
         self.last_measurement = Some(MeasuredInput {
             input_tokens: usage.usage.input_tokens,
             covered_item_count,
-            model: self.config.model_config.model.clone(),
+            surface,
             fixed_tokens,
             presence: usage.presence,
         });
