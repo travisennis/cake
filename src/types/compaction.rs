@@ -688,6 +688,11 @@ fn validate_retained_message(retained: &RetainedRecord) -> anyhow::Result<()> {
          developer, or assistant",
         message.role.as_str()
     );
+    anyhow::ensure!(
+        !message.undelivered,
+        "Compaction checkpoint retained a message marked undelivered; audit-only prompts \
+         cannot enter retained history"
+    );
     Ok(())
 }
 
