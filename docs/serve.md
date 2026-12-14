@@ -144,7 +144,7 @@ An interrupted task, a limit failure, or another failed batch can leave a record
 - `SessionStart` runs once, on the first prompt, with the existing `source`.
 - `UserPromptSubmit` and `Stop` run for every task. The `Stop` follow-up cap of one turn per task still applies.
 - `SessionEnd` runs once at process exit after the last `task_complete` and queue cancellation. Its reason is `success` for `shutdown` or EOF, `interrupted` for SIGINT or SIGTERM, and `error` for a fatal failure. The `SessionStart` and `SessionEnd` payloads carry the first and last task IDs respectively; treat them as process-scoped events, not task boundaries. A process that never started a task does not run `SessionStart` or `SessionEnd`.
-- Task IDs, hook payload task IDs, telemetry invocation IDs, task counters, permission denials, and request captures reset per task. History, activated skills, MCP connections, the prompt prefix, and the last context measurement are session-scoped and persist across tasks.
+- Task IDs, hook payload task IDs, telemetry invocation IDs, task counters, permission denials, and request captures reset per task. History, activated skills, MCP connections, the prompt prefix, and the last context measurement are session-scoped and persist across tasks. A measurement survives the task boundary only while its model and fixed request surface still match and every covered item is still projected; checkpoint activation or an incompatible change discards it.
 - Tools and MCP connections are built once per owner. A configured server performs one handshake for the process, not one per task.
 - Hooks are loaded once. A changed hook file requires a restart.
 

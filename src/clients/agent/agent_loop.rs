@@ -8,13 +8,11 @@ use crate::clients::agent::invocation::{
     CorrectionOutcome, InvocationState, TurnMode, TurnRecovery,
 };
 use crate::clients::agent::stream::MessageDeltaSink;
-use crate::clients::agent::{
-    Agent, FixedTokensCache, RequestCapture, TurnResult, record_turn_usage,
-};
+use crate::clients::agent::{Agent, RequestCapture, TurnResult, record_turn_usage};
 use crate::clients::agent_runner::AttemptState;
 use crate::clients::agent_state::{RecordProvenance, accumulate_usage};
 use crate::clients::backend::FinalOutputConstraint;
-use crate::clients::compaction::{FixedRequest, MeasuredInput, fixed_request_tokens};
+use crate::clients::compaction::MeasuredInput;
 use crate::clients::image_budget::{ImagePlanEntry, prune_request_with_plan};
 use crate::clients::provider_edge::TurnRequest;
 use crate::clients::provider_stream::ProviderStreamSink;
@@ -1254,39 +1252,13 @@ impl Agent {
         turn_mode: TurnMode,
         state: &mut AttemptState,
     ) -> anyhow::Result<TurnResult> {
+        let request_fixed_tokens = self.fixed_tokens_for_turn(turn_mode);
         let tool_definitions = tool_definitions_for_turn(&self.tools, turn_mode);
         let native_constraint_attached = self.native_constraint_attached(turn_mode);
         let constraint = final_output_constraint_for_turn(
             self.output_schema.as_deref(),
             native_constraint_attached,
         );
-        let fixed_output_schema = native_constraint_attached
-            .then(|| self.output_schema.as_deref().map(|schema| &schema.raw))
-            .flatten();
-        let registry_revision = self.tools.revision();
-        let tools_disabled = turn_mode.tools_disabled();
-        let request_fixed_tokens = match self.fixed_tokens {
-            Some(cache)
-                if cache.registry_revision == registry_revision
-                    && cache.tools_disabled == tools_disabled
-                    && cache.schema_attached == native_constraint_attached =>
-            {
-                cache.tokens
-            },
-            _ => {
-                let tokens = fixed_request_tokens(&FixedRequest {
-                    tool_schemas: tool_definitions,
-                    output_schema: fixed_output_schema,
-                });
-                self.fixed_tokens = Some(FixedTokensCache {
-                    registry_revision,
-                    tools_disabled,
-                    schema_attached: native_constraint_attached,
-                    tokens,
-                });
-                tokens
-            },
-        };
         let mut message_deltas = self
             .observer
             .streaming_sink()

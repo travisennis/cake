@@ -16,7 +16,7 @@ use crate::clients::agent_observer::{AgentObserver, HealthCallback};
 use crate::clients::agent_runner::AgentRunner;
 use crate::clients::agent_state::{ConversationState, SourceRef, accumulate_usage};
 use crate::clients::backend::{Backend, ToolChoice};
-use crate::clients::compaction::MeasuredInput;
+use crate::clients::compaction::{FixedRequest, MeasuredInput, fixed_request_tokens};
 use crate::clients::mcp::{LazyMcpRuntime, McpClient, McpServer, McpTool, McpToolState};
 use crate::clients::tool_output::{READ_TOOL_OUTPUT_NAME, ToolOutputStore};
 use crate::clients::tools::{
@@ -1273,10 +1273,10 @@ impl Agent {
     /// Reset task-scoped agent state before a new serve task starts.
     ///
     /// Session-scoped state such as history, activated skills, the prompt
-    /// prefix, and the last usage stays in place. Usage, turn and tool
-    /// counters, permission denials, and the request capture describe one
-    /// task, so the next `task_complete`, telemetry summary, and capture start
-    /// from zero.
+    /// prefix, the last usage, and a still-compatible request measurement
+    /// stays in place. Usage, turn and tool counters, permission denials, and
+    /// the request capture describe one task, so the next `task_complete`,
+    /// telemetry summary, and capture start from zero.
     pub(crate) fn begin_task(&mut self, task_id: uuid::Uuid, prompt_id: Option<&str>) {
         self.task_id = task_id;
         self.prompt_id = prompt_id.map(ToOwned::to_owned);
@@ -1285,7 +1285,70 @@ impl Agent {
         self.tool_call_count = 0;
         self.permission_denials.clear();
         self.request_capture = None;
-        self.last_measurement = None;
+        self.retain_compatible_measurement();
+    }
+
+    /// Drop the request measurement when the next task cannot reuse it.
+    ///
+    /// Between serve tasks the history only appends, so a measurement remains
+    /// the right anchor while its model and fixed request surface still match
+    /// and every covered item is still projected. Checkpoint activation
+    /// clears the measurement directly because it replaces the projection.
+    fn retain_compatible_measurement(&mut self) {
+        let Some(measured) = self.last_measurement.as_ref() else {
+            return;
+        };
+        let covered_item_count = measured.covered_item_count;
+        let fixed_tokens = measured.fixed_tokens;
+        let compatible = measured.model == self.config.model_config.model
+            && covered_item_count <= self.conversation.history().len();
+        let surface_matches = fixed_tokens == self.fixed_tokens_for_turn(TurnMode::Normal);
+        if !compatible || !surface_matches {
+            self.last_measurement = None;
+        }
+    }
+
+    /// The fixed request-token estimate for a turn mode.
+    ///
+    /// Reuses the memoized estimate until the tool registry or the attached
+    /// output schema changes.
+    fn fixed_tokens_for_turn(&mut self, turn_mode: TurnMode) -> u64 {
+        let tools_disabled = turn_mode.tools_disabled();
+        let registry_revision = self.tools.revision();
+        let schema_attached =
+            tools_disabled && self.native_constraint.is_enabled() && self.output_schema.is_some();
+        let cached = match self.fixed_tokens {
+            Some(cache)
+                if cache.registry_revision == registry_revision
+                    && cache.tools_disabled == tools_disabled
+                    && cache.schema_attached == schema_attached =>
+            {
+                Some(cache.tokens)
+            },
+            _ => None,
+        };
+        if let Some(tokens) = cached {
+            return tokens;
+        }
+        let tool_schemas = if tools_disabled {
+            &[]
+        } else {
+            self.tools.definitions()
+        };
+        let output_schema = schema_attached
+            .then(|| self.output_schema.as_deref().map(|schema| &schema.raw))
+            .flatten();
+        let tokens = fixed_request_tokens(&FixedRequest {
+            tool_schemas,
+            output_schema,
+        });
+        self.fixed_tokens = Some(FixedTokensCache {
+            registry_revision,
+            tools_disabled,
+            schema_attached,
+            tokens,
+        });
+        tokens
     }
 
     /// Replace the per-invocation telemetry writer and identity.
