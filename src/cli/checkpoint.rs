@@ -364,12 +364,14 @@ fn has_not_found(error: &anyhow::Error) -> bool {
 /// The conversation-item count at the append position.
 ///
 /// A boundary is a count of provider-visible conversation items, never a record
-/// index: metadata records and earlier checkpoints are not conversation, so
-/// restart, replay, and fork all reconstruct the same position.
+/// index: metadata records, earlier checkpoints, and audit-only undelivered
+/// prompts are not conversation, so restart, replay, and fork all reconstruct
+/// the same position.
 fn conversation_item_count(session: &Session) -> usize {
     session
         .records
         .iter()
+        .filter(|record| !record.is_undelivered_prompt())
         .filter_map(SessionRecord::to_conversation_item)
         .count()
 }

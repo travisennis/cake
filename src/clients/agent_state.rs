@@ -1157,6 +1157,7 @@ fn retained_record_from_source(
             status: status.clone(),
             timestamp: *timestamp,
             images: images.clone(),
+            undelivered: false,
         }),
         ConversationItem::Reasoning {
             id,

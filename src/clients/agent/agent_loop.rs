@@ -13,7 +13,7 @@ use crate::clients::agent_runner::AttemptState;
 use crate::clients::agent_state::{RecordProvenance, accumulate_usage};
 use crate::clients::backend::FinalOutputConstraint;
 use crate::clients::compaction::MeasuredInput;
-use crate::clients::image_budget::{ImagePlanEntry, prune_request_with_plan};
+use crate::clients::image_budget::{ImagePlanEntry, plan_prompt_images, prune_request_with_plan};
 use crate::clients::provider_edge::TurnRequest;
 use crate::clients::provider_stream::ProviderStreamSink;
 use crate::clients::retry::{RequestOverrides, RetryReason, RetryStatus, context_failure_code};
@@ -33,8 +33,10 @@ use crate::session_telemetry::{
     RetryScheduledTelemetry, ToolCallTelemetry,
 };
 use crate::types::compaction::SkillRead;
+use crate::types::session::MessageData;
 use crate::types::{
-    ConversationItem, CutOffError, ImagePart, LimitExceededError, ReplaySafety, Role, SessionRecord,
+    ConversationItem, CutOffError, ImagePart, LimitExceededError, ReplaySafety, Role,
+    SessionRecord, StreamRecord,
 };
 
 /// The `max_turns` settings key.
@@ -184,14 +186,13 @@ impl Agent {
         images: Vec<ImagePart>,
     ) -> anyhow::Result<String> {
         self.scoped_agents_loaded.clear();
-        let prompt_image_count = images.len();
         let invocation_start = self.conversation.history().len();
         let task_id = self.task_id.to_string();
+        let (content, images) = self.prepare_prompt_delivery(content, images)?;
         let user_item = self
             .conversation
             .push_user_message(content, Some(&task_id), images);
         self.stream_item(&user_item)?;
-        let mut prompt_images_to_check = Some(prompt_image_count);
         let mut compaction = super::compaction::InvocationCompactionState::new(
             invocation_start,
             invocation_start,
@@ -207,8 +208,6 @@ impl Agent {
 
             self.maybe_compact_before_request(state.turn_mode(), &mut compaction)
                 .await?;
-
-            self.ensure_prompt_images_once(&mut prompt_images_to_check)?;
 
             let provider_turn_start = self.conversation.history().len();
             let (turn, verdict) = self
@@ -240,46 +239,74 @@ impl Agent {
         }
     }
 
-    /// Fail before the first request when an accepted prompt image cannot be
-    /// delivered by the normal request projection.
+    /// Plan an incoming prompt before it enters conversation history.
+    ///
+    /// A prompt whose attachments cannot be delivered is recorded as audit-only
+    /// and never appended. The returned content and images are unchanged when
+    /// delivery is possible.
+    fn prepare_prompt_delivery(
+        &mut self,
+        content: String,
+        images: Vec<ImagePart>,
+    ) -> anyhow::Result<(String, Vec<ImagePart>)> {
+        let Err(error) = self.ensure_prompt_images_deliverable(&images) else {
+            return Ok((content, images));
+        };
+        self.record_undelivered_prompt(content, images)
+            .map_err(|write_error| write_error.context(error.to_string()))?;
+        Err(error)
+    }
+
+    /// Fail before appending a prompt whose images the normal request
+    /// projection would omit.
     ///
     /// Admission plans the projected history at acceptance time. Queued work,
     /// tool images from earlier tasks, or an active checkpoint can still consume
-    /// the budget before this task starts, so re-plan the exact trailing prompt
-    /// slots here. The task closes with an error `task_complete` rather than
-    /// sending a request that silently replaces the attachment with an omission
-    /// marker.
-    fn ensure_prompt_images_once(&self, pending: &mut Option<usize>) -> anyhow::Result<()> {
-        pending
-            .take()
-            .map_or(Ok(()), |count| self.ensure_prompt_images_emitted(count))
-    }
-
-    fn ensure_prompt_images_emitted(&self, count: usize) -> anyhow::Result<()> {
-        if count == 0 {
+    /// the budget before this task starts, so plan the exact history plus these
+    /// trailing prompt images first. A prompt that cannot be delivered is
+    /// recorded as an audit-only message and never enters conversation history.
+    fn ensure_prompt_images_deliverable(&self, images: &[ImagePart]) -> anyhow::Result<()> {
+        if images.is_empty() {
             return Ok(());
         }
         let history = self
             .conversation
             .request_context(self.tool_projection_available(TurnMode::Normal));
-        let request = prune_request_with_plan(history, &self.image_policy)?;
-        let total = request.plan.entries.len();
+        let plan = plan_prompt_images(&history, images, &self.image_policy)?;
+        let total = plan.entries.len();
         anyhow::ensure!(
-            total >= count,
-            "prompt image plan has {total} slots for {count} attached images"
+            total >= images.len(),
+            "prompt image plan has {total} slots for {} attached images",
+            images.len()
         );
-        let start = total - count;
-        for (offset, entry) in request.plan.entries.iter().enumerate().skip(start) {
+        let start = total - images.len();
+        for (offset, entry) in plan.entries.iter().enumerate().skip(start) {
             if let ImagePlanEntry::Omit { reason, .. } = entry {
-                let record = &request.plan.report.images[offset];
+                let record = &plan.report.images[offset];
                 anyhow::bail!(
-                    "prompt image {} ({}) cannot be delivered: it would be omitted from the request ({reason}) because the conversation's image budget is full; compact the session or retry with fewer images",
+                    "prompt image {} ({}) cannot be delivered: it would be omitted from the request ({reason}) because the conversation's image budget is full; the prompt is recorded as undelivered and was not added to model history; compact the session or retry with fewer images",
                     offset - start + 1,
                     record.media_type
                 );
             }
         }
         Ok(())
+    }
+
+    fn record_undelivered_prompt(
+        &mut self,
+        content: String,
+        images: Vec<ImagePart>,
+    ) -> anyhow::Result<()> {
+        self.stream_record(StreamRecord::Message(MessageData {
+            role: Role::User,
+            content,
+            id: None,
+            status: None,
+            timestamp: Some(crate::types::Timestamp::now()),
+            images,
+            undelivered: true,
+        }))
     }
 
     /// Send one prebuilt request body for exact request reuse.

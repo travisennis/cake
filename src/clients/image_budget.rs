@@ -509,6 +509,34 @@ pub fn plan_admitted_images(
     Ok(ImageBudgetPlan { entries, report })
 }
 
+/// Plan the image sequence for a request whose history is followed by a prompt
+/// that has not been appended yet.
+///
+/// The incoming prompt's slots follow every history slot, so the last
+/// `images.len()` entries and report records describe it. This lets a caller
+/// reject an undeliverable prompt before it enters history while planning
+/// against the exact request projection.
+pub fn plan_prompt_images(
+    history: &[ConversationItem],
+    images: &[ImagePart],
+    policy: &ResolvedImagePolicy,
+) -> Result<ImageBudgetPlan, ImageBudgetError> {
+    let mut slots = collect_image_slots(history);
+    let item = history.len();
+    for (image_index, image) in images.iter().enumerate() {
+        slots.push(ImageSlot {
+            ordinal: slots.len() + 1,
+            owner: ImageOwner {
+                item,
+                image: image_index,
+            },
+            image,
+            pinned: false,
+        });
+    }
+    plan_admitted_images(&slots, policy)
+}
+
 /// A pruned request projection together with the plan that produced it.
 ///
 /// `owners` and `plan.entries` align with the image slots found in the

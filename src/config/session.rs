@@ -320,7 +320,8 @@ impl Session {
     /// Restore uses this seed, so the request projector can replace every
     /// conversation item before the latest checkpoint record's position. The boundary is a count
     /// of conversation items, derived by scanning records in order, so it stays
-    /// stable across resume and fork without storing an index.
+    /// stable across resume and fork without storing an index. Audit-only
+    /// undelivered prompts are not conversation items and do not advance it.
     pub fn context_seed(&self) -> ContextSeed {
         let latest = self.latest_checkpoint_index();
         let mut seed = ContextSeed::default();
@@ -331,6 +332,7 @@ impl Session {
                     seed.boundary = Some(seed.messages.len());
                 },
                 SessionRecord::Compaction(_) => {},
+                record if record.is_undelivered_prompt() => {},
                 record => {
                     if let Some(item) = record.to_conversation_item() {
                         let replay = match record {

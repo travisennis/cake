@@ -1031,6 +1031,7 @@ pub fn historical_summary_record(checkpoint: &CompactionData) -> RetainedRecord 
             status: None,
             timestamp: Some(checkpoint.timestamp),
             images: Vec::new(),
+            undelivered: false,
         }),
         pin: None,
         unconsumed_images: false,

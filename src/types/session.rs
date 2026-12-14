@@ -468,6 +468,14 @@ pub struct MessageData {
     /// and on records written before images existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImagePart>,
+    /// Whether this user prompt was accepted but never reached a provider
+    /// request because its attachments could not be delivered.
+    ///
+    /// Audit-only: replay keeps the record, but resume, checkpoint preparation,
+    /// and provider projection skip it. Absent on every message that entered
+    /// conversation history.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub undelivered: bool,
 }
 
 /// One incremental assistant text update in a live stream-json event.
@@ -1834,6 +1842,7 @@ impl StreamRecord {
                 status: status.clone(),
                 timestamp: *timestamp,
                 images: images.clone(),
+                undelivered: false,
             }),
             ConversationItem::FunctionCall {
                 id,
@@ -1989,6 +1998,20 @@ impl SessionRecord {
         }
     }
 
+    /// Whether this record is a prompt that was accepted but never reached a
+    /// provider request. Audit-only records are replayed but never loaded into
+    /// conversation history.
+    pub const fn is_undelivered_prompt(&self) -> bool {
+        matches!(
+            self,
+            Self::Message(MessageData {
+                role: Role::User,
+                undelivered: true,
+                ..
+            })
+        )
+    }
+
     /// Convert a `SessionRecord` back into a `ConversationItem`, if applicable.
     /// Returns `None` for session metadata and task boundary records, which have no
     /// `ConversationItem` equivalent.
@@ -2001,6 +2024,7 @@ impl SessionRecord {
                 status,
                 timestamp,
                 images,
+                undelivered: _,
             }) => Some(ConversationItem::Message {
                 role: *role,
                 content: content.clone(),
