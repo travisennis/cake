@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
 
 use futures::StreamExt;
@@ -32,6 +33,7 @@ use crate::cli::{
     CliOutputSink, CmdRunner, CommandRunOptions, Commands, RunInputs, RunMode,
     SessionPersistencePlan, TurnResult, execute_persistence_plan, prepare_user_skills_dir,
 };
+use crate::clients::compaction::CompactionCancellation;
 use crate::clients::mcp::LazyMcpRuntime;
 use crate::clients::resolve_linked_worktree_dirs;
 use crate::clients::tool_search_enabled;
@@ -1748,11 +1750,16 @@ impl CodingAssistant {
 
     /// Race one turn and its finalization against the first interrupt.
     ///
-    /// Finalization stays inside the select so an interrupt that lands during
-    /// a hook dispatch drops that future, kills the hook subprocess, and
-    /// resumes the same lifecycle with an `Interrupted` outcome. A completed
-    /// finalization returns the turn for rendering; every terminal error is
-    /// already recorded, so the caller only propagates it.
+    /// Preparation, provider turns, and `Stop` follow-ups stay inside the
+    /// first interrupt select. A successful final answer then runs optional
+    /// task-end compaction, which a single interrupt cancels before commit
+    /// without discarding the answer. Finalization stays inside a second
+    /// select so an interrupt during a hook dispatch resumes the same
+    /// lifecycle with an `Interrupted` outcome.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the turn entry threads session, lifecycle, output, prompt, and compaction policy"
+    )]
     async fn run_turn_and_finalize(
         client: &mut Agent,
         hook_runner: Option<&Arc<HookRunner>>,
@@ -1761,14 +1768,15 @@ impl CodingAssistant {
         session_start_source: HookSource,
         content: &str,
         follow_ups_allowed: bool,
+        optional_compaction_allowed: bool,
     ) -> anyhow::Result<TurnResult> {
         let mut interrupts = InterruptListeners::install();
         let turn_start = Instant::now();
 
-        let finalized: Option<anyhow::Result<TurnResult>> = tokio::select! {
+        let prepared: Option<InvocationOutcome> = tokio::select! {
             biased;
-            result = async {
-                let outcome = match Self::prepare_agent_turn(
+            outcome = async {
+                match Self::prepare_agent_turn(
                     client,
                     hook_runner,
                     lifecycle,
@@ -1796,12 +1804,36 @@ impl CodingAssistant {
                         error,
                         duration_ms: elapsed_ms(turn_start),
                     },
-                };
-                lifecycle.finish(client, hook_runner, outcome).await
-            } => Some(result),
+                }
+            } => Some(outcome),
             () = interrupts.wait() => None,
         };
+        let Some(outcome) = prepared else {
+            return Self::handle_interrupt(lifecycle, client, hook_runner, turn_start).await;
+        };
 
+        let outcome = match outcome {
+            InvocationOutcome::Turn(turn)
+                if optional_compaction_allowed
+                    && turn.result.is_ok()
+                    && lifecycle.task_started() =>
+            {
+                match Self::run_optional_task_end_compaction(client, &mut interrupts).await {
+                    Ok(()) => InvocationOutcome::Turn(turn),
+                    Err(error) => InvocationOutcome::SetupFailure {
+                        error,
+                        duration_ms: elapsed_ms(turn_start),
+                    },
+                }
+            },
+            other => other,
+        };
+
+        let finalized: Option<anyhow::Result<TurnResult>> = tokio::select! {
+            biased;
+            result = lifecycle.finish(client, hook_runner, outcome) => Some(result),
+            () = interrupts.wait() => None,
+        };
         let Some(finalized) = finalized else {
             return Self::handle_interrupt(lifecycle, client, hook_runner, turn_start).await;
         };
@@ -1811,6 +1843,32 @@ impl CodingAssistant {
         finalized.inspect_err(|error| {
             program_status::report(State::Error, Some(&sink_safe_error_text(error)));
         })
+    }
+
+    async fn run_optional_task_end_compaction(
+        client: &mut Agent,
+        interrupts: &mut InterruptListeners,
+    ) -> anyhow::Result<()> {
+        let (cancellation, watcher) = CompactionCancellation::new();
+        let compact = client.compact_after_task(watcher);
+        tokio::pin!(compact);
+        let result = tokio::select! {
+            biased;
+            result = &mut compact => result,
+            () = interrupts.wait() => {
+                cancellation.cancel();
+                compact.await
+            },
+        };
+        Self::optional_compaction_result(result)
+    }
+
+    fn optional_compaction_result(result: anyhow::Result<()>) -> anyhow::Result<()> {
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) if CliOutputSink::is_closed_output(&error) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// Run everything that precedes `client.send()`: the session-start and
@@ -2574,6 +2632,52 @@ fn same_canonical_path(left: &Path, right: &Path) -> bool {
         == std::fs::canonicalize(right).unwrap_or_else(|_| right.to_path_buf())
 }
 
+const TASK_STAGE_RUNNING: u8 = 0;
+const TASK_STAGE_OPTIONAL_COMPACTION: u8 = 1;
+
+/// Shared serve-task stage and optional-compaction cancellation signal.
+///
+/// The serve loop checks the stage when an interrupt, shutdown, signal, or
+/// input failure arrives. During the optional task-end stage it cancels that
+/// work instead of dropping the task, so an answer already produced stays a
+/// successful task.
+#[derive(Debug)]
+pub(crate) struct ActiveTaskControl {
+    stage: AtomicU8,
+    cancellation: CompactionCancellation,
+}
+
+impl ActiveTaskControl {
+    pub(crate) fn new() -> Self {
+        let (cancellation, _watcher) = CompactionCancellation::new();
+        Self {
+            stage: AtomicU8::new(TASK_STAGE_RUNNING),
+            cancellation,
+        }
+    }
+
+    pub(crate) fn watcher(&self) -> crate::clients::compaction::CompactionCancellationWatcher {
+        self.cancellation.watcher()
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancellation.cancel();
+    }
+
+    pub(crate) fn enter_optional(&self) {
+        self.stage
+            .store(TASK_STAGE_OPTIONAL_COMPACTION, Ordering::Release);
+    }
+
+    pub(crate) fn leave_optional(&self) {
+        self.stage.store(TASK_STAGE_RUNNING, Ordering::Release);
+    }
+
+    pub(crate) fn in_optional(&self) -> bool {
+        self.stage.load(Ordering::Acquire) == TASK_STAGE_OPTIONAL_COMPACTION
+    }
+}
+
 /// The process-scoped resources and per-task execution of one agent session.
 ///
 /// One-shot runs use this for a single task. `cake serve` keeps it alive and
@@ -2643,6 +2747,7 @@ impl SessionRuntime {
             self.session_start_source.clone(),
             &content,
             self.follow_ups_allowed,
+            self.run_mode.persists_session(),
         )
         .await?;
 
@@ -2676,6 +2781,7 @@ impl SessionRuntime {
         prompt_id: &str,
         content: String,
         images: Vec<ImagePart>,
+        control: Arc<ActiveTaskControl>,
     ) -> TaskRunState {
         self.begin_task(prompt_id);
         let setup = self.start_and_prepare(&content).await;
@@ -2685,18 +2791,40 @@ impl SessionRuntime {
                 duration_ms: elapsed_ms(self.task_started_at),
             }
         } else {
-            Self::invocation_outcome(
-                CodingAssistant::run_agent_turns_with_images(
-                    &mut self.agent,
-                    self.hook_runner.as_ref(),
-                    self.output,
-                    &content,
-                    images,
-                    self.follow_ups_allowed,
-                )
-                .await,
-                elapsed_ms(self.task_started_at),
+            match CodingAssistant::run_agent_turns_with_images(
+                &mut self.agent,
+                self.hook_runner.as_ref(),
+                self.output,
+                &content,
+                images,
+                self.follow_ups_allowed,
             )
+            .await
+            {
+                Ok(turn) => {
+                    if self.run_mode.persists_session()
+                        && turn.result.is_ok()
+                        && self.lifecycle.task_started()
+                    {
+                        control.enter_optional();
+                        let result = self.agent.compact_after_task(control.watcher()).await;
+                        control.leave_optional();
+                        match CodingAssistant::optional_compaction_result(result) {
+                            Ok(()) => InvocationOutcome::Turn(turn),
+                            Err(error) => InvocationOutcome::SetupFailure {
+                                error,
+                                duration_ms: elapsed_ms(self.task_started_at),
+                            },
+                        }
+                    } else {
+                        InvocationOutcome::Turn(turn)
+                    }
+                },
+                Err(error) => InvocationOutcome::SetupFailure {
+                    error,
+                    duration_ms: elapsed_ms(self.task_started_at),
+                },
+            }
         };
 
         let repair = self.agent.repair_unfinished_tool_calls();
@@ -2718,16 +2846,6 @@ impl SessionRuntime {
     /// The image sequence in this owner's next normal request projection.
     pub(crate) fn request_image_parts(&self) -> Vec<crate::types::ImagePart> {
         self.agent.request_image_parts()
-    }
-
-    fn invocation_outcome(
-        result: anyhow::Result<TurnResult>,
-        duration_ms: u64,
-    ) -> InvocationOutcome {
-        match result {
-            Ok(turn) => InvocationOutcome::Turn(turn),
-            Err(error) => InvocationOutcome::SetupFailure { error, duration_ms },
-        }
     }
 
     fn finish_task_result(
@@ -3123,6 +3241,7 @@ impl CodingAssistant {
             run_session.session.context_identity.as_ref(),
             &current,
             run_session.session.id,
+            &resources.loaded,
         )?;
         let provider_identity_unchanged = !run_session.session_model_change_override
             && run_session.session.provider_identity.is_some();
@@ -3231,7 +3350,13 @@ impl CodingAssistant {
             return Ok(());
         };
         let current = self.build_context_preflight(prepared, resources);
-        match context_identity::check_preflight(stored, &current, self.allow_session_cwd_change) {
+        let alternate = context_identity::alternate_compaction_enabled_digest(&resources.loaded);
+        match context_identity::check_preflight(
+            stored,
+            &current,
+            self.allow_session_cwd_change,
+            Some(&alternate),
+        ) {
             ContextIdentityCheck::Match => Ok(()),
             ContextIdentityCheck::UnknownBaseline => {
                 if self.strict_context_drift {
@@ -3252,11 +3377,18 @@ impl CodingAssistant {
         stored: Option<&ContextIdentity>,
         current: &ContextIdentity,
         session_id: uuid::Uuid,
+        loaded: &LoadedSettings,
     ) -> anyhow::Result<Option<ContextRebindTelemetry>> {
         if !matches!(run_mode, RunMode::Resume { .. }) {
             return Ok(None);
         }
-        match context_identity::check(stored, current, self.allow_session_cwd_change) {
+        let alternate = context_identity::alternate_compaction_enabled_digest(loaded);
+        match context_identity::check(
+            stored,
+            current,
+            self.allow_session_cwd_change,
+            Some(&alternate),
+        ) {
             ContextIdentityCheck::Match => Ok(None),
             ContextIdentityCheck::UnknownBaseline => self.unknown_context_baseline(session_id),
             ContextIdentityCheck::Drift(differences) => {
@@ -3464,6 +3596,9 @@ impl CodingAssistant {
             &resources.loaded,
             &run_session.resolved,
         )?;
+        run_session
+            .agent
+            .apply_compaction_recovery(run_session.compaction_recovery);
         run_session.attach_output_schema(prepared.output_schema.as_ref());
         run_session.attach_tool_choice(self.tool_choice);
 

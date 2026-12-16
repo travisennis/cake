@@ -22,10 +22,11 @@ use anyhow::Context;
 use fs4::{FileExt, TryLockError};
 
 use crate::types::ProviderIdentity;
+use crate::types::compaction::{CompactionRecoveryEvidence, CompactionStatus, CompactionTrigger};
 use crate::types::session::{SessionRecordEvent, SessionSequence};
 use crate::types::{
     CompactionData, ContextIdentity, ContextProvenance, ContextSeed, GitState, Role, SessionRecord,
-    SessionRunConfig, StoredPromptPrefix, TurnUsageData, Usage, prompt_prefix_hash,
+    SessionRunConfig, StoredPromptPrefix, TaskOutcome, TurnUsageData, Usage, prompt_prefix_hash,
 };
 
 /// Shared writer that holds the locked append handle for a session JSONL file.
@@ -347,6 +348,79 @@ impl Session {
             }
         }
         seed
+    }
+
+    /// Returns the durable scheduler recovery evidence for a resumed session.
+    ///
+    /// A successful task whose final optional threshold attempt failed leaves
+    /// a pending retry for the next task's first request. The latest
+    /// non-committed threshold estimate after the newest checkpoint feeds retry
+    /// suppression so repeated resume attempts do not loop.
+    pub fn compaction_recovery_evidence(&self) -> CompactionRecoveryEvidence {
+        let mut latest_failed = None;
+        for record in &self.records {
+            match record {
+                SessionRecord::Compaction(_) => latest_failed = None,
+                SessionRecord::CompactionEnd(data)
+                    if data.trigger == CompactionTrigger::Threshold =>
+                {
+                    latest_failed = if data.status == CompactionStatus::Committed {
+                        None
+                    } else {
+                        data.estimated_before_tokens
+                    };
+                },
+                _ => {},
+            }
+        }
+        CompactionRecoveryEvidence {
+            pending_optional_retry: self.pending_optional_retry(),
+            last_failed_before_tokens: latest_failed,
+        }
+    }
+
+    fn pending_optional_retry(&self) -> bool {
+        let Some((complete_index, complete)) =
+            self.records
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(index, record)| match record {
+                    SessionRecord::TaskComplete(data) => Some((index, data)),
+                    _ => None,
+                })
+        else {
+            return false;
+        };
+        if !matches!(complete.outcome, TaskOutcome::Success { .. })
+            || self.records[complete_index + 1..]
+                .iter()
+                .any(|record| matches!(record, SessionRecord::TaskStart(_)))
+        {
+            return false;
+        }
+        let Some(start_index) = self.records[..complete_index].iter().rposition(|record| {
+            matches!(
+                record,
+                SessionRecord::TaskStart(task) if task.task_id == complete.task_id
+            )
+        }) else {
+            return false;
+        };
+        let task = &self.records[start_index..complete_index];
+        let last_conversation = task.iter().rposition(|record| {
+            !record.is_undelivered_prompt() && record.to_conversation_item().is_some()
+        });
+        let tail_start = last_conversation.map_or(0, |index| index.saturating_add(1));
+        task[tail_start..].iter().any(|record| {
+            matches!(
+                record,
+                SessionRecord::CompactionEnd(data)
+                    if data.task_id == complete.task_id
+                        && data.trigger == CompactionTrigger::Threshold
+                        && data.status == CompactionStatus::Failed
+            )
+        })
     }
 
     /// Returns the record index of the latest `compaction` checkpoint.

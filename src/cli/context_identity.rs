@@ -183,8 +183,14 @@ pub fn check(
     stored: Option<&ContextIdentity>,
     current: &ContextIdentity,
     allow_cwd_rebind: bool,
+    alternate_profile_digest: Option<&str>,
 ) -> ContextIdentityCheck {
-    compare_identity(stored, current, ComparisonScope::Full { allow_cwd_rebind })
+    compare_identity(
+        stored,
+        current,
+        ComparisonScope::Full { allow_cwd_rebind },
+        alternate_profile_digest,
+    )
 }
 
 /// Compare the context that is available before toolbox and MCP startup.
@@ -197,6 +203,7 @@ pub fn check_preflight(
     stored: Option<&ContextIdentity>,
     current: &ContextIdentity,
     allow_cwd_rebind: bool,
+    alternate_profile_digest: Option<&str>,
 ) -> ContextIdentityCheck {
     compare_identity(
         stored,
@@ -205,6 +212,7 @@ pub fn check_preflight(
             allow_cwd_rebind,
             include_system_prompt_digest: !current.system_prompt.digest.is_empty(),
         },
+        alternate_profile_digest,
     )
 }
 
@@ -252,6 +260,7 @@ fn compare_identity(
     stored: Option<&ContextIdentity>,
     current: &ContextIdentity,
     scope: ComparisonScope,
+    alternate_profile_digest: Option<&str>,
 ) -> ContextIdentityCheck {
     let Some(stored) = stored else {
         return ContextIdentityCheck::UnknownBaseline;
@@ -310,7 +319,12 @@ fn compare_identity(
         &current.sandbox,
         ContextDriftSeverity::Fail,
     );
-    compare_profile(&mut differences, &stored.profile, &current.profile);
+    compare_profile(
+        &mut differences,
+        &stored.profile,
+        &current.profile,
+        alternate_profile_digest,
+    );
     if differences.is_empty() {
         ContextIdentityCheck::Match
     } else {
@@ -410,16 +424,35 @@ fn mcp_config_paths(
 }
 
 fn request_settings_digest(loaded: &LoadedSettings) -> String {
+    request_settings_digest_for(loaded, &loaded.compaction)
+}
+
+fn request_settings_digest_for(
+    loaded: &LoadedSettings,
+    compaction: &crate::config::settings::CompactionPolicy,
+) -> String {
     let value = serde_json::json!({
         "tools_enabled": &loaded.tools_enabled,
         "skills": &loaded.skills,
         "limits": &loaded.limits,
         "images": &loaded.images,
-        "compaction": &loaded.compaction,
+        "compaction": compaction,
         "compaction_summarizer": &loaded.compaction_summarizer,
     });
     let bytes = serde_json::to_vec(&value).unwrap_or_default();
     sha256_hex(&bytes)
+}
+
+/// Digest of the request settings with the compaction enabled flag flipped.
+///
+/// Toggling whether new checkpoints are created does not change the request
+/// context already stored in a session, so resume accepts either enabled value
+/// while every other request-shaping change remains a hard mismatch.
+#[must_use]
+pub fn alternate_compaction_enabled_digest(loaded: &LoadedSettings) -> String {
+    let mut toggled = loaded.compaction;
+    toggled.enabled = !toggled.enabled;
+    request_settings_digest_for(loaded, &toggled)
 }
 
 fn compare_working_directory(
@@ -551,6 +584,7 @@ fn compare_profile(
     differences: &mut Vec<ContextDrift>,
     stored: &ContextProfileIdentity,
     current: &ContextProfileIdentity,
+    alternate_profile_digest: Option<&str>,
 ) {
     compare_text(
         differences,
@@ -559,13 +593,17 @@ fn compare_profile(
         current.name.as_deref().unwrap_or("none"),
         ContextDriftSeverity::Fail,
     );
-    compare_text(
-        differences,
-        "profile.request_settings_digest",
-        &short_digest(&stored.request_settings_digest),
-        &short_digest(&current.request_settings_digest),
-        ContextDriftSeverity::Fail,
-    );
+    let digest_matches = stored.request_settings_digest == current.request_settings_digest
+        || alternate_profile_digest == Some(stored.request_settings_digest.as_str());
+    if !digest_matches {
+        compare_text(
+            differences,
+            "profile.request_settings_digest",
+            &short_digest(&stored.request_settings_digest),
+            &short_digest(&current.request_settings_digest),
+            ContextDriftSeverity::Fail,
+        );
+    }
 }
 
 fn compare_text(

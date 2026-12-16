@@ -44,7 +44,7 @@ pub const HISTORICAL_SUMMARY_MARKER: &str = "[Historical context summary of earl
 pub enum CompactionTrigger {
     /// An explicit `cake sessions compact` operation.
     Manual,
-    /// Estimated input crossed the configured threshold before a request.
+    /// Estimated input crossed a configured soft or hard threshold line.
     Threshold,
     /// A provider rejected or terminated a request under context pressure.
     Overflow,
@@ -93,6 +93,19 @@ pub fn bounded_compaction_reason(reason: &str) -> String {
     format!("{}{suffix}", reason.get(..end).unwrap_or_default())
 }
 
+/// Recovery evidence carried from a restored session into the scheduler.
+///
+/// The evidence is derived from durable lifecycle records so a retry after an
+/// optional task-end summarization failure survives process restart.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompactionRecoveryEvidence {
+    /// The last successful task ended with a failed optional task-end attempt.
+    pub pending_optional_retry: bool,
+    /// The before estimate of the latest non-committed threshold attempt after
+    /// the latest committed checkpoint.
+    pub last_failed_before_tokens: Option<u64>,
+}
+
 /// Terminal status of one automatic or explicit compaction operation.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -105,6 +118,18 @@ pub enum CompactionStatus {
     NoFit,
     /// Preparation or summary generation failed before a checkpoint existed.
     Failed,
+}
+
+impl CompactionStatus {
+    /// The serialized name, for human-readable diagnostics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Committed => "committed",
+            Self::NoOp => "no_op",
+            Self::NoFit => "no_fit",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 /// Why summary generation failed before a checkpoint could commit.

@@ -290,29 +290,39 @@ Request fitting changes only the request projection, not session history, checkp
 
 ## Compaction
 
-The optional `[compaction]` section controls automatic pre-request compaction. It is off by default. When enabled, Cake estimates the request it is about to send; at or above the trigger it replaces the oldest complete tool exchanges with a self-contained checkpoint containing a bounded summary and the recent tail needed for the next request.
+The optional `[compaction]` section controls adaptive automatic compaction for persisted CLI and serve sessions. It is off by default. Cake keeps two independent threshold lines: a soft line that prefers compacting after a successful task, and a hard line that must be satisfied before sending any request. A checkpoint replaces the oldest complete exchanges with a self-contained summary and the recent tail needed to continue.
 
 ```toml
 [compaction]
-enabled = false # opt in to automatic pre-request compaction
-threshold_percent = 80 # fallback trigger as a percent of context_window
-trigger_tokens = 350000 # optional absolute trigger; must be below context_window
+enabled = false # opt in to automatic adaptive compaction
+soft_tokens = 80000 # absolute soft threshold; default is 25% of window capped at 80,000
+soft_percent = 25 # alternative soft threshold as a percent of context_window
+hard_tokens = 160000 # absolute hard threshold; default is 90% of context_window
+hard_percent = 90 # alternative hard threshold as a percent of context_window
 keep_recent_tokens = 20000 # retained-tail token target
 summary_tokens = 4096 # generated summary token target
-summary_timeout_secs = 180 # total summary budget; one timed-out attempt retries
+summary_timeout_secs = 180 # total summary budget; a timed-out attempt retries
 model = "cheap-model" # optional [[models]] entry for checkpoint summaries
 profile = "review" # optional profile whose default_model selects the summary model
 reasoning_effort = "low" # optional summary-call effort override
 ```
 
-`enabled` defaults to `false`. Enabling it requires the conversation model to declare a nonzero `context_window`; otherwise the run fails before it starts. An existing checkpoint is still restored and used when `enabled = false`, including on a backend that cannot create new checkpoints: the setting controls creation, not restoration. `trigger_tokens` does not enable compaction on its own.
+`enabled` defaults to `false`. Enabling it requires the conversation model to declare a nonzero `context_window`; otherwise the run fails before it starts. An existing checkpoint is still restored and used when `enabled = false`, including on a backend that cannot create new checkpoints: the setting controls creation, not restoration. Toggling `enabled` on a resumed session does not trip the session context-identity check; other request-shaping settings keep their existing drift rules. No threshold key enables compaction on its own.
 
-The conversation model's `context_window` keeps its input-token meaning here: it is the limit for the whole request, and Cake does not subtract the output allowance a second time. With a known window, the trigger is:
+The conversation model's `context_window` keeps its input-token meaning here: it is the limit for the whole request, and Cake does not subtract the output allowance a second time. For each threshold line, an absolute token key wins over a percentage key:
 
-- `trigger_tokens` when set: the positive absolute input-token line, which must be strictly below the window;
-- otherwise `floor(context_window * threshold_percent / 100)`.
+- Soft: `soft_tokens`, else `soft_percent`, else `min(floor(context_window * 25 / 100), 80000)`.
+- Hard: `hard_tokens`, else `hard_percent`, else `floor(context_window * 90 / 100)`.
 
-`threshold_percent` must be between 10 and 80; the percent trigger remains the fallback when `trigger_tokens` is absent. The post-compaction target is `floor(3 * trigger / 4)`, so the default 80% trigger targets 60% of the window. A candidate must also reduce the estimated input by at least 10% of the source projection; otherwise preparation reports no fit rather than committing a negligible reduction.
+Both thresholds must be positive, `soft < hard`, and a known window must leave at least 10% of the window (at least one token) above the hard line for fixed request overhead, estimation error, and recovery. Percentage values must be between 1 and 99. The post-compaction target is `floor(3 * soft / 4)`. A candidate must also reduce the estimated input by at least 10% of the source projection; otherwise preparation reports no fit rather than committing a negligible reduction.
+
+`trigger_tokens` and `threshold_percent` are accepted migration aliases for `soft_tokens` and `soft_percent` when the canonical soft key is absent from the same source; `hard_limit_tokens` and `hard_limit_percent` are accepted aliases for `hard_tokens` and `hard_percent`. An absolute soft setting still wins over a percentage, as before. The main behavior change is timing: the old pre-request trigger is now the soft line that prefers compaction at successful task completion, while the new hard line gates requests. Existing global, project, and profile per-key precedence is preserved; a profile `trigger_tokens` or `threshold_percent` overrides the inherited soft setting.
+
+The soft line runs after the final answer and any permitted `Stop` follow-up, before `task_complete`, once per successful persisted task. Ephemeral, read-only, interrupted, and failed tasks skip it. A soft-triggered summary failure, no-fit, skip, or cancellation before commit preserves the answer and the task's success outcome; a session-writer failure stays fatal. A failed optional summarization is retried before the next task's first request, including after resume. After that retry or any other non-committed optional attempt, further optional attempts are suppressed until the projection grows by at least `max(soft / 10, 1)`. An interrupt during optional compaction cancels it before commit; once the checkpoint append begins, validation, activation, and the committed end record finish synchronously, so a committed checkpoint is never reported as aborted.
+
+The hard line is checked before every logical provider request, including the first request after resume and requests after tool results, schema corrections, or semantic recovery. At or above the hard line Cake must commit a checkpoint before sending and repeats the check when a commit leaves the projection at or above the hard line. If no safe fit exists, the summary fails, or the hard line cannot be satisfied, Cake sends no request, explains the estimate, hard line, window, and reason, preserves raw history, and stops safely; resuming the session rechecks the hard line before sending. Provider context-pressure rejection still receives one bounded `overflow` checkpoint and retry per invocation.
+
+Every summary call is tool-less, hook-free, schema-free, and nonrecursive; it cannot compact itself or execute work. After a checkpoint commits and activates, stale request measurements and captures are invalidated; task-end completion rebuilds the next-request capture from the post-checkpoint projection.
 
 `keep_recent_tokens` is the target for the retained tail and is clamped to `floor(context_window / 4)`. `summary_tokens` is the target for the generated summary text and is clamped to `floor(context_window / 16)`. Both configured values must be positive, and a window that clamps an effective target to zero is rejected. Estimates are heuristics, not provider measurements; the session records whether they came from measured usage or content classes. A measured estimate anchors the next request only while the model and effective request surface still match: the tool registry revision, tool availability, and output-schema attachment are checked again after an MCP refresh, and an equal token estimate does not make a changed surface compatible.
 
@@ -322,11 +332,9 @@ By default the summary call reuses the conversation's resolved model, provider, 
 
 Project `[compaction]` values override global values per key, and a selected profile may define `[profiles.NAME.compaction]`; profile values override the merged top-level values per key, with project profile values taking precedence over global profile values. All keys are optional, so a section overrides only what it sets. The summarizer keys follow the same per-key precedence.
 
-Automatic checks run immediately before each logical provider request, after tool results and context-affecting hook additions have settled. After a failed summary, a no-fit result, or another skipped attempt, Cake makes another automatic attempt only once the projected request has grown by at least a tenth of the trigger and still reaches the trigger. Every request in between is still measured, and an over-window request fails before it is sent. This keeps one transient failure from permanently disabling compaction in a long invocation without repeating a doomed attempt on every turn. A new invocation starts with a fresh attempt budget.
-
 Creating a checkpoint requires the configured reasoning allowance to fit the summary generation cap; a larger `reasoning_max_tokens` fails before the run with a diagnostic instead of silently changing effort. Restoring an existing checkpoint remains supported without that check.
 
-`[compaction]` is low-authority configuration: it can change request size, cost, and which globally configured model summarizes, but cannot add filesystem authority, execute code, or introduce a provider endpoint; `model` and `profile` resolve only to entries and profiles already defined in settings. `cake debug config` reports the configured values before window clamping, including the summarizer selection. The generated `cake init` settings template includes the same keys and defaults. See [Integrations](integrations.md#compaction-lifecycle) for the session and replay records.
+`[compaction]` is low-authority configuration: it can change request size, cost, and which globally configured model summarizes, but cannot add filesystem authority, execute code, or introduce a provider endpoint; `model` and `profile` resolve only to entries and profiles already defined in settings. `cake debug config` reports the configured soft and hard token or percent values before window resolution, plus the budgets and summarizer selection. The generated `cake init` settings template includes the same keys and defaults. See [Integrations](integrations.md#compaction-lifecycle) for the session and replay records.
 
 ## Tool selection
 

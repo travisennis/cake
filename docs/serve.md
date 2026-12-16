@@ -156,6 +156,8 @@ An `interrupt` emits the active task's interrupted `task_complete`, then a `prom
 
 A `shutdown` frame or EOF with active work emits an interrupted `task_complete`, then `prompt_cancelled` for queued prompts, then `idle`, then any `SessionEnd` hook records, then exits `0`. A signal takes the same path with `SessionEnd(interrupted)` and exits `130`. A fatal failure emits a fatal `serve_error`, attempts `SessionEnd(error)`, and exits nonzero.
 
+An `interrupt`, `shutdown`, EOF, or signal that arrives while optional task-end compaction is running cancels that compaction before commit instead of discarding the task. The task still closes successfully: a pending interrupt applies its `keep_queue` queue cancellation before the successful `idle`, shutdown or EOF cancels queued prompts with the shutdown reason before the successful `idle` and exits `0`, and a signal exits `130` after the task closes. A compaction start that was already written remains an interrupted lifecycle record with no checkpoint; once a checkpoint append begins, activation and its committed end complete before the task closes.
+
 The process exit is the lock-release boundary. A crashed owner releases the lock with the process; the session remains resumable.
 
 ## Examples

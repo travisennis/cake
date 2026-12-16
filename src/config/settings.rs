@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::de::{self, Visitor};
+use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -419,7 +420,7 @@ pub struct Settings {
     /// Per-request image budgets.
     #[serde(default)]
     pub images: Option<ImagesSettingsOverlay>,
-    /// Automatic pre-request compaction policy.
+    /// Adaptive automatic compaction policy.
     #[serde(default)]
     pub compaction: Option<CompactionSettingsOverlay>,
 }
@@ -874,18 +875,40 @@ impl Default for ResolvedImagePolicy {
 ///
 /// Each key is optional so a project or profile section overrides only the
 /// keys it sets. There is deliberately no `"unlimited"` sentinel: every budget
-/// remains a finite positive integer.
+/// remains a finite positive integer. `trigger_tokens` and `threshold_percent`
+/// are migration aliases for the soft threshold when the corresponding
+/// `soft_tokens` or `soft_percent` key is absent from the same source.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompactionSettingsOverlay {
-    /// Whether automatic pre-request compaction runs.
+    /// Whether automatic compaction runs.
     #[serde(default)]
     pub enabled: Option<bool>,
-    /// Fallback trigger as a percentage of the model context window.
+    /// Absolute soft threshold: compact after a successful task when the
+    /// projected request reaches this line.
     #[serde(default)]
-    pub threshold_percent: Option<u8>,
-    /// Absolute trigger line that replaces the percentage fallback.
+    pub soft_tokens: Option<PositiveLimit>,
+    /// Soft threshold as a percentage of the model context window.
+    #[serde(default)]
+    pub soft_percent: Option<u8>,
+    /// Absolute hard threshold: compact before sending any request at or above
+    /// this line.
+    #[serde(default)]
+    pub hard_tokens: Option<PositiveLimit>,
+    /// Hard threshold as a percentage of the model context window.
+    #[serde(default)]
+    pub hard_percent: Option<u8>,
+    /// Alias for [`Self::hard_tokens`].
+    #[serde(default)]
+    pub hard_limit_tokens: Option<PositiveLimit>,
+    /// Alias for [`Self::hard_percent`].
+    #[serde(default)]
+    pub hard_limit_percent: Option<u8>,
+    /// Legacy alias for [`Self::soft_tokens`].
     #[serde(default)]
     pub trigger_tokens: Option<PositiveLimit>,
+    /// Legacy alias for [`Self::soft_percent`].
+    #[serde(default)]
+    pub threshold_percent: Option<u8>,
     /// Token target for the retained tail after a checkpoint.
     #[serde(default)]
     pub keep_recent_tokens: Option<PositiveLimit>,
@@ -908,14 +931,38 @@ pub struct CompactionSettingsOverlay {
 }
 
 impl CompactionSettingsOverlay {
+    /// Normalize the legacy soft aliases into their canonical keys.
+    const fn normalized(mut self) -> Self {
+        if self.soft_tokens.is_none() {
+            self.soft_tokens = self.trigger_tokens.take();
+        }
+        if self.soft_percent.is_none() {
+            self.soft_percent = self.threshold_percent.take();
+        }
+        if self.hard_tokens.is_none() {
+            self.hard_tokens = self.hard_limit_tokens.take();
+        }
+        if self.hard_percent.is_none() {
+            self.hard_percent = self.hard_limit_percent.take();
+        }
+        self.trigger_tokens = None;
+        self.threshold_percent = None;
+        self.hard_limit_tokens = None;
+        self.hard_limit_percent = None;
+        self
+    }
+
     /// Merge present keys from a higher-precedence overlay.
     fn merge(&mut self, incoming: Option<Self>) {
         let Some(incoming) = incoming else {
             return;
         };
+        let incoming = incoming.normalized();
         merge_present(&mut self.enabled, incoming.enabled);
-        merge_present(&mut self.threshold_percent, incoming.threshold_percent);
-        merge_present(&mut self.trigger_tokens, incoming.trigger_tokens);
+        merge_present(&mut self.soft_tokens, incoming.soft_tokens);
+        merge_present(&mut self.soft_percent, incoming.soft_percent);
+        merge_present(&mut self.hard_tokens, incoming.hard_tokens);
+        merge_present(&mut self.hard_percent, incoming.hard_percent);
         merge_present(&mut self.keep_recent_tokens, incoming.keep_recent_tokens);
         merge_present(&mut self.summary_tokens, incoming.summary_tokens);
         merge_present(
@@ -929,14 +976,13 @@ impl CompactionSettingsOverlay {
 
     /// Apply the compiled defaults to every absent key.
     ///
-    /// Each budget setting has exactly one consumer in the resolved policy:
-    /// `enabled` becomes [`CompactionPolicy::enabled`], `threshold_percent`
-    /// becomes the fallback trigger percentage, `trigger_tokens` becomes the
-    /// absolute trigger and its post-compaction target, `keep_recent_tokens`
-    /// becomes the retained-tail target, `summary_tokens` becomes the
-    /// summary-text target, and `summary_timeout_secs` becomes the total
-    /// summary deadline. The summarizer keys resolve separately through
-    /// [`Self::resolve_summarizer`].
+    /// `enabled` becomes [`CompactionPolicy::enabled`], `soft_tokens` and
+    /// `soft_percent` become the absolute and percentage soft lines,
+    /// `hard_tokens` and `hard_percent` become the hard lines,
+    /// `keep_recent_tokens` becomes the retained-tail target,
+    /// `summary_tokens` becomes the summary-text target, and
+    /// `summary_timeout_secs` becomes the total summary deadline. The
+    /// summarizer keys resolve separately through [`Self::resolve_summarizer`].
     #[must_use]
     pub const fn resolve(&self) -> CompactionPolicy {
         CompactionPolicy {
@@ -944,11 +990,10 @@ impl CompactionSettingsOverlay {
                 Some(enabled) => enabled,
                 None => false,
             },
-            threshold_percent: match self.threshold_percent {
-                Some(threshold_percent) => threshold_percent,
-                None => DEFAULT_THRESHOLD_PERCENT,
-            },
-            trigger_tokens: Self::optional_tokens(self.trigger_tokens),
+            soft_tokens: Self::first_tokens(self.soft_tokens, self.trigger_tokens),
+            soft_percent: Self::first_percent(self.soft_percent, self.threshold_percent),
+            hard_tokens: Self::first_tokens(self.hard_tokens, self.hard_limit_tokens),
+            hard_percent: Self::first_percent(self.hard_percent, self.hard_limit_percent),
             retained_tokens: Self::tokens_or(self.keep_recent_tokens, DEFAULT_RETAINED_TOKENS),
             summary_tokens: Self::tokens_or(self.summary_tokens, DEFAULT_SUMMARY_TOKENS),
             summary_timeout_secs: match self.summary_timeout_secs {
@@ -962,6 +1007,23 @@ impl CompactionSettingsOverlay {
         match limit {
             Some(limit) => Some(limit.value() as u64),
             None => None,
+        }
+    }
+
+    const fn first_tokens(
+        primary: Option<PositiveLimit>,
+        legacy: Option<PositiveLimit>,
+    ) -> Option<u64> {
+        match primary {
+            Some(limit) => Some(limit.value() as u64),
+            None => Self::optional_tokens(legacy),
+        }
+    }
+
+    const fn first_percent(primary: Option<u8>, legacy: Option<u8>) -> Option<u8> {
+        match primary {
+            Some(percent) => Some(percent),
+            None => legacy,
         }
     }
 
@@ -1000,8 +1062,17 @@ pub struct CompactionSummarizerSettings {
     pub reasoning_effort: Option<ReasoningEffort>,
 }
 
-/// Default automatic threshold percentage.
-pub const DEFAULT_THRESHOLD_PERCENT: u8 = 80;
+/// Default soft threshold percentage before the absolute ceiling applies.
+pub const DEFAULT_SOFT_PERCENT: u8 = 25;
+
+/// Default absolute ceiling for the soft threshold.
+pub const DEFAULT_SOFT_CEILING_TOKENS: u64 = 80_000;
+
+/// Default hard threshold percentage of the context window.
+pub const DEFAULT_HARD_PERCENT: u8 = 90;
+
+/// Minimum share of the context window that remains above the hard threshold.
+pub const HARD_HEADROOM_PERCENT: u64 = 10;
 
 /// Default retained-tail token target.
 pub const DEFAULT_RETAINED_TOKENS: u64 = 20_000;
@@ -1012,15 +1083,25 @@ pub const DEFAULT_SUMMARY_TOKENS: u64 = 4_096;
 /// Default total wall-clock budget for one summary operation.
 pub const DEFAULT_SUMMARY_TIMEOUT_SECS: u64 = 180;
 
-/// A configured compaction policy before window clamping.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+const LEGACY_DIGEST_THRESHOLD_PERCENT: u8 = 80;
+
+/// A configured compaction policy before window resolution.
+///
+/// Its serialized form preserves the legacy field set used by the session
+/// context-identity digest so stored sessions remain resumable across the
+/// adaptive-policy migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompactionPolicy {
-    /// Whether automatic pre-request compaction runs.
+    /// Whether automatic compaction runs.
     pub enabled: bool,
-    /// Fallback trigger as a percentage of the model context window.
-    pub threshold_percent: u8,
-    /// Absolute trigger line that replaces the percentage fallback.
-    pub trigger_tokens: Option<u64>,
+    /// Absolute soft threshold, when configured.
+    pub soft_tokens: Option<u64>,
+    /// Soft threshold as a percentage of the context window, when configured.
+    pub soft_percent: Option<u8>,
+    /// Absolute hard threshold, when configured.
+    pub hard_tokens: Option<u64>,
+    /// Hard threshold as a percentage of the context window, when configured.
+    pub hard_percent: Option<u8>,
     /// Token target for the retained tail after a checkpoint.
     pub retained_tokens: u64,
     /// Token target for the generated summary text.
@@ -1033,8 +1114,10 @@ impl Default for CompactionPolicy {
     fn default() -> Self {
         Self {
             enabled: false,
-            threshold_percent: DEFAULT_THRESHOLD_PERCENT,
-            trigger_tokens: None,
+            soft_tokens: None,
+            soft_percent: None,
+            hard_tokens: None,
+            hard_percent: None,
             retained_tokens: DEFAULT_RETAINED_TOKENS,
             summary_tokens: DEFAULT_SUMMARY_TOKENS,
             summary_timeout_secs: DEFAULT_SUMMARY_TIMEOUT_SECS,
@@ -1042,25 +1125,42 @@ impl Default for CompactionPolicy {
     }
 }
 
+impl Serialize for CompactionPolicy {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut state = serializer.serialize_struct("CompactionPolicy", 6)?;
+        state.serialize_field("enabled", &self.enabled)?;
+        state.serialize_field(
+            "threshold_percent",
+            &self.soft_percent.unwrap_or(LEGACY_DIGEST_THRESHOLD_PERCENT),
+        )?;
+        state.serialize_field("trigger_tokens", &self.soft_tokens)?;
+        state.serialize_field("retained_tokens", &self.retained_tokens)?;
+        state.serialize_field("summary_tokens", &self.summary_tokens)?;
+        state.serialize_field("summary_timeout_secs", &self.summary_timeout_secs)?;
+        state.end()
+    }
+}
+
 impl CompactionPolicy {
-    /// Validate the policy and clamp its budgets to the known window.
+    /// Validate the policy and resolve its soft and hard lines for a window.
     ///
-    /// An absolute trigger replaces the percentage-derived line and must be
-    /// strictly below a known window. The post-compaction target is three
-    /// quarters of the effective trigger. The retained tail is clamped to one
-    /// quarter of the window and the summary text to one sixteenth. A zero
-    /// effective budget, a threshold outside 10 through 80, or a window that
-    /// cannot express a positive trigger and target is rejected.
+    /// An absolute token setting wins over a percentage for the same line,
+    /// preserving the legacy `trigger_tokens` precedence over
+    /// `threshold_percent`. The soft default is the lower of
+    /// [`DEFAULT_SOFT_PERCENT`] of the window and
+    /// [`DEFAULT_SOFT_CEILING_TOKENS`]. The hard default is
+    /// [`DEFAULT_HARD_PERCENT`] of the window. A known window must leave at
+    /// least [`HARD_HEADROOM_PERCENT`] above the hard line for fixed request
+    /// overhead, estimation error, and recovery. The post-compaction target
+    /// is three quarters of the soft line. The retained tail is clamped to one
+    /// quarter of the window and the summary text to one sixteenth.
     ///
     /// # Errors
     ///
     /// Returns an error for any invalid or unsatisfiable policy.
     pub fn validate(self, window: Option<u32>) -> anyhow::Result<ResolvedCompactionPolicy> {
-        anyhow::ensure!(
-            (10..=80).contains(&self.threshold_percent),
-            "compaction threshold_percent must be between 10 and 80, got {}",
-            self.threshold_percent
-        );
+        Self::validate_percent("soft_percent", self.soft_percent)?;
+        Self::validate_percent("hard_percent", self.hard_percent)?;
         anyhow::ensure!(
             self.retained_tokens > 0,
             "compaction retained target must be positive"
@@ -1074,36 +1174,64 @@ impl CompactionPolicy {
             "compaction summary_timeout_secs must be positive"
         );
         anyhow::ensure!(
-            self.trigger_tokens.is_none_or(|trigger| trigger > 0),
-            "compaction trigger_tokens must be positive"
+            self.soft_tokens.is_none_or(|tokens| tokens > 0),
+            "compaction soft_tokens must be positive"
+        );
+        anyhow::ensure!(
+            self.hard_tokens.is_none_or(|tokens| tokens > 0),
+            "compaction hard_tokens must be positive"
         );
         if let Some(window) = window {
             anyhow::ensure!(window > 0, "compaction window must be positive");
         }
 
-        let trigger_tokens = match (self.trigger_tokens, window) {
-            (Some(trigger), Some(window)) => {
-                anyhow::ensure!(
-                    trigger < u64::from(window),
-                    "compaction trigger_tokens {trigger} must be below the {window}-token \
-                     context window"
-                );
-                Some(trigger)
+        let window_tokens = window.map(u64::from);
+        let soft_tokens = Self::resolve_line(
+            self.soft_tokens,
+            self.soft_percent,
+            window_tokens,
+            |window| {
+                window
+                    .saturating_mul(u64::from(DEFAULT_SOFT_PERCENT))
+                    .saturating_div(100)
+                    .min(DEFAULT_SOFT_CEILING_TOKENS)
             },
-            (Some(trigger), None) => Some(trigger),
-            (None, Some(window)) => {
-                Some(u64::from(window).saturating_mul(u64::from(self.threshold_percent)) / 100)
+        );
+        let hard_tokens = Self::resolve_line(
+            self.hard_tokens,
+            self.hard_percent,
+            window_tokens,
+            |window| {
+                window
+                    .saturating_mul(u64::from(DEFAULT_HARD_PERCENT))
+                    .saturating_div(100)
             },
-            (None, None) => None,
-        };
-        if let Some(trigger) = trigger_tokens {
-            anyhow::ensure!(trigger > 0, "compaction trigger must be positive");
+        );
+        if let Some(soft) = soft_tokens {
+            anyhow::ensure!(soft > 0, "compaction soft threshold must be positive");
         }
-        let target_tokens = trigger_tokens.map(|trigger| trigger.saturating_mul(3) / 4);
+        if let Some(hard) = hard_tokens {
+            anyhow::ensure!(hard > 0, "compaction hard threshold must be positive");
+        }
+        if let (Some(soft), Some(hard)) = (soft_tokens, hard_tokens) {
+            anyhow::ensure!(
+                soft < hard,
+                "compaction soft threshold ({soft} tokens) must be below the hard threshold ({hard} tokens)"
+            );
+        }
+        if let (Some(hard), Some(window)) = (hard_tokens, window_tokens) {
+            let headroom = (window * HARD_HEADROOM_PERCENT / 100).max(1);
+            let ceiling = window.saturating_sub(headroom);
+            anyhow::ensure!(
+                hard <= ceiling,
+                "compaction hard threshold ({hard} tokens) must leave at least {headroom} tokens ({HARD_HEADROOM_PERCENT}% of the {window}-token window) for request overhead, estimation error, and recovery"
+            );
+        }
+        let target_tokens = soft_tokens.map(|soft| soft.saturating_mul(3) / 4);
         if let Some(target) = target_tokens {
             anyhow::ensure!(
                 target > 0,
-                "compaction trigger produces a zero post-compaction target"
+                "compaction soft threshold produces a zero post-compaction target"
             );
         }
 
@@ -1126,31 +1254,56 @@ impl CompactionPolicy {
 
         Ok(ResolvedCompactionPolicy {
             enabled: self.enabled,
-            threshold_percent: self.threshold_percent,
+            soft_tokens,
+            hard_tokens,
             retained_tokens,
             summary_tokens,
             summary_timeout: Duration::from_secs(self.summary_timeout_secs),
-            trigger_tokens,
             target_tokens,
         })
     }
+
+    fn validate_percent(name: &str, percent: Option<u8>) -> anyhow::Result<()> {
+        if let Some(percent) = percent {
+            anyhow::ensure!(
+                (1..=99).contains(&percent),
+                "compaction {name} must be between 1 and 99, got {percent}"
+            );
+        }
+        Ok(())
+    }
+
+    fn resolve_line(
+        tokens: Option<u64>,
+        percent: Option<u8>,
+        window: Option<u64>,
+        default: impl FnOnce(u64) -> u64,
+    ) -> Option<u64> {
+        if let Some(tokens) = tokens {
+            return Some(tokens);
+        }
+        if let Some(percent) = percent {
+            return window.map(|window| window.saturating_mul(u64::from(percent)) / 100);
+        }
+        window.map(default)
+    }
 }
 
-/// A policy after window clamping.
+/// A policy after window resolution and clamping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedCompactionPolicy {
-    /// Whether automatic pre-request compaction runs.
+    /// Whether automatic compaction runs.
     pub enabled: bool,
-    /// Fallback trigger percentage retained for diagnostics.
-    pub threshold_percent: u8,
+    /// Effective soft threshold, when the policy or window supplies one.
+    pub soft_tokens: Option<u64>,
+    /// Effective hard threshold, when the policy or window supplies one.
+    pub hard_tokens: Option<u64>,
     /// Token target for the retained tail after a checkpoint.
     pub retained_tokens: u64,
     /// Token target for the generated summary text.
     pub summary_tokens: u64,
     /// Total wall-clock budget for one summary operation, including retries.
     pub summary_timeout: Duration,
-    /// Effective trigger line, when the policy or window supplies one.
-    pub trigger_tokens: Option<u64>,
     /// Post-compaction input target.
     pub target_tokens: Option<u64>,
 }

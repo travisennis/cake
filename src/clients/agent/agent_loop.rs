@@ -193,6 +193,10 @@ impl Agent {
             .conversation
             .push_user_message(content, Some(&task_id), images);
         self.stream_item(&user_item)?;
+        self.compaction_anchors = Some(super::compaction::TaskAnchors::new(
+            invocation_start,
+            invocation_start,
+        ));
         let mut compaction = super::compaction::InvocationCompactionState::new(
             invocation_start,
             invocation_start,
@@ -211,7 +215,7 @@ impl Agent {
 
             let provider_turn_start = self.conversation.history().len();
             let (turn, verdict) = self
-                .complete_turn_with_pressure_recovery(&mut state, &mut compaction)
+                .complete_turn_with_pressure_recovery(&mut state, &compaction)
                 .await?;
             let TurnResult {
                 items,
@@ -368,7 +372,7 @@ impl Agent {
     ///
     /// The capture is rebuilt after the final turn, so it includes the accepted
     /// assistant items and follows any tool results.
-    fn refresh_request_capture(&mut self) {
+    pub(super) fn refresh_request_capture(&mut self) {
         if !self.capture_requests {
             self.request_capture = None;
             return;
@@ -434,7 +438,7 @@ impl Agent {
     async fn complete_turn_with_pressure_recovery(
         &mut self,
         state: &mut InvocationState,
-        compaction: &mut super::compaction::InvocationCompactionState,
+        compaction: &super::compaction::InvocationCompactionState,
     ) -> anyhow::Result<(TurnResult, TerminationVerdict)> {
         loop {
             let turn = match self
@@ -488,7 +492,7 @@ impl Agent {
         &mut self,
         pressure: ContextPressure,
         state: &mut InvocationState,
-        compaction: &mut super::compaction::InvocationCompactionState,
+        compaction: &super::compaction::InvocationCompactionState,
     ) -> anyhow::Result<()> {
         if !state.consume_pressure_recovery() {
             tracing::info!(

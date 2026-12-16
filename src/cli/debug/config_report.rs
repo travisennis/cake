@@ -264,6 +264,10 @@ impl ImagesSnapshot {
 #[derive(Debug, Serialize)]
 struct CompactionSnapshot {
     enabled: bool,
+    soft_tokens: Option<u64>,
+    soft_percent: Option<u8>,
+    hard_tokens: Option<u64>,
+    hard_percent: Option<u8>,
     threshold_percent: u8,
     trigger_tokens: Option<u64>,
     keep_recent_tokens: u64,
@@ -280,8 +284,12 @@ impl From<&LoadedSettings> for CompactionSnapshot {
         let summarizer = &loaded.compaction_summarizer;
         Self {
             enabled: policy.enabled,
-            threshold_percent: policy.threshold_percent,
-            trigger_tokens: policy.trigger_tokens,
+            soft_tokens: policy.soft_tokens,
+            soft_percent: policy.soft_percent,
+            hard_tokens: policy.hard_tokens,
+            hard_percent: policy.hard_percent,
+            threshold_percent: policy.soft_percent.unwrap_or(80),
+            trigger_tokens: policy.soft_tokens,
             keep_recent_tokens: policy.retained_tokens,
             summary_tokens: policy.summary_tokens,
             summary_timeout_secs: policy.summary_timeout_secs,
@@ -1123,8 +1131,12 @@ impl ConfigReport {
         let compaction = &self.settings.compaction;
         _ = writeln!(
             output,
-            "  compaction: enabled={}, threshold_percent={}, trigger_tokens={}, keep_recent_tokens={}, summary_tokens={}, summary_timeout_secs={}",
+            "  compaction: enabled={}, soft_tokens={}, soft_percent={}, hard_tokens={}, hard_percent={}, threshold_percent={}, trigger_tokens={}, keep_recent_tokens={}, summary_tokens={}, summary_timeout_secs={}",
             compaction.enabled,
+            option_label(compaction.soft_tokens, "unset"),
+            option_label(compaction.soft_percent, "unset"),
+            option_label(compaction.hard_tokens, "unset"),
+            option_label(compaction.hard_percent, "unset"),
             compaction.threshold_percent,
             option_label(compaction.trigger_tokens, "unset"),
             compaction.keep_recent_tokens,

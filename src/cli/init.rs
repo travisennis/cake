@@ -270,7 +270,7 @@ api_type = {api_type}
 # <name>-<level> variants. Set reasoning_efforts = [] on a model that should
 # not expose variants, or list a subset such as [\"low\", \"high\"].
 
-# Automatic pre-request compaction is opt-in and stays disabled.
+# Automatic adaptive compaction is opt-in and stays disabled.
 [compaction]
 enabled = false
 
@@ -317,7 +317,7 @@ const GLOBAL_TEMPLATE: &str = r#"# Cake global settings, created by `cake init -
 # <name>-<level> variants. Set reasoning_efforts = [] on a model that should
 # not expose variants, or list a subset such as ["low", "high"].
 
-# Automatic pre-request compaction is opt-in and stays disabled.
+# Automatic adaptive compaction is opt-in and stays disabled.
 [compaction]
 enabled = false
 
@@ -585,11 +585,15 @@ const DEFAULT_SETTINGS: &str = r#"# Cake project settings, created by `cake init
 # max_bytes = 16777216    # encoded image bytes per request (16 MiB)
 # max_pixels = 24000000   # decoded pixels per request (24 MP)
 
-# Automatic pre-request compaction is opt-in. Enabling it requires the selected
-# model to declare context_window. threshold_percent is the fallback trigger;
-# trigger_tokens replaces it with an absolute input-token line. The retained
-# tail and generated summary are capped by their token targets. Existing
-# checkpoints still restore when enabled = false. See docs/configuration.md.
+# Automatic adaptive compaction is opt-in. Enabling it requires the selected
+# model to declare context_window. soft_tokens or soft_percent sets the soft
+# line used after a successful task; hard_tokens or hard_percent sets the hard
+# line checked before every request. Unset, soft defaults to the lower of 25%
+# of context_window and 80,000 tokens, and hard defaults to 90% of
+# context_window. trigger_tokens and threshold_percent remain aliases for
+# soft_tokens and soft_percent. The retained tail and generated summary are
+# capped by their token targets. Existing checkpoints still restore when
+# enabled = false. See docs/configuration.md.
 # A selected profile can also set [profiles.NAME.compaction]; profile values
 # override top-level values per key. model selects a [[models]] entry for
 # checkpoint summaries;
@@ -597,9 +601,11 @@ const DEFAULT_SETTINGS: &str = r#"# Cake project settings, created by `cake init
 # falls back to the conversation model, and reasoning_effort overrides the
 # selected model's effort. Summary calls still carry no tools, hooks, or schema.
 # [compaction]
-# enabled = false          # opt in to automatic pre-request compaction
-# threshold_percent = 80   # fallback trigger as a percent of context_window
-# trigger_tokens = 350000  # absolute trigger; must be below context_window
+# enabled = false          # opt in to automatic adaptive compaction
+# soft_tokens = 80000      # post-task soft threshold; 25% of window up to 80k by default
+# soft_percent = 25        # alternative soft threshold as a percent of context_window
+# hard_tokens = 160000     # pre-request hard threshold; 90% of window by default
+# hard_percent = 90        # alternative hard threshold as a percent of context_window
 # keep_recent_tokens = 20000 # retained-tail token target
 # summary_tokens = 4096    # generated summary token target
 # summary_timeout_secs = 180 # total summary budget; a timed-out attempt retries once

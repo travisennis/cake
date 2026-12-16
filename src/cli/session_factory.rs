@@ -23,6 +23,7 @@ use crate::config::{
     SkillCatalogBudget,
 };
 use crate::prompts::build_initial_prompt_messages_with_mcp;
+use crate::types::compaction::CompactionRecoveryEvidence;
 use crate::types::{
     ContextIdentity, PromptPrefixDecision, ProviderIdentity, Role, SessionRecord,
     StoredPromptPrefix, prompt_prefix_hash,
@@ -49,6 +50,8 @@ pub struct RunSession {
     /// to derive a separate compaction summarizer configuration. Boxed to keep
     /// the run future small.
     pub(crate) resolved: Box<ResolvedModelConfig>,
+    /// Durable retry evidence restored from the source session.
+    pub(crate) compaction_recovery: CompactionRecoveryEvidence,
 }
 
 impl RunSession {
@@ -571,6 +574,7 @@ impl SessionAssembly<'_> {
     }
 
     fn assemble(self, origin: RunOrigin<'_>) -> anyhow::Result<RunSession> {
+        let compaction_recovery = origin.compaction_recovery();
         let restored_session_id = match &origin {
             RunOrigin::Restored { restored, .. } => Some(restored.id),
             RunOrigin::New { .. } | RunOrigin::Forked { .. } => None,
@@ -664,7 +668,17 @@ impl SessionAssembly<'_> {
             include_runtime_context: self.inputs.include_runtime_context,
             prompt_prefix_decision: seed.prompt_prefix_decision,
             resolved: Box::new(self.resolved),
+            compaction_recovery,
         })
+    }
+}
+
+impl RunOrigin<'_> {
+    fn compaction_recovery(&self) -> CompactionRecoveryEvidence {
+        match self {
+            Self::Restored { restored, .. } => restored.compaction_recovery_evidence(),
+            Self::New { .. } | Self::Forked { .. } => CompactionRecoveryEvidence::default(),
+        }
     }
 }
 

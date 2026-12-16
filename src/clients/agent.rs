@@ -327,6 +327,10 @@ pub struct Agent {
     compaction_summarizer_config: Option<Box<ResolvedModelConfig>>,
     /// The configured policy after model-window validation and clamping.
     resolved_compaction_policy: Option<ResolvedCompactionPolicy>,
+    /// Latest invocation anchors used for task-end compaction.
+    compaction_anchors: Option<compaction::TaskAnchors>,
+    /// Cross-task optional retry latch and retry suppression.
+    compaction_retry: compaction::CompactionRetryState,
     /// Maps SKILL.md paths to skills for path-watching `SkillActivated` records.
     /// When the Read tool targets one of these paths, a `SkillActivated`
     /// record is emitted once per skill per session.
@@ -427,6 +431,8 @@ impl Agent {
             compaction_policy: None,
             compaction_summarizer_config: None,
             resolved_compaction_policy: None,
+            compaction_anchors: None,
+            compaction_retry: compaction::CompactionRetryState::default(),
             skill_locations: Arc::new(HashMap::new()),
             activated_skills: Arc::new(Mutex::new(HashSet::new())),
             permission_denials: Vec::new(),
@@ -1548,6 +1554,7 @@ impl Agent {
         self.conversation.activate_checkpoint(checkpoint)?;
         self.last_measurement = None;
         self.last_usage = None;
+        self.request_capture = None;
         Ok(())
     }
 

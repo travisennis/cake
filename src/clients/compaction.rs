@@ -11,10 +11,11 @@
 //! checkpoint. A response rejected for tool-call markup gets one corrective
 //! retry with the same batch.
 //!
-//! Automatic pre-request compaction calls [`measure`], [`prepare`], and
-//! [`summarize`] from the agent loop; manual compaction shares the same rule
-//! and bounds. Preparation stays side-effect free so the trigger
-//! decision, selection, and explicit manual call cannot drift.
+//! Adaptive scheduling calls [`measure`], [`prepare`], and [`summarize`] from
+//! the agent loop for task-end soft checks, hard pre-request checks, and
+//! bounded overflow recovery; manual compaction shares the same rule and
+//! bounds. Preparation stays side-effect free so the trigger decision,
+//! selection, and explicit manual call cannot drift.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -79,6 +80,67 @@ pub const SUMMARY_RESERVATION_BYTES: usize = 256 * 1024;
 
 /// The minimum reduction: `ceil(source / 10)`.
 pub const MIN_REDUCTION_DIVISOR: u64 = 10;
+
+/// A one-way cancellation channel for optional task-end compaction.
+///
+/// Cancellation can win only before the durable checkpoint append. Once the
+/// summary returns, validation, append, activation, and the committed end
+/// record run synchronously so a committed checkpoint is never reported as
+/// aborted.
+#[derive(Debug, Clone)]
+pub struct CompactionCancellation {
+    sender: tokio::sync::watch::Sender<bool>,
+}
+
+impl CompactionCancellation {
+    /// Create a cancellation handle and its watcher.
+    #[must_use]
+    pub fn new() -> (Self, CompactionCancellationWatcher) {
+        let (sender, receiver) = tokio::sync::watch::channel(false);
+        (Self { sender }, CompactionCancellationWatcher { receiver })
+    }
+
+    /// Request cancellation of an in-flight optional compaction.
+    pub fn cancel(&self) {
+        let _ = self.sender.send_replace(true);
+    }
+
+    /// Create another watcher for the same cancellation handle.
+    #[must_use]
+    pub fn watcher(&self) -> CompactionCancellationWatcher {
+        CompactionCancellationWatcher {
+            receiver: self.sender.subscribe(),
+        }
+    }
+}
+
+/// The watcher half of a [`CompactionCancellation`].
+#[derive(Debug, Clone)]
+pub struct CompactionCancellationWatcher {
+    receiver: tokio::sync::watch::Receiver<bool>,
+}
+
+impl CompactionCancellationWatcher {
+    /// Whether cancellation has already been requested.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        *self.receiver.borrow()
+    }
+
+    /// Resolve once cancellation is requested.
+    pub async fn cancelled(&mut self) {
+        if *self.receiver.borrow() {
+            return;
+        }
+        if let Err(error) = self.receiver.changed().await {
+            tracing::debug!(
+                target: "cake",
+                %error,
+                "Compaction cancellation channel closed"
+            );
+        }
+    }
+}
 
 /// The effective request surface a measurement describes.
 ///
@@ -189,6 +251,9 @@ pub struct PreparationInput<'a> {
     pub task_id: Uuid,
     pub model: ModelIdentity,
     pub trigger: CompactionTrigger,
+    /// The threshold line gating a `threshold` trigger. Manual and overflow
+    /// triggers ignore it.
+    pub threshold_tokens: Option<u64>,
     pub policy: CompactionPolicy,
 }
 
@@ -197,6 +262,8 @@ pub struct PreparationInput<'a> {
 pub struct PreparationMeasure {
     pub before_tokens: u64,
     pub basis: EstimateBasis,
+    pub soft_tokens: Option<u64>,
+    pub hard_tokens: Option<u64>,
     pub trigger_tokens: Option<u64>,
     pub trigger_reached: bool,
 }
@@ -998,10 +1065,12 @@ fn measure_with_policy(
         PreparationMeasure {
             before_tokens,
             basis,
-            trigger_tokens: resolved.trigger_tokens,
+            soft_tokens: resolved.soft_tokens,
+            hard_tokens: resolved.hard_tokens,
+            trigger_tokens: input.threshold_tokens,
             trigger_reached: trigger_is_reached(
                 input.trigger,
-                resolved.trigger_tokens,
+                input.threshold_tokens,
                 before_tokens,
             ),
         },
@@ -1045,7 +1114,8 @@ fn below_trigger_reason(measure: PreparationMeasure) -> String {
 /// Prepare a bounded compaction candidate without making a provider call.
 ///
 /// The trigger gate runs before pin application, exchange segmentation, or
-/// selection. Manual and overflow triggers skip the threshold gate.
+/// selection. Manual and overflow triggers skip the threshold gate; a
+/// threshold trigger compares against [`PreparationInput::threshold_tokens`].
 ///
 /// # Errors
 ///

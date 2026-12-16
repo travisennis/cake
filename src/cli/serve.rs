@@ -14,6 +14,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+use crate::ActiveTaskControl;
 use crate::InterruptListeners;
 use crate::Interrupted;
 use crate::ServeTaskOutcome;
@@ -184,9 +185,14 @@ enum Inbound {
 
 enum ActiveWait {
     Task(TaskRunState),
-    Interrupt { keep_queue: bool },
-    Shutdown,
-    Eof,
+    TaskWithPending {
+        state: TaskRunState,
+        pending: Box<Self>,
+    },
+    Interrupt {
+        keep_queue: bool,
+    },
+    Shutdown(&'static str),
     Signal,
     ReadError(String),
     TransportClosed,
@@ -265,15 +271,15 @@ impl ServeLoop {
     ) -> anyhow::Result<bool> {
         match wait {
             ActiveWait::Task(state) => self.handle_task(runtime, prompt_id, state).await,
+            ActiveWait::TaskWithPending { state, pending } => {
+                self.handle_task_with_pending(runtime, prompt_id, state, *pending)
+                    .await
+            },
             ActiveWait::Interrupt { keep_queue } => {
                 self.handle_interrupt(runtime, prompt_id, keep_queue).await
             },
-            ActiveWait::Shutdown => {
-                self.handle_shutdown(runtime, prompt_id, "shutdown").await?;
-                Ok(false)
-            },
-            ActiveWait::Eof => {
-                self.handle_shutdown(runtime, prompt_id, "eof").await?;
+            ActiveWait::Shutdown(reason) => {
+                self.handle_shutdown(runtime, prompt_id, reason).await?;
                 Ok(false)
             },
             ActiveWait::Signal => self.handle_signal(runtime, prompt_id).await,
@@ -336,6 +342,135 @@ impl ServeLoop {
                 Err(error)
             },
             TaskRunState::TransportClosed => {
+                runtime.shutdown_success().await;
+                Ok(false)
+            },
+        }
+    }
+
+    async fn handle_task_with_pending(
+        &mut self,
+        runtime: &mut SessionRuntime,
+        prompt_id: &str,
+        state: TaskRunState,
+        pending: ActiveWait,
+    ) -> anyhow::Result<bool> {
+        match state {
+            TaskRunState::Completed(outcome) => {
+                self.last_task_id = Some(runtime.task_id.to_string());
+                self.complete_task_with_pending(runtime, prompt_id, outcome, pending)
+                    .await
+            },
+            TaskRunState::Fatal(error) => {
+                drop(emit(&fatal_error(prompt_id, &error)));
+                runtime.shutdown_error().await;
+                Err(error)
+            },
+            TaskRunState::TransportClosed => {
+                runtime.shutdown_success().await;
+                Ok(false)
+            },
+            TaskRunState::NeverStarted(error) => {
+                if !self.handle_never_started(prompt_id, &error)? {
+                    runtime.shutdown_success().await;
+                    return Ok(false);
+                }
+                self.apply_pending_after_optional(runtime, prompt_id, pending)
+                    .await
+            },
+        }
+    }
+
+    async fn complete_task_with_pending(
+        &mut self,
+        runtime: &mut SessionRuntime,
+        prompt_id: &str,
+        outcome: ServeTaskOutcome,
+        pending: ActiveWait,
+    ) -> anyhow::Result<bool> {
+        let label = outcome_label(outcome);
+        let last_task_id = self.last_task_id.clone();
+        match pending {
+            ActiveWait::Interrupt { keep_queue } => {
+                if !keep_queue {
+                    drop(self.cancel_queue("interrupted"));
+                }
+                if !emit_idle(last_task_id.as_deref(), label)? {
+                    runtime.shutdown_success().await;
+                    return Ok(false);
+                }
+                Ok(true)
+            },
+            ActiveWait::Shutdown(reason) => {
+                drop(self.cancel_queue(reason));
+                drop(emit_idle(last_task_id.as_deref(), label));
+                runtime.shutdown_success().await;
+                Ok(false)
+            },
+            ActiveWait::Signal => {
+                drop(self.cancel_queue("interrupted"));
+                drop(emit_idle(last_task_id.as_deref(), label));
+                runtime.shutdown_interrupted().await;
+                Err(anyhow::Error::new(Interrupted))
+            },
+            ActiveWait::ReadError(message) => {
+                drop(emit(&serve_error(
+                    "input_failed",
+                    format!("failed to read serve input: {message}"),
+                    true,
+                    Some(prompt_id.to_string()),
+                    None,
+                )));
+                drop(emit_idle(last_task_id.as_deref(), label));
+                runtime.shutdown_error().await;
+                Err(anyhow::anyhow!("serve input failed: {message}"))
+            },
+            ActiveWait::TransportClosed
+            | ActiveWait::Task(_)
+            | ActiveWait::TaskWithPending { .. } => {
+                runtime.shutdown_success().await;
+                Ok(false)
+            },
+        }
+    }
+
+    async fn apply_pending_after_optional(
+        &mut self,
+        runtime: &mut SessionRuntime,
+        prompt_id: &str,
+        pending: ActiveWait,
+    ) -> anyhow::Result<bool> {
+        match pending {
+            ActiveWait::Interrupt { keep_queue } => {
+                if !keep_queue {
+                    drop(self.cancel_queue("interrupted"));
+                }
+                Ok(true)
+            },
+            ActiveWait::Shutdown(reason) => {
+                drop(self.cancel_queue(reason));
+                runtime.shutdown_success().await;
+                Ok(false)
+            },
+            ActiveWait::Signal => {
+                drop(self.cancel_queue("interrupted"));
+                runtime.shutdown_interrupted().await;
+                Err(anyhow::Error::new(Interrupted))
+            },
+            ActiveWait::ReadError(message) => {
+                drop(emit(&serve_error(
+                    "input_failed",
+                    format!("failed to read serve input: {message}"),
+                    true,
+                    Some(prompt_id.to_string()),
+                    None,
+                )));
+                runtime.shutdown_error().await;
+                Err(anyhow::anyhow!("serve input failed: {message}"))
+            },
+            ActiveWait::TransportClosed
+            | ActiveWait::Task(_)
+            | ActiveWait::TaskWithPending { .. } => {
                 runtime.shutdown_success().await;
                 Ok(false)
             },
@@ -715,30 +850,55 @@ async fn wait_active(
         outstanding,
         image_validator,
     } = inputs;
-    let task = runtime.run_task(prompt_id, content, images);
+    let control = Arc::new(ActiveTaskControl::new());
+    let task = runtime.run_task(prompt_id, content, images, Arc::clone(&control));
     tokio::pin!(task);
+    let mut pending: Option<ActiveWait> = None;
     loop {
         tokio::select! {
             biased;
-            state = &mut task => return Ok(ActiveWait::Task(state)),
-            frame = inbound.recv() => {
-                match frame.unwrap_or(Inbound::Eof) {
+            state = &mut task => {
+                return Ok(match pending {
+                    Some(pending) => ActiveWait::TaskWithPending {
+                        state,
+                        pending: Box::new(pending),
+                    },
+                    None => ActiveWait::Task(state),
+                });
+            }
+            frame = inbound.recv(), if pending.is_none() => {
+                let event = match frame.unwrap_or(Inbound::Eof) {
                     Inbound::Line(line) => {
-                        if let Some(event) = active_line(
+                        match active_line(
                             &line,
                             queue,
                             outstanding,
                             image_validator,
                             base_images,
                         )? {
-                            return Ok(event);
+                            Some(event) => event,
+                            None => continue,
                         }
                     }
-                    Inbound::Eof => return Ok(ActiveWait::Eof),
-                    Inbound::ReadError(message) => return Ok(ActiveWait::ReadError(message)),
+                    Inbound::Eof => ActiveWait::Shutdown("eof"),
+                    Inbound::ReadError(message) => ActiveWait::ReadError(message),
+                };
+                if control.in_optional() {
+                    control.cancel();
+                    pending = Some(event);
+                } else {
+                    return Ok(event);
                 }
             }
-            () = signals.wait() => return Ok(ActiveWait::Signal),
+            () = signals.wait(), if pending.is_none() => {
+                let event = ActiveWait::Signal;
+                if control.in_optional() {
+                    control.cancel();
+                    pending = Some(event);
+                } else {
+                    return Ok(event);
+                }
+            }
         }
     }
 }
@@ -769,7 +929,7 @@ fn active_line(
             Ok(None)
         },
         Ok(ClientFrame::Interrupt { keep_queue }) => Ok(Some(ActiveWait::Interrupt { keep_queue })),
-        Ok(ClientFrame::Shutdown) => Ok(Some(ActiveWait::Shutdown)),
+        Ok(ClientFrame::Shutdown) => Ok(Some(ActiveWait::Shutdown("shutdown"))),
         Err(error) => {
             if !emit(&serve_error(
                 error.code,
