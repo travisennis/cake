@@ -505,7 +505,7 @@ impl AgentRunner {
                 &mut report_telemetry,
                 request.config,
                 &state.identity,
-                request.history.len(),
+                request.history_item_count(),
                 &state.overrides,
                 &mut state.phase,
             );
@@ -850,13 +850,15 @@ impl AgentRunner {
             });
         }
 
-        match retry::classify_http_failure(
+        let decision = retry_decision_for_request(
             &self.retry_policy,
             &failure,
             attempt,
             in_flight.identity.session_id,
             request_overrides,
-        ) {
+            request.body.is_some(),
+        );
+        match decision {
             retry::RetryDecision::Retry { status } => {
                 in_flight.report(AgentRunnerTelemetryEvent::retry_scheduled(
                     RetryScheduledTelemetry::from_status(
@@ -1115,6 +1117,22 @@ fn with_body_read_detail(
             HttpFailure { body, ..failure }
         },
         None => failure,
+    }
+}
+
+fn retry_decision_for_request(
+    policy: &retry::RetryPolicy,
+    failure: &retry::HttpFailure,
+    attempt: u32,
+    session_id: uuid::Uuid,
+    overrides: &RequestOverrides,
+    fixed_body: bool,
+) -> retry::RetryDecision {
+    let decision = retry::classify_http_failure(policy, failure, attempt, session_id, overrides);
+    if fixed_body && matches!(decision, retry::RetryDecision::RetryWithOverrides { .. }) {
+        retry::RetryDecision::DoNotRetry
+    } else {
+        decision
     }
 }
 

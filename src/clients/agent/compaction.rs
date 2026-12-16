@@ -15,12 +15,15 @@ use crate::types::Timestamp;
 use uuid::Uuid;
 
 use crate::clients::agent_state::PreparationSource;
+use crate::clients::backend::ToolChoice;
 use crate::clients::compaction::{
-    self, AgentSummaryCaller, CompactionCancellationWatcher, DEFAULT_SUMMARY_TIMEOUT, FixedRequest,
-    Preparation, PreparationInput, PreparationMeasure, PrepareOutcome, PreparedCompaction,
-    SUMMARY_INSTRUCTION_VERSION, SummaryFailure,
+    self, AgentSummaryCaller, CompactionCancellationWatcher, ContinuationBase,
+    DEFAULT_SUMMARY_TIMEOUT, FixedRequest, Preparation, PreparationInput, PreparationMeasure,
+    PrepareOutcome, PreparedCompaction, SUMMARY_INSTRUCTION_VERSION, SummaryFailure,
+    SummaryStrategy, summary_request_config,
 };
-use crate::config::settings::SAFETY_HEADROOM_PERCENT;
+use crate::clients::retry::RequestOverrides;
+use crate::config::settings::{CompactionStrategy, SAFETY_HEADROOM_PERCENT};
 use crate::types::compaction::{
     CompactionEndData, CompactionRecoveryEvidence, CompactionStartData, CompactionStatus,
     CompactionTrigger, EstimateBasis, ModelIdentity, SummaryFailureClass,
@@ -758,8 +761,13 @@ impl Agent {
                 {
                     return Ok(AttemptOutcome::Cancelled);
                 }
-                self.commit_prepared(PreparedCompactionRun::new(prepared), kind, cancel)
-                    .await
+                self.commit_prepared(
+                    PreparedCompactionRun::new(prepared),
+                    kind,
+                    turn_mode,
+                    cancel,
+                )
+                .await
             },
         }
     }
@@ -959,10 +967,14 @@ impl Agent {
         &mut self,
         run: PreparedCompactionRun,
         kind: AttemptKind,
+        turn_mode: TurnMode,
         cancel: Option<&mut CompactionCancellationWatcher>,
     ) -> anyhow::Result<AttemptOutcome> {
         let (started, prepared) = self.start_prepared(run)?;
-        let Some(summary_result) = self.summarize_with_cancellation(*prepared, cancel).await else {
+        let Some(summary_result) = self
+            .summarize_with_cancellation(*prepared, turn_mode, cancel)
+            .await
+        else {
             tracing::info!(
                 target: "cake",
                 "Context compaction cancelled before commit"
@@ -999,8 +1011,16 @@ impl Agent {
         error: &SummaryFailure,
     ) -> anyhow::Result<AttemptOutcome> {
         tracing::warn!(target: "cake", %error, "Context compaction summary failed");
-        let reason = "summary generation failed";
-        self.record_prepared_failure(started, kind, reason, Some(error.class()))?;
+        let reason = match error.class() {
+            SummaryFailureClass::Unsupported | SummaryFailureClass::LimitExceeded => {
+                bounded_compaction_reason(&format!(
+                    "summary generation failed: {}",
+                    error.message()
+                ))
+            },
+            _ => "summary generation failed".to_string(),
+        };
+        self.record_prepared_failure(started, kind, &reason, Some(error.class()))?;
         Ok(AttemptOutcome::NotCommitted {
             status: CompactionStatus::Failed,
             reason: format!("{reason} ({:?})", error.class()),
@@ -1056,22 +1076,34 @@ impl Agent {
     async fn summarize_with_cancellation(
         &mut self,
         prepared: PreparedCompaction,
+        turn_mode: TurnMode,
         cancel: Option<&mut CompactionCancellationWatcher>,
     ) -> Option<Result<crate::types::CompactionData, SummaryFailure>> {
         match cancel {
             Some(watcher) => tokio::select! {
                 biased;
                 () = watcher.cancelled() => None,
-                result = self.summarize_prepared(prepared) => Some(result),
+                result = self.summarize_prepared(prepared, turn_mode) => Some(result),
             },
-            None => Some(self.summarize_prepared(prepared).await),
+            None => Some(self.summarize_prepared(prepared, turn_mode).await),
         }
     }
 
     async fn summarize_prepared(
         &mut self,
         prepared: PreparedCompaction,
+        turn_mode: TurnMode,
     ) -> Result<crate::types::CompactionData, SummaryFailure> {
+        let strategy = self.resolve_summary_strategy(turn_mode)?;
+        let summarizer = self.compaction_summarizer_config.as_deref();
+        let summary_config = summary_request_config(&self.config, summarizer)
+            .map_err(|error| SummaryFailure::new(SummaryFailureClass::Unsupported, error))?;
+        let continuation = match strategy {
+            SummaryStrategy::Transcript => None,
+            SummaryStrategy::Continuation { .. } => {
+                Some(self.build_continuation_base(turn_mode, &summary_config)?)
+            },
+        };
         let health = self.health_callback();
         let telemetry_sink = self.runner_telemetry_sink();
         let mut telemetry = move |event| {
@@ -1083,7 +1115,6 @@ impl Agent {
         let task_id = self.task_id;
         let context_window = self.context_window();
         let config = &self.config;
-        let summarizer = self.compaction_summarizer_config.as_deref();
         let mut settle = |settlement| {
             record_turn_usage(
                 &mut self.observer,
@@ -1102,11 +1133,79 @@ impl Agent {
             &mut telemetry,
             &mut settle,
         )
-        .map_err(|error| SummaryFailure::new(SummaryFailureClass::Unsupported, error))?;
+        .map_err(|error| SummaryFailure::new(SummaryFailureClass::Unsupported, error))?
+        .with_continuation(continuation);
         let timeout = self
             .resolved_compaction_policy
             .map_or(DEFAULT_SUMMARY_TIMEOUT, |policy| policy.summary_timeout);
-        compaction::summarize(prepared, &mut caller, timeout).await
+        compaction::summarize(prepared, strategy, &mut caller, timeout).await
+    }
+
+    fn resolve_summary_strategy(
+        &self,
+        turn_mode: TurnMode,
+    ) -> Result<SummaryStrategy, SummaryFailure> {
+        let configured = self
+            .resolved_compaction_policy
+            .map_or(CompactionStrategy::Auto, |policy| policy.strategy);
+        if configured == CompactionStrategy::Transcript {
+            return Ok(SummaryStrategy::Transcript);
+        }
+        if let Some(reason) = self.continuation_incompatibility(turn_mode) {
+            if configured == CompactionStrategy::Auto {
+                return Ok(SummaryStrategy::Transcript);
+            }
+            return Err(SummaryFailure::new(
+                SummaryFailureClass::Unsupported,
+                reason,
+            ));
+        }
+        Ok(SummaryStrategy::Continuation {
+            fallback_to_transcript: configured == CompactionStrategy::Auto,
+        })
+    }
+
+    fn continuation_incompatibility(&self, turn_mode: TurnMode) -> Option<&'static str> {
+        if self.compaction_summarizer_config.is_some() {
+            return Some(
+                "separate summarizer settings (model, profile, or reasoning_effort) are incompatible with continuation; remove them or set `[compaction] strategy = \"transcript\"`",
+            );
+        }
+        if self.native_constraint_attached(turn_mode) {
+            return Some(
+                "a native output-schema constraint is attached to this request; continuation cannot preserve that prefix while requesting summary prose. Set `[compaction] strategy = \"transcript\"` or retry without `--output-schema`",
+            );
+        }
+        let has_tools = !turn_mode.tools_disabled() && !self.tools.definitions().is_empty();
+        if has_tools && matches!(self.tool_choice, Some(ToolChoice::Required)) {
+            return Some(
+                "this run forces a tool call (`--tool-choice required`); continuation preserves compatible tool definitions without executing tools. Use automatic tool choice or set `[compaction] strategy = \"transcript\"`",
+            );
+        }
+        None
+    }
+
+    fn build_continuation_base(
+        &self,
+        turn_mode: TurnMode,
+        summary_config: &crate::config::model::ResolvedModelConfig,
+    ) -> Result<ContinuationBase, SummaryFailure> {
+        let overrides = RequestOverrides::new(
+            summary_config.model_config.max_output_tokens,
+            summary_config.model_config.reasoning_max_tokens,
+        );
+        let (body, history_items) = self
+            .build_live_request_body(turn_mode, summary_config, &overrides)
+            .map_err(|error| {
+                SummaryFailure::new(
+                    SummaryFailureClass::Unsupported,
+                    format!("failed to build the continuation request prefix: {error}"),
+                )
+            })?;
+        Ok(ContinuationBase {
+            body,
+            history_items: history_items.saturating_add(1),
+        })
     }
 
     /// Emit a failed end record, which is best-effort only when the writer is

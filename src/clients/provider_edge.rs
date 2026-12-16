@@ -33,6 +33,8 @@ pub(super) struct TurnRequest<'a> {
     pub(super) tool_choice: Option<ToolChoice>,
     pub(super) constraint: Option<FinalOutputConstraint<'a>>,
     pub(super) stream: bool,
+    pub(super) body: Option<&'a [u8]>,
+    pub(super) history_items: Option<usize>,
 }
 
 impl<'a> TurnRequest<'a> {
@@ -51,7 +53,19 @@ impl<'a> TurnRequest<'a> {
             tool_choice,
             constraint,
             stream,
+            body: None,
+            history_items: None,
         }
+    }
+
+    pub(super) const fn with_body(mut self, body: &'a [u8], history_items: usize) -> Self {
+        self.body = Some(body);
+        self.history_items = Some(history_items);
+        self
+    }
+
+    pub(super) fn history_item_count(&self) -> usize {
+        self.history_items.unwrap_or(self.history.len())
     }
 }
 
@@ -202,6 +216,11 @@ impl Backend {
         request: &TurnRequest<'_>,
         overrides: &RequestOverrides,
     ) -> anyhow::Result<reqwest::Response> {
+        if let Some(body) = request.body {
+            return self
+                .send_request_json(client, request.config, session_id, body.to_vec())
+                .await;
+        }
         let body = self.build_request_json(request, overrides)?;
         self.send_request_json(client, request.config, session_id, body)
             .await

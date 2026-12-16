@@ -203,67 +203,12 @@ pub fn append_user_message(
     session_id: Uuid,
     instruction: &str,
 ) -> Result<Vec<u8>, RequestReuseError> {
-    let mut body: serde_json::Value =
-        serde_json::from_str(&capture.body).map_err(|error| RequestReuseError::Incompatible {
-            session_id,
-            detail: format!("captured request body is not valid JSON: {error}"),
-        })?;
-    match capture.backend.as_str() {
-        "chat_completions" => append_chat_message(&mut body, instruction, session_id)?,
-        "responses" => append_responses_message(&mut body, instruction, session_id)?,
-        other => {
-            return Err(RequestReuseError::Incompatible {
-                session_id,
-                detail: format!("unsupported captured backend '{other}'"),
-            });
-        },
-    }
-    serde_json::to_vec(&body).map_err(|error| RequestReuseError::Incompatible {
-        session_id,
-        detail: format!("failed to serialize the reused request: {error}"),
-    })
-}
-
-fn append_chat_message(
-    body: &mut serde_json::Value,
-    instruction: &str,
-    session_id: Uuid,
-) -> Result<(), RequestReuseError> {
-    let messages = body
-        .get_mut("messages")
-        .and_then(serde_json::Value::as_array_mut)
-        .ok_or_else(|| RequestReuseError::Incompatible {
-            session_id,
-            detail: "captured Chat Completions body has no messages array".to_string(),
-        })?;
-    messages.push(serde_json::json!({
-        "role": "user",
-        "content": instruction,
-    }));
-    Ok(())
-}
-
-fn append_responses_message(
-    body: &mut serde_json::Value,
-    instruction: &str,
-    session_id: Uuid,
-) -> Result<(), RequestReuseError> {
-    let input = body
-        .get_mut("input")
-        .and_then(serde_json::Value::as_array_mut)
-        .ok_or_else(|| RequestReuseError::Incompatible {
-            session_id,
-            detail: "captured Responses body has no input array".to_string(),
-        })?;
-    input.push(serde_json::json!({
-        "type": "message",
-        "role": "user",
-        "content": [{
-            "type": "input_text",
-            "text": instruction,
-        }],
-    }));
-    Ok(())
+    crate::clients::request_body::append_user_message(
+        capture.body.as_bytes(),
+        &capture.backend,
+        instruction,
+    )
+    .map_err(|detail| RequestReuseError::Incompatible { session_id, detail })
 }
 
 fn read_capture_file(path: &Path, session_id: Uuid) -> Result<Vec<u8>, RequestReuseError> {

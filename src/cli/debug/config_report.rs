@@ -24,7 +24,9 @@ use crate::cli::{
 use crate::clients::{GrantReport, SandboxPolicy, builtin_tool_inventory};
 use crate::config::hooks::{HookGroup, HookMatcher, HooksLoader};
 use crate::config::settings::MAX_IMAGE_EDGE;
-use crate::config::settings::{JudgeSettings, LoadedSettings, ResolvedImagePolicy, ResolvedLimits};
+use crate::config::settings::{
+    CompactionStrategy, JudgeSettings, LoadedSettings, ResolvedImagePolicy, ResolvedLimits,
+};
 use crate::config::skills::{
     SkillCatalog, SkillConfig, SkillDiagnostic, discover_skills_with_paths, parse_skill_path_list,
 };
@@ -266,6 +268,7 @@ impl ImagesSnapshot {
 #[derive(Debug, Serialize)]
 struct CompactionSnapshot {
     enabled: bool,
+    strategy: CompactionStrategy,
     soft_tokens: Option<u64>,
     soft_percent: Option<u8>,
     mid_task_tokens: Option<u64>,
@@ -318,6 +321,7 @@ impl CompactionSnapshot {
         };
         Self {
             enabled: policy.enabled,
+            strategy: policy.strategy,
             soft_tokens: policy.soft_tokens,
             soft_percent: policy.soft_percent,
             mid_task_tokens: policy.mid_task_tokens,
@@ -1181,8 +1185,9 @@ impl ConfigReport {
         let compaction = &self.settings.compaction;
         _ = writeln!(
             output,
-            "  compaction: enabled={}, soft_tokens={}, soft_percent={}, mid_task_tokens={}, mid_task_percent={}, threshold_percent={}, trigger_tokens={}, keep_recent_tokens={}, summary_tokens={}, summary_timeout_secs={}",
+            "  compaction: enabled={}, strategy={}, soft_tokens={}, soft_percent={}, mid_task_tokens={}, mid_task_percent={}, threshold_percent={}, trigger_tokens={}, keep_recent_tokens={}, summary_tokens={}, summary_timeout_secs={}",
             compaction.enabled,
+            compaction.strategy.as_str(),
             option_label(compaction.soft_tokens, "unset"),
             option_label(compaction.soft_percent, "unset"),
             option_label(compaction.mid_task_tokens, "unset"),

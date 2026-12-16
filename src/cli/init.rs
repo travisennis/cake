@@ -599,13 +599,21 @@ const DEFAULT_SETTINGS: &str = r#"# Cake project settings, created by `cake init
 # targets. Existing checkpoints still restore when enabled = false. See
 # docs/configuration.md.
 # A selected profile can also set [profiles.NAME.compaction]; profile values
-# override top-level values per key. model selects a [[models]] entry for
-# checkpoint summaries;
-# profile contributes only its default_model when model is absent. Either one
-# falls back to the conversation model, and reasoning_effort overrides the
-# selected model's effort. Summary calls still carry no tools, hooks, or schema.
+# override top-level values per key. strategy selects the built-in summary
+# strategy: auto uses same-session continuation when compatible and falls back
+# to bounded transcript summaries; continuation requires the conversation
+# provider/model and a compatible live prefix; transcript always sends bounded
+# separate transcript requests. Continuation preserves compatible tool
+# definitions without executing tools, hooks, or schema, and streams internally
+# when the model streams. A separate summarizer uses transcript mode. model
+# selects a [[models]] entry for checkpoint summaries; profile contributes only
+# its default_model when model is absent. Either one falls back to the
+# conversation model, and reasoning_effort overrides the selected model's
+# effort. Summary calls disable hooks and schema; transcript calls also carry no
+# tools.
 # [compaction]
 # enabled = false          # opt in to automatic adaptive compaction
+# strategy = "auto"        # auto, continuation, or transcript
 # soft_tokens = 80000      # post-task soft threshold; 25% of window up to 80k by default
 # soft_percent = 25        # alternative soft threshold as a percent of context_window
 # mid_task_tokens = 160000 # best-effort mid-task threshold; 80% of window by default

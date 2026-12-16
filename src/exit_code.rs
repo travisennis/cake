@@ -244,6 +244,7 @@ const fn classify_settings_error(error: &SettingsError) -> u8 {
         | SettingsError::UnknownProfile { .. }
         | SettingsError::DefaultModelNotFound { .. }
         | SettingsError::CompactionModelNotFound { .. }
+        | SettingsError::CompactionStrategyConflict { .. }
         | SettingsError::JudgeModelNotFound { .. }
         | SettingsError::InvalidGateConfiguration { .. }
         | SettingsError::ParseError(_)

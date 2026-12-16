@@ -25,6 +25,7 @@ mod prompt_images;
 mod provider_edge;
 mod provider_strategy;
 mod provider_stream;
+pub mod request_body;
 pub mod response_stall;
 mod responses;
 mod responses_types;

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,6 +27,7 @@ use crate::clients::tools::{
     read_extract_path, schedule_tool_calls,
 };
 use crate::concurrency::MAX_CONCURRENT_AGENT_OPERATIONS;
+use crate::config::model::ResolvedModelConfig;
 use crate::config::output_schema::{OutputSchema, OutputSchemaError};
 use crate::hooks::{HookRunner, ToolHookPlan};
 use crate::session_telemetry::{
@@ -368,6 +370,52 @@ impl Agent {
         Ok(trimmed.to_string())
     }
 
+    /// Project the live conversation exactly as the coming turn will send it,
+    /// including the active checkpoint, tool-output projection, and image plan.
+    pub(super) fn live_request_history(
+        &self,
+        turn_mode: TurnMode,
+    ) -> anyhow::Result<Cow<'_, [ConversationItem]>> {
+        let history = self
+            .conversation
+            .request_context(self.tool_projection_available(turn_mode));
+        if self.config.model_config.supports_images {
+            Ok(prune_request_with_plan(history, &self.image_policy)?.history)
+        } else {
+            Ok(history)
+        }
+    }
+
+    /// Build the exact provider request body for the live turn state with one
+    /// configuration and transport overrides.
+    pub(super) fn build_live_request_body(
+        &self,
+        turn_mode: TurnMode,
+        config: &ResolvedModelConfig,
+        overrides: &RequestOverrides,
+    ) -> anyhow::Result<(Vec<u8>, usize)> {
+        let history = self.live_request_history(turn_mode)?;
+        let tools = tool_definitions_for_turn(&self.tools, turn_mode);
+        let native_constraint_attached = self.native_constraint_attached(turn_mode);
+        let constraint = final_output_constraint_for_turn(
+            self.output_schema.as_deref(),
+            native_constraint_attached,
+        );
+        let request = TurnRequest::new(
+            config,
+            &history,
+            tools,
+            self.tool_choice,
+            constraint,
+            config.model_config.stream,
+        );
+        let body = self
+            .runner
+            .backend()
+            .build_request_json(&request, overrides)?;
+        Ok((body, history.len()))
+    }
+
     /// Record the body the next normal main-agent request would send.
     ///
     /// The capture is rebuilt after the final turn, so it includes the accepted
@@ -377,43 +425,12 @@ impl Agent {
             self.request_capture = None;
             return;
         }
-        let history = self
-            .conversation
-            .request_context(self.tool_projection_available(TurnMode::Normal));
-        let history = if self.config.model_config.supports_images {
-            match prune_request_with_plan(history, &self.image_policy) {
-                Ok(plan) => plan.history,
-                Err(error) => {
-                    tracing::debug!(
-                        target: "cake",
-                        error = %error,
-                        "Skipping request capture after an image planning failure"
-                    );
-                    return;
-                },
-            }
-        } else {
-            history
-        };
-        let tools = tool_definitions_for_turn(&self.tools, TurnMode::Normal);
-        let request = TurnRequest::new(
-            &self.config,
-            &history,
-            tools,
-            self.tool_choice,
-            None,
-            self.config.model_config.stream,
-        );
         let overrides = RequestOverrides::new(
             self.config.model_config.max_output_tokens,
             self.config.model_config.reasoning_max_tokens,
         );
-        match self
-            .runner
-            .backend()
-            .build_request_json(&request, &overrides)
-        {
-            Ok(body) => {
+        match self.build_live_request_body(TurnMode::Normal, &self.config, &overrides) {
+            Ok((body, _)) => {
                 self.request_capture = Some(RequestCapture {
                     body,
                     turn: self.turn_count,

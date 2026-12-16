@@ -870,6 +870,37 @@ impl Default for ResolvedImagePolicy {
     }
 }
 
+/// Built-in strategy for generating checkpoint summaries.
+///
+/// `Auto` uses same-session continuation when the live request prefix is
+/// compatible and falls back to bounded transcript summaries otherwise.
+/// `Continuation` requires the live provider, model, and prefix and rejects
+/// incompatible settings explicitly. `Transcript` always uses bounded
+/// separate transcript requests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionStrategy {
+    /// Use continuation when compatible and fall back to transcript.
+    #[default]
+    Auto,
+    /// Continue the live session and request prefix.
+    Continuation,
+    /// Summarize bounded transcript batches in separate requests.
+    Transcript,
+}
+
+impl CompactionStrategy {
+    /// The serialized strategy name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Continuation => "continuation",
+            Self::Transcript => "transcript",
+        }
+    }
+}
+
 /// TOML-facing automatic compaction overlay.
 ///
 /// Each key is optional so a project or profile section overrides only the
@@ -883,6 +914,9 @@ pub struct CompactionSettingsOverlay {
     /// Whether automatic compaction runs.
     #[serde(default)]
     pub enabled: Option<bool>,
+    /// Built-in summary generation strategy.
+    #[serde(default)]
+    pub strategy: Option<CompactionStrategy>,
     /// Absolute soft threshold: compact after a successful task when the
     /// projected request reaches this line.
     #[serde(default)]
@@ -973,6 +1007,7 @@ impl CompactionSettingsOverlay {
         };
         let incoming = incoming.normalized();
         merge_present(&mut self.enabled, incoming.enabled);
+        merge_present(&mut self.strategy, incoming.strategy);
         merge_present(&mut self.soft_tokens, incoming.soft_tokens);
         merge_present(&mut self.soft_percent, incoming.soft_percent);
         merge_present(&mut self.mid_task_tokens, incoming.mid_task_tokens);
@@ -1003,6 +1038,10 @@ impl CompactionSettingsOverlay {
             enabled: match self.enabled {
                 Some(enabled) => enabled,
                 None => false,
+            },
+            strategy: match self.strategy {
+                Some(strategy) => strategy,
+                None => CompactionStrategy::Auto,
             },
             soft_tokens: Self::first_tokens(self.soft_tokens, self.trigger_tokens),
             soft_percent: Self::first_percent(self.soft_percent, self.threshold_percent),
@@ -1137,6 +1176,8 @@ pub const DEFAULT_SUMMARY_TIMEOUT_SECS: u64 = 180;
 pub struct CompactionPolicy {
     /// Whether automatic compaction runs.
     pub enabled: bool,
+    /// Built-in summary generation strategy.
+    pub strategy: CompactionStrategy,
     /// Absolute soft threshold, when configured.
     pub soft_tokens: Option<u64>,
     /// Soft threshold as a percentage of the context window, when configured.
@@ -1158,6 +1199,7 @@ impl Default for CompactionPolicy {
     fn default() -> Self {
         Self {
             enabled: false,
+            strategy: CompactionStrategy::Auto,
             soft_tokens: None,
             soft_percent: None,
             mid_task_tokens: None,
@@ -1245,6 +1287,7 @@ impl CompactionPolicy {
 
         Ok(ResolvedCompactionPolicy {
             enabled: self.enabled,
+            strategy: self.strategy,
             soft_tokens,
             mid_task_tokens,
             safety_tokens,
@@ -1371,6 +1414,8 @@ impl CompactionPolicy {
 pub struct ResolvedCompactionPolicy {
     /// Whether automatic compaction runs.
     pub enabled: bool,
+    /// Built-in summary generation strategy.
+    pub strategy: CompactionStrategy,
     /// Effective soft threshold, when the policy or window supplies one.
     pub soft_tokens: Option<u64>,
     /// Effective mid-task threshold, when the policy or window supplies one.
@@ -1999,6 +2044,11 @@ pub enum SettingsError {
     CompactionModelNotFound { name: String },
 
     #[error(
+        "[compaction] strategy = \"continuation\" cannot be combined with separate summarizer settings ({settings}); remove them or set strategy = \"transcript\" or \"auto\"."
+    )]
+    CompactionStrategyConflict { settings: String },
+
+    #[error(
         "Judge model '{name}' not found in models list. \
          [tools.bash.judge] model takes a [[models]] name, like default_model; \
          define a [[models]] entry with name = \"{name}\", or remove the \
@@ -2319,6 +2369,7 @@ impl SettingsLoader {
         if let Some(name) = acc.compaction.model.as_deref() {
             Self::validate_summarizer_model_name(name, acc)?;
         }
+        Self::validate_continuation_summarizer(acc)?;
         let Some(profile) = acc.compaction.profile.as_deref() else {
             return Ok(());
         };
@@ -2332,6 +2383,28 @@ impl SettingsLoader {
             Self::validate_summarizer_model_name(name, acc)?;
         }
         Ok(())
+    }
+
+    fn validate_continuation_summarizer(acc: &SettingsAccumulator) -> Result<(), SettingsError> {
+        if acc.compaction.strategy != Some(CompactionStrategy::Continuation) {
+            return Ok(());
+        }
+        let mut keys = Vec::new();
+        if acc.compaction.model.is_some() {
+            keys.push("model");
+        }
+        if acc.compaction.profile.is_some() {
+            keys.push("profile");
+        }
+        if acc.compaction.reasoning_effort.is_some() {
+            keys.push("reasoning_effort");
+        }
+        if keys.is_empty() {
+            return Ok(());
+        }
+        Err(SettingsError::CompactionStrategyConflict {
+            settings: keys.join(", "),
+        })
     }
 
     fn validate_summarizer_model_name(
