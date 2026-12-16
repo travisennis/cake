@@ -7,16 +7,12 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 
 use crate::cli::checkpoint::checkpoint_command;
+use crate::cli::session_discovery::{DiscoveryWarnings, for_each_session_file, header_error};
 use crate::cli::{
-    CHECK_SESSIONS_DIRECTORY, CHECK_SESSIONS_DISCOVERY, CmdRunner, CommandRunOptions,
-    DiagnosticCheck, DiagnosticDocument, report_failure,
+    CHECK_SESSIONS_DIRECTORY, CmdRunner, CommandRunOptions, DiagnosticDocument, report_failure,
 };
 use crate::config::DataDir;
-use crate::config::session_jsonl::{HeaderError, SessionHeader};
-
-/// Maximum number of discovery failures reported by one listing. The last
-/// retained warning names any that were omitted.
-const MAX_DISCOVERY_WARNINGS: usize = 8;
+use crate::config::session_jsonl::SessionHeader;
 
 /// Session browsing commands.
 #[derive(Clone, Debug, Parser)]
@@ -87,7 +83,7 @@ fn list_sessions_command(data_dir: &DataDir, json: bool) -> anyhow::Result<()> {
     let listing = list_sessions(data_dir, &current_dir)
         .map_err(|error| report_failure(json, "sessions list", CHECK_SESSIONS_DIRECTORY, error))?;
     if !json {
-        for warning in listing.warning_messages() {
+        for warning in listing.warnings.warning_messages() {
             eprintln!("warning: {warning}");
         }
     }
@@ -111,39 +107,7 @@ struct SessionInfo {
 #[derive(Debug, Default)]
 struct SessionListing {
     sessions: Vec<SessionInfo>,
-    warnings: Vec<String>,
-}
-
-impl SessionListing {
-    fn warn_file(&mut self, path: &Path, error: &anyhow::Error) {
-        self.warnings.push(format!(
-            "could not inspect session file {}: {error:#}",
-            path.display()
-        ));
-    }
-
-    fn warn_entry(&mut self, directory: &Path, error: &std::io::Error) {
-        self.warnings.push(format!(
-            "could not inspect sessions directory entry from {}: {error}",
-            directory.display()
-        ));
-    }
-
-    /// Sorted, bounded warnings. The last retained warning names any omitted
-    /// failures so a truncated list is still diagnosable.
-    fn warning_messages(&self) -> Vec<String> {
-        let mut messages = self.warnings.clone();
-        messages.sort();
-        if messages.len() > MAX_DISCOVERY_WARNINGS {
-            let omitted = messages.len() - MAX_DISCOVERY_WARNINGS;
-            messages.truncate(MAX_DISCOVERY_WARNINGS);
-            let omitted_note = format!("; {omitted} more discovery failures not shown");
-            if let Some(last) = messages.last_mut() {
-                last.push_str(&omitted_note);
-            }
-        }
-        messages
-    }
+    warnings: DiscoveryWarnings,
 }
 
 /// Scan session files, filter by working directory, and return sorted session
@@ -151,44 +115,34 @@ impl SessionListing {
 /// filtering is intentional and stays quiet.
 fn list_sessions(data_dir: &DataDir, working_dir: &Path) -> anyhow::Result<SessionListing> {
     let sessions_dir = data_dir.sessions_dir();
-    let mut listing = SessionListing::default();
+    let mut sessions = Vec::new();
+    let mut warnings = DiscoveryWarnings::default();
 
-    let entries = match std::fs::read_dir(&sessions_dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(listing),
-        Err(error) => {
-            return Err(anyhow::anyhow!(
-                "Failed to read sessions directory: {error}"
-            ));
-        },
-    };
+    for_each_session_file(&sessions_dir, &mut warnings, |path, warnings| {
+        collect_session(&mut sessions, warnings, path, working_dir);
+    })?;
 
-    for entry in entries {
-        match entry {
-            Ok(entry) => collect_session(&mut listing, &entry.path(), working_dir),
-            Err(error) => listing.warn_entry(&sessions_dir, &error),
-        }
-    }
-
-    listing.sessions.sort_by(|left, right| {
+    sessions.sort_by(|left, right| {
         right
             .timestamp
             .cmp(&left.timestamp)
             .then_with(|| left.session_id.cmp(&right.session_id))
     });
 
-    Ok(listing)
+    Ok(SessionListing { sessions, warnings })
 }
 
-/// Inspect one directory entry, recording a session or a discovery warning.
-fn collect_session(listing: &mut SessionListing, path: &Path, working_dir: &Path) {
-    if path.extension().is_none_or(|ext| ext != "jsonl") {
-        return;
-    }
+/// Inspect one session file, recording a session or a discovery warning.
+fn collect_session(
+    sessions: &mut Vec<SessionInfo>,
+    warnings: &mut DiscoveryWarnings,
+    path: &Path,
+    working_dir: &Path,
+) {
     match read_session_info(path, working_dir) {
-        Ok(Some(info)) => listing.sessions.push(info),
+        Ok(Some(info)) => sessions.push(info),
         Ok(None) => {},
-        Err(error) => listing.warn_file(path, &error),
+        Err(error) => warnings.warn_file(path, &error),
     }
 }
 
@@ -212,25 +166,6 @@ fn read_session_info(path: &Path, working_dir: &Path) -> anyhow::Result<Option<S
         timestamp: header.timestamp,
         first_prompt: first_prompt.unwrap_or_default(),
     }))
-}
-
-fn header_error(error: HeaderError) -> anyhow::Error {
-    match error {
-        HeaderError::Empty => anyhow::anyhow!("session file is empty"),
-        HeaderError::NotUtf8 => anyhow::anyhow!("session file header is not valid UTF-8"),
-        HeaderError::Read(source) => {
-            anyhow::anyhow!("failed to read session header: {source}")
-        },
-        HeaderError::NotSessionMeta => anyhow::anyhow!(
-            "unsupported or legacy session file format: expected session_meta as first record"
-        ),
-        HeaderError::UnsupportedVersion { found, expected } => {
-            anyhow::anyhow!("Unsupported session format_version: {found} (expected {expected})")
-        },
-        HeaderError::Parse(source) => {
-            anyhow::anyhow!("failed to parse session header: {source}")
-        },
-    }
 }
 
 /// Read lines after the `session_meta` to find the first `message` with `role: "user"`.
@@ -293,11 +228,7 @@ fn format_sessions_table(sessions: &[SessionInfo]) -> String {
 /// The order is the listing order, so the document is stable for a given set of
 /// session files.
 fn render_sessions_json(listing: &SessionListing) -> anyhow::Result<String> {
-    let checks = listing
-        .warning_messages()
-        .into_iter()
-        .map(|message| DiagnosticCheck::warning(CHECK_SESSIONS_DISCOVERY, message))
-        .collect();
+    let checks = listing.warnings.warning_checks();
     DiagnosticDocument::new(
         "sessions list",
         serde_json::json!({ "count": listing.sessions.len() }),

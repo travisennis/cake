@@ -24,12 +24,14 @@ pub mod request_reuse;
 mod run_mode;
 mod sandbox_grants;
 pub mod serve;
+mod session_discovery;
 mod session_factory;
 pub use session_factory::RunInputs;
 pub use session_factory::RunSession;
 mod sessions;
 mod settings;
 mod trust;
+mod usage;
 
 #[doc(inline)]
 pub use bash::BashCommand;
@@ -52,8 +54,9 @@ pub use diagnostic::{
     CHECK_SESSIONS_CHECKPOINT, CHECK_SESSIONS_DIRECTORY, CHECK_SESSIONS_DISCOVERY,
     CHECK_SETTINGS_GLOBAL, CHECK_SETTINGS_LOAD_FAILED, CHECK_SETTINGS_PROFILE,
     CHECK_SETTINGS_PROJECT, CHECK_SETTINGS_UNKNOWN_KEY, CHECK_SKILLS_DISCOVERY,
-    CHECK_SKILLS_PROJECT_TRUST, CHECK_TOOLS_SELECTION, DiagnosticCheck, DiagnosticDocument,
-    DiagnosticFix, DiagnosticStatus, report_failure, settings_warnings,
+    CHECK_SKILLS_PROJECT_TRUST, CHECK_TOOLS_SELECTION, CHECK_USAGE_NO_READABLE_SESSIONS,
+    DiagnosticCheck, DiagnosticDocument, DiagnosticFix, DiagnosticStatus, report_failure,
+    settings_warnings,
 };
 pub use doctor::DoctorCommand;
 pub use gates::GatesCommand;
@@ -66,6 +69,7 @@ pub use replay::{ReplayCommand, ReplayError};
 pub use serve::ServeCommand;
 pub use sessions::SessionsCommand;
 pub use trust::TrustCommand;
+pub use usage::{UsageCommand, UsageError};
 
 pub use run_mode::{RunMode, SessionPersistencePlan};
 pub use sandbox_grants::{SandboxGrantError, prepare_user_skills_dir, prepare_writable_dirs};
@@ -115,6 +119,8 @@ pub enum Commands {
     Debug(DebugCommand),
     /// Session browsing commands
     Sessions(SessionsCommand),
+    /// Report cached session token usage
+    Usage(UsageCommand),
     /// Inspect and explain Bash command-safety decisions
     Bash(BashCommand),
     /// Inspect and validate configured policy gates
@@ -148,6 +154,7 @@ impl Commands {
             Self::Doctor(_) => "doctor",
             Self::Debug(_) => "debug",
             Self::Sessions(_) => "sessions",
+            Self::Usage(_) => "usage",
             Self::Bash(_) => "bash",
             Self::Gates(_) => "gates",
             Self::Init(_) => "init",
@@ -165,9 +172,11 @@ impl Commands {
             Self::Doctor(_) | Self::Debug(_) | Self::Mcp(_) => ProjectConfigUse::Inspect,
             Self::Bash(_) | Self::Serve(_) => ProjectConfigUse::Enforce,
             Self::Gates(command) => command.project_config_use(),
-            Self::Sessions(_) | Self::Init(_) | Self::Replay(_) | Self::Trust(_) => {
-                ProjectConfigUse::Unused
-            },
+            Self::Sessions(_)
+            | Self::Usage(_)
+            | Self::Init(_)
+            | Self::Replay(_)
+            | Self::Trust(_) => ProjectConfigUse::Unused,
         }
     }
 
@@ -175,7 +184,7 @@ impl Commands {
     pub(crate) const fn rejects_project_trust_flags(&self) -> bool {
         matches!(
             self,
-            Self::Sessions(_) | Self::Init(_) | Self::Replay(_) | Self::Trust(_)
+            Self::Sessions(_) | Self::Usage(_) | Self::Init(_) | Self::Replay(_) | Self::Trust(_)
         )
     }
 
@@ -192,6 +201,7 @@ impl Commands {
             Self::Doctor(command) => command.run(data_dir, options).await,
             Self::Debug(command) => command.run(data_dir, options).await,
             Self::Sessions(command) => command.run(data_dir, options).await,
+            Self::Usage(command) => command.run(data_dir, options).await,
             Self::Bash(command) => command.run(data_dir, options).await,
             Self::Gates(command) => command.run(data_dir, options).await,
             Self::Init(command) => command.run(data_dir, options).await,

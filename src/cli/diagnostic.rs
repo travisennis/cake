@@ -94,6 +94,10 @@ pub const CHECK_SESSIONS_DIRECTORY: &str = "sessions.directory_unreadable";
 /// during discovery.
 pub const CHECK_SESSIONS_DISCOVERY: &str = "sessions.discovery_failed";
 
+/// Check id for a usage invocation whose matching session candidates were all
+/// unreadable, or whose named session could not be read.
+pub const CHECK_USAGE_NO_READABLE_SESSIONS: &str = "usage.no_readable_sessions";
+
 /// Check id for a checkpoint append that failed.
 pub const CHECK_SESSIONS_CHECKPOINT: &str = "sessions.checkpoint_failed";
 

@@ -136,6 +136,10 @@ fn classify_cli_command_error(err: &anyhow::Error) -> Option<u8> {
         return Some(checkpoint_err.exit_code());
     }
 
+    if let Some(usage_err) = err.downcast_ref::<crate::cli::UsageError>() {
+        return Some(usage_err.exit_code());
+    }
+
     None
 }
 

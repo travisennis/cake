@@ -4,12 +4,12 @@
     {
       "file": "./src/cli/mod.rs",
       "function": "Commands::dispatch",
-      "cyclomatic": 11.0
+      "cyclomatic": 12.0
     },
     {
       "file": "./src/cli/mod.rs",
       "function": "Commands::name",
-      "cyclomatic": 11.0
+      "cyclomatic": 12.0
     },
     {
       "file": "./src/clients/retry.rs",
