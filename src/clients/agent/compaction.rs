@@ -1012,12 +1012,12 @@ impl Agent {
     ) -> anyhow::Result<AttemptOutcome> {
         tracing::warn!(target: "cake", %error, "Context compaction summary failed");
         let reason = match error.class() {
-            SummaryFailureClass::Unsupported | SummaryFailureClass::LimitExceeded => {
-                bounded_compaction_reason(&format!(
-                    "summary generation failed: {}",
-                    error.message()
-                ))
-            },
+            SummaryFailureClass::Unsupported
+            | SummaryFailureClass::LimitExceeded
+            | SummaryFailureClass::OverBudget => bounded_compaction_reason(&format!(
+                "summary generation failed: {}",
+                error.message()
+            )),
             _ => "summary generation failed".to_string(),
         };
         self.record_prepared_failure(started, kind, &reason, Some(error.class()))?;
