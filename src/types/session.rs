@@ -617,7 +617,10 @@ pub struct TaskCompleteData {
     pub outcome: TaskOutcome,
     pub duration_ms: u64,
     pub turn_count: u32,
-    pub tool_call_count: u32,
+    /// Number of tool calls executed during the task. Absent on historical
+    /// records written before the field replaced `num_turns`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_count: Option<u32>,
     pub session_id: String,
     pub task_id: String,
     pub usage: Usage,

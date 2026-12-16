@@ -1979,7 +1979,7 @@ impl Agent {
             outcome,
             duration_ms,
             turn_count: self.turn_count,
-            tool_call_count: self.tool_call_count,
+            tool_call_count: Some(self.tool_call_count),
             session_id: self.session_id.to_string(),
             task_id: self.task_id.to_string(),
             usage: self.total_usage,
