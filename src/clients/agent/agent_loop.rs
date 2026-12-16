@@ -1742,9 +1742,9 @@ fn cut_off_error(
 /// Build the neutral error for a discarded pressure response.
 ///
 /// It states the evidence the classifier established and the remedy, never a
-/// truncation cause. Resuming is not the remedy: the resumed request re-sends
-/// the same over-window input, so it would be discarded again. The session ID
-/// stays for inspection.
+/// truncation cause. The unchanged request is never resent after pressure:
+/// either the bounded overflow checkpoint committed a smaller projection or
+/// this error ends the invocation. The session ID stays for inspection.
 fn context_pressure_error(session_id: uuid::Uuid, pressure: ContextPressure) -> CutOffError {
     let detail = match pressure {
         ContextPressure::MeasuredInput {
@@ -1753,8 +1753,9 @@ fn context_pressure_error(session_id: uuid::Uuid, pressure: ContextPressure) -> 
         } => format!(
             "The model's response was discarded because the reported input \
              ({input_tokens} tokens) exceeded the configured context window \
-             ({context_window} tokens). Raise or remove the model's `context_window`, \
-             or start a new session; resuming this session re-sends the same input."
+             ({context_window} tokens). Cake did not resend the unchanged request. \
+             Lower `mid_task_tokens` or `soft_tokens` so a safe checkpoint can commit, \
+             raise or remove the model's `context_window`, or start a new session."
         ),
         ContextPressure::ProviderInputOverflow {
             input_tokens,
@@ -1762,13 +1763,15 @@ fn context_pressure_error(session_id: uuid::Uuid, pressure: ContextPressure) -> 
         } => format!(
             "The model's response was discarded because the provider rejected the \
              request: its input ({input_tokens} tokens) did not fit the context limit \
-             ({context_limit} tokens). Start a new session; resuming this session \
-             re-sends the same input."
+             ({context_limit} tokens). Cake did not resend the unchanged request. \
+             Lower `mid_task_tokens` or `soft_tokens` so a safe checkpoint can commit, \
+             raise the context limit, or start a new session."
         ),
         ContextPressure::ProviderContextFailure { code } => format!(
             "The model's response was discarded because the provider reported a \
-             context-length failure ({code}). Start a new session; resuming this \
-             session re-sends the same input."
+             context-length failure ({code}). Cake did not resend the unchanged request. \
+             Lower `mid_task_tokens` or `soft_tokens` so a safe checkpoint can commit, \
+             raise the context limit, or start a new session."
         ),
     };
     CutOffError::new(format!("{detail} Session: {session_id}."))

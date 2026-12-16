@@ -22,7 +22,9 @@ use anyhow::Context;
 use fs4::{FileExt, TryLockError};
 
 use crate::types::ProviderIdentity;
-use crate::types::compaction::{CompactionRecoveryEvidence, CompactionStatus, CompactionTrigger};
+use crate::types::compaction::{
+    CompactionEndData, CompactionRecoveryEvidence, CompactionStatus, CompactionTrigger,
+};
 use crate::types::session::{SessionRecordEvent, SessionSequence};
 use crate::types::{
     CompactionData, ContextIdentity, ContextProvenance, ContextSeed, GitState, Role, SessionRecord,
@@ -354,29 +356,69 @@ impl Session {
     ///
     /// A successful task whose final optional threshold attempt failed leaves
     /// a pending retry for the next task's first request. The latest
-    /// non-committed threshold estimate after the newest checkpoint feeds retry
-    /// suppression so repeated resume attempts do not loop.
+    /// non-committed optional and mid-task threshold estimates after the newest
+    /// checkpoint feed retry suppression so repeated resume attempts do not
+    /// loop. A successful task completion clears mid-task suppression while
+    /// preserving a pending optional retry.
     pub fn compaction_recovery_evidence(&self) -> CompactionRecoveryEvidence {
-        let mut latest_failed = None;
-        for record in &self.records {
+        let mut latest_optional = None;
+        let mut latest_mid_task = None;
+        for (index, record) in self.records.iter().enumerate() {
             match record {
-                SessionRecord::Compaction(_) => latest_failed = None,
+                SessionRecord::Compaction(_) => {
+                    latest_optional = None;
+                    latest_mid_task = None;
+                },
                 SessionRecord::CompactionEnd(data)
                     if data.trigger == CompactionTrigger::Threshold =>
                 {
-                    latest_failed = if data.status == CompactionStatus::Committed {
-                        None
+                    if data.status == CompactionStatus::Committed {
+                        latest_optional = None;
+                        latest_mid_task = None;
+                    } else if self.is_task_end_threshold_end(index, data) {
+                        latest_optional = data.estimated_before_tokens;
                     } else {
-                        data.estimated_before_tokens
-                    };
+                        latest_mid_task = data.estimated_before_tokens;
+                    }
+                },
+                SessionRecord::TaskComplete(data)
+                    if matches!(data.outcome, TaskOutcome::Success { .. }) =>
+                {
+                    latest_mid_task = None;
                 },
                 _ => {},
             }
         }
         CompactionRecoveryEvidence {
             pending_optional_retry: self.pending_optional_retry(),
-            last_failed_before_tokens: latest_failed,
+            last_optional_failed_before_tokens: latest_optional,
+            last_mid_task_failed_before_tokens: latest_mid_task,
         }
+    }
+
+    fn is_task_end_threshold_end(&self, index: usize, data: &CompactionEndData) -> bool {
+        let Some((complete_index, complete)) = self
+            .records
+            .iter()
+            .enumerate()
+            .skip(index.saturating_add(1))
+            .find_map(|(index, record)| match record {
+                SessionRecord::TaskComplete(complete) => Some((index, complete)),
+                _ => None,
+            })
+        else {
+            return false;
+        };
+        if complete.task_id != data.task_id
+            || !matches!(complete.outcome, TaskOutcome::Success { .. })
+        {
+            return false;
+        }
+        !self.records[index.saturating_add(1)..complete_index]
+            .iter()
+            .any(|record| {
+                !record.is_undelivered_prompt() && record.to_conversation_item().is_some()
+            })
     }
 
     fn pending_optional_retry(&self) -> bool {

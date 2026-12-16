@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::de::{self, Visitor};
-use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -876,8 +875,9 @@ impl Default for ResolvedImagePolicy {
 /// Each key is optional so a project or profile section overrides only the
 /// keys it sets. There is deliberately no `"unlimited"` sentinel: every budget
 /// remains a finite positive integer. `trigger_tokens` and `threshold_percent`
-/// are migration aliases for the soft threshold when the corresponding
-/// `soft_tokens` or `soft_percent` key is absent from the same source.
+/// are migration aliases for the soft threshold; `hard_tokens`, `hard_percent`,
+/// `hard_limit_tokens`, and `hard_limit_percent` are migration aliases for the
+/// mid-task threshold. A canonical key wins over its same-source aliases.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompactionSettingsOverlay {
     /// Whether automatic compaction runs.
@@ -890,17 +890,23 @@ pub struct CompactionSettingsOverlay {
     /// Soft threshold as a percentage of the model context window.
     #[serde(default)]
     pub soft_percent: Option<u8>,
-    /// Absolute hard threshold: compact before sending any request at or above
-    /// this line.
+    /// Absolute mid-task threshold: attempt best-effort compaction before a
+    /// provider request once the projected request reaches this line.
+    #[serde(default)]
+    pub mid_task_tokens: Option<PositiveLimit>,
+    /// Mid-task threshold as a percentage of the model context window.
+    #[serde(default)]
+    pub mid_task_percent: Option<u8>,
+    /// Legacy alias for [`Self::mid_task_tokens`].
     #[serde(default)]
     pub hard_tokens: Option<PositiveLimit>,
-    /// Hard threshold as a percentage of the model context window.
+    /// Legacy alias for [`Self::mid_task_percent`].
     #[serde(default)]
     pub hard_percent: Option<u8>,
-    /// Alias for [`Self::hard_tokens`].
+    /// Legacy alias for [`Self::mid_task_tokens`], below `hard_tokens`.
     #[serde(default)]
     pub hard_limit_tokens: Option<PositiveLimit>,
-    /// Alias for [`Self::hard_percent`].
+    /// Legacy alias for [`Self::mid_task_percent`], below `hard_percent`.
     #[serde(default)]
     pub hard_limit_percent: Option<u8>,
     /// Legacy alias for [`Self::soft_tokens`].
@@ -931,7 +937,7 @@ pub struct CompactionSettingsOverlay {
 }
 
 impl CompactionSettingsOverlay {
-    /// Normalize the legacy soft aliases into their canonical keys.
+    /// Normalize the legacy soft and mid-task aliases into canonical keys.
     const fn normalized(mut self) -> Self {
         if self.soft_tokens.is_none() {
             self.soft_tokens = self.trigger_tokens.take();
@@ -939,14 +945,22 @@ impl CompactionSettingsOverlay {
         if self.soft_percent.is_none() {
             self.soft_percent = self.threshold_percent.take();
         }
-        if self.hard_tokens.is_none() {
-            self.hard_tokens = self.hard_limit_tokens.take();
+        if self.mid_task_tokens.is_none() {
+            self.mid_task_tokens = match self.hard_tokens.take() {
+                Some(limit) => Some(limit),
+                None => self.hard_limit_tokens.take(),
+            };
         }
-        if self.hard_percent.is_none() {
-            self.hard_percent = self.hard_limit_percent.take();
+        if self.mid_task_percent.is_none() {
+            self.mid_task_percent = match self.hard_percent.take() {
+                Some(percent) => Some(percent),
+                None => self.hard_limit_percent.take(),
+            };
         }
         self.trigger_tokens = None;
         self.threshold_percent = None;
+        self.hard_tokens = None;
+        self.hard_percent = None;
         self.hard_limit_tokens = None;
         self.hard_limit_percent = None;
         self
@@ -961,8 +975,8 @@ impl CompactionSettingsOverlay {
         merge_present(&mut self.enabled, incoming.enabled);
         merge_present(&mut self.soft_tokens, incoming.soft_tokens);
         merge_present(&mut self.soft_percent, incoming.soft_percent);
-        merge_present(&mut self.hard_tokens, incoming.hard_tokens);
-        merge_present(&mut self.hard_percent, incoming.hard_percent);
+        merge_present(&mut self.mid_task_tokens, incoming.mid_task_tokens);
+        merge_present(&mut self.mid_task_percent, incoming.mid_task_percent);
         merge_present(&mut self.keep_recent_tokens, incoming.keep_recent_tokens);
         merge_present(&mut self.summary_tokens, incoming.summary_tokens);
         merge_present(
@@ -978,7 +992,7 @@ impl CompactionSettingsOverlay {
     ///
     /// `enabled` becomes [`CompactionPolicy::enabled`], `soft_tokens` and
     /// `soft_percent` become the absolute and percentage soft lines,
-    /// `hard_tokens` and `hard_percent` become the hard lines,
+    /// `mid_task_tokens` and `mid_task_percent` become the mid-task lines,
     /// `keep_recent_tokens` becomes the retained-tail target,
     /// `summary_tokens` becomes the summary-text target, and
     /// `summary_timeout_secs` becomes the total summary deadline. The
@@ -992,8 +1006,16 @@ impl CompactionSettingsOverlay {
             },
             soft_tokens: Self::first_tokens(self.soft_tokens, self.trigger_tokens),
             soft_percent: Self::first_percent(self.soft_percent, self.threshold_percent),
-            hard_tokens: Self::first_tokens(self.hard_tokens, self.hard_limit_tokens),
-            hard_percent: Self::first_percent(self.hard_percent, self.hard_limit_percent),
+            mid_task_tokens: Self::first_mid_task_tokens(
+                self.mid_task_tokens,
+                self.hard_tokens,
+                self.hard_limit_tokens,
+            ),
+            mid_task_percent: Self::first_mid_task_percent(
+                self.mid_task_percent,
+                self.hard_percent,
+                self.hard_limit_percent,
+            ),
             retained_tokens: Self::tokens_or(self.keep_recent_tokens, DEFAULT_RETAINED_TOKENS),
             summary_tokens: Self::tokens_or(self.summary_tokens, DEFAULT_SUMMARY_TOKENS),
             summary_timeout_secs: match self.summary_timeout_secs {
@@ -1024,6 +1046,28 @@ impl CompactionSettingsOverlay {
         match primary {
             Some(percent) => Some(percent),
             None => legacy,
+        }
+    }
+
+    const fn first_mid_task_tokens(
+        primary: Option<PositiveLimit>,
+        hard: Option<PositiveLimit>,
+        hard_limit: Option<PositiveLimit>,
+    ) -> Option<u64> {
+        match Self::first_tokens(primary, hard) {
+            Some(tokens) => Some(tokens),
+            None => Self::optional_tokens(hard_limit),
+        }
+    }
+
+    const fn first_mid_task_percent(
+        primary: Option<u8>,
+        hard: Option<u8>,
+        hard_limit: Option<u8>,
+    ) -> Option<u8> {
+        match Self::first_percent(primary, hard) {
+            Some(percent) => Some(percent),
+            None => hard_limit,
         }
     }
 
@@ -1068,11 +1112,12 @@ pub const DEFAULT_SOFT_PERCENT: u8 = 25;
 /// Default absolute ceiling for the soft threshold.
 pub const DEFAULT_SOFT_CEILING_TOKENS: u64 = 80_000;
 
-/// Default hard threshold percentage of the context window.
-pub const DEFAULT_HARD_PERCENT: u8 = 90;
+/// Default mid-task threshold percentage of the context window.
+pub const DEFAULT_MID_TASK_PERCENT: u8 = 80;
 
-/// Minimum share of the context window that remains above the hard threshold.
-pub const HARD_HEADROOM_PERCENT: u64 = 10;
+/// Share of the context window reserved above the derived safety limit for
+/// request overhead, estimation error, and recovery.
+pub const SAFETY_HEADROOM_PERCENT: u64 = 10;
 
 /// Default retained-tail token target.
 pub const DEFAULT_RETAINED_TOKENS: u64 = 20_000;
@@ -1083,14 +1128,12 @@ pub const DEFAULT_SUMMARY_TOKENS: u64 = 4_096;
 /// Default total wall-clock budget for one summary operation.
 pub const DEFAULT_SUMMARY_TIMEOUT_SECS: u64 = 180;
 
-const LEGACY_DIGEST_THRESHOLD_PERCENT: u8 = 80;
-
 /// A configured compaction policy before window resolution.
 ///
-/// Its serialized form preserves the legacy field set used by the session
-/// context-identity digest so stored sessions remain resumable across the
-/// adaptive-policy migration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Its canonical serialized form carries the current scheduling and budget
+/// fields. Session resume compatibility uses the separate legacy digest in
+/// `src/cli/context_identity.rs` instead of this serialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct CompactionPolicy {
     /// Whether automatic compaction runs.
     pub enabled: bool,
@@ -1098,10 +1141,11 @@ pub struct CompactionPolicy {
     pub soft_tokens: Option<u64>,
     /// Soft threshold as a percentage of the context window, when configured.
     pub soft_percent: Option<u8>,
-    /// Absolute hard threshold, when configured.
-    pub hard_tokens: Option<u64>,
-    /// Hard threshold as a percentage of the context window, when configured.
-    pub hard_percent: Option<u8>,
+    /// Absolute mid-task threshold, when configured.
+    pub mid_task_tokens: Option<u64>,
+    /// Mid-task threshold as a percentage of the context window, when
+    /// configured.
+    pub mid_task_percent: Option<u8>,
     /// Token target for the retained tail after a checkpoint.
     pub retained_tokens: u64,
     /// Token target for the generated summary text.
@@ -1116,8 +1160,8 @@ impl Default for CompactionPolicy {
             enabled: false,
             soft_tokens: None,
             soft_percent: None,
-            hard_tokens: None,
-            hard_percent: None,
+            mid_task_tokens: None,
+            mid_task_percent: None,
             retained_tokens: DEFAULT_RETAINED_TOKENS,
             summary_tokens: DEFAULT_SUMMARY_TOKENS,
             summary_timeout_secs: DEFAULT_SUMMARY_TIMEOUT_SECS,
@@ -1125,45 +1169,30 @@ impl Default for CompactionPolicy {
     }
 }
 
-impl Serialize for CompactionPolicy {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut state = serializer.serialize_struct("CompactionPolicy", 6)?;
-        state.serialize_field("enabled", &self.enabled)?;
-        state.serialize_field(
-            "threshold_percent",
-            &self.soft_percent.unwrap_or(LEGACY_DIGEST_THRESHOLD_PERCENT),
-        )?;
-        state.serialize_field("trigger_tokens", &self.soft_tokens)?;
-        state.serialize_field("retained_tokens", &self.retained_tokens)?;
-        state.serialize_field("summary_tokens", &self.summary_tokens)?;
-        state.serialize_field("summary_timeout_secs", &self.summary_timeout_secs)?;
-        state.end()
-    }
-}
-
 impl CompactionPolicy {
-    /// Validate the policy and resolve its soft and hard lines for a window.
+    /// Validate the policy and resolve its soft, mid-task, and safety lines.
     ///
     /// An absolute token setting wins over a percentage for the same line,
     /// preserving the legacy `trigger_tokens` precedence over
     /// `threshold_percent`. The soft default is the lower of
     /// [`DEFAULT_SOFT_PERCENT`] of the window and
-    /// [`DEFAULT_SOFT_CEILING_TOKENS`]. The hard default is
-    /// [`DEFAULT_HARD_PERCENT`] of the window. A known window must leave at
-    /// least [`HARD_HEADROOM_PERCENT`] above the hard line for fixed request
-    /// overhead, estimation error, and recovery. The preferred
-    /// post-compaction target is three quarters of the soft line. Hard and
-    /// provider-pressure recovery may fall back to three quarters of the hard
-    /// line when the preferred target cannot be reached, leaving a quarter of
-    /// the hard line as headroom below it. The retained tail is clamped to
-    /// one quarter of the window and the summary text to one sixteenth.
+    /// [`DEFAULT_SOFT_CEILING_TOKENS`]. The mid-task default is
+    /// [`DEFAULT_MID_TASK_PERCENT`] of the window, capped below the safety
+    /// limit. The safety limit is derived from the window with
+    /// [`SAFETY_HEADROOM_PERCENT`] reserved. Ordering is `soft < mid_task <
+    /// safety`. The preferred post-compaction target is three quarters of the
+    /// soft line. Mid-task, safety-line, and provider-pressure recovery may
+    /// fall back to three quarters of the mid-task line when the preferred
+    /// target cannot be reached, leaving a quarter of the mid-task line as
+    /// headroom below it. The retained tail is clamped to one quarter of the
+    /// window and the summary text to one sixteenth.
     ///
     /// # Errors
     ///
     /// Returns an error for any invalid or unsatisfiable policy.
     pub fn validate(self, window: Option<u32>) -> anyhow::Result<ResolvedCompactionPolicy> {
         Self::validate_percent("soft_percent", self.soft_percent)?;
-        Self::validate_percent("hard_percent", self.hard_percent)?;
+        Self::validate_percent("mid_task_percent", self.mid_task_percent)?;
         anyhow::ensure!(
             self.retained_tokens > 0,
             "compaction retained target must be positive"
@@ -1181,61 +1210,21 @@ impl CompactionPolicy {
             "compaction soft_tokens must be positive"
         );
         anyhow::ensure!(
-            self.hard_tokens.is_none_or(|tokens| tokens > 0),
-            "compaction hard_tokens must be positive"
+            self.mid_task_tokens.is_none_or(|tokens| tokens > 0),
+            "compaction mid_task_tokens must be positive"
         );
         if let Some(window) = window {
             anyhow::ensure!(window > 0, "compaction window must be positive");
         }
-
         let window_tokens = window.map(u64::from);
-        let soft_tokens = Self::resolve_line(
-            self.soft_tokens,
-            self.soft_percent,
-            window_tokens,
-            |window| {
-                window
-                    .saturating_mul(u64::from(DEFAULT_SOFT_PERCENT))
-                    .saturating_div(100)
-                    .min(DEFAULT_SOFT_CEILING_TOKENS)
-            },
-        );
-        let hard_tokens = Self::resolve_line(
-            self.hard_tokens,
-            self.hard_percent,
-            window_tokens,
-            |window| {
-                window
-                    .saturating_mul(u64::from(DEFAULT_HARD_PERCENT))
-                    .saturating_div(100)
-            },
-        );
-        if let Some(soft) = soft_tokens {
-            anyhow::ensure!(soft > 0, "compaction soft threshold must be positive");
-        }
-        if let Some(hard) = hard_tokens {
-            anyhow::ensure!(hard > 0, "compaction hard threshold must be positive");
-        }
-        if let (Some(soft), Some(hard)) = (soft_tokens, hard_tokens) {
-            anyhow::ensure!(
-                soft < hard,
-                "compaction soft threshold ({soft} tokens) must be below the hard threshold ({hard} tokens)"
-            );
-        }
-        if let (Some(hard), Some(window)) = (hard_tokens, window_tokens) {
-            let headroom = (window * HARD_HEADROOM_PERCENT / 100).max(1);
-            let ceiling = window.saturating_sub(headroom);
-            anyhow::ensure!(
-                hard <= ceiling,
-                "compaction hard threshold ({hard} tokens) must leave at least {headroom} tokens ({HARD_HEADROOM_PERCENT}% of the {window}-token window) for request overhead, estimation error, and recovery"
-            );
-        }
+        let (soft_tokens, mid_task_tokens, safety_tokens) =
+            self.resolve_thresholds(window_tokens)?;
         let target_tokens = soft_tokens.map(|soft| soft.saturating_mul(3) / 4);
         anyhow::ensure!(
             target_tokens.is_none_or(|target| target > 0),
             "compaction soft threshold produces a zero post-compaction target"
         );
-        let recovery_target_tokens = hard_tokens.map(|hard| hard.saturating_mul(3) / 4);
+        let recovery_target_tokens = mid_task_tokens.map(|mid| mid.saturating_mul(3) / 4);
 
         let retained_tokens = window.map_or(self.retained_tokens, |window| {
             self.retained_tokens.min(u64::from(window) / 4)
@@ -1257,13 +1246,98 @@ impl CompactionPolicy {
         Ok(ResolvedCompactionPolicy {
             enabled: self.enabled,
             soft_tokens,
-            hard_tokens,
+            mid_task_tokens,
+            safety_tokens,
             retained_tokens,
             summary_tokens,
             summary_timeout: Duration::from_secs(self.summary_timeout_secs),
             target_tokens,
             recovery_target_tokens,
         })
+    }
+
+    fn resolve_thresholds(
+        self,
+        window_tokens: Option<u64>,
+    ) -> anyhow::Result<(Option<u64>, Option<u64>, Option<u64>)> {
+        let safety_tokens = window_tokens.map(Self::safety_limit);
+        if let (Some(safety), Some(window)) = (safety_tokens, window_tokens) {
+            anyhow::ensure!(
+                safety > 0,
+                "compaction context_window ({window} tokens) leaves no room for a safety limit with {SAFETY_HEADROOM_PERCENT}% reserved"
+            );
+        }
+        let soft_tokens = Self::resolve_line(
+            self.soft_tokens,
+            self.soft_percent,
+            window_tokens,
+            |window| {
+                window
+                    .saturating_mul(u64::from(DEFAULT_SOFT_PERCENT))
+                    .saturating_div(100)
+                    .min(DEFAULT_SOFT_CEILING_TOKENS)
+            },
+        );
+        let mid_task_tokens = Self::resolve_line(
+            self.mid_task_tokens,
+            self.mid_task_percent,
+            window_tokens,
+            |window| {
+                let safety = Self::safety_limit(window);
+                window
+                    .saturating_mul(u64::from(DEFAULT_MID_TASK_PERCENT))
+                    .saturating_div(100)
+                    .min(safety.saturating_sub(1))
+            },
+        );
+        if let Some(soft) = soft_tokens {
+            anyhow::ensure!(soft > 0, "compaction soft threshold must be positive");
+        }
+        if let Some(mid_task) = mid_task_tokens {
+            anyhow::ensure!(
+                mid_task > 0,
+                "compaction mid-task threshold must be positive"
+            );
+        }
+        Self::validate_ordering(soft_tokens, mid_task_tokens, safety_tokens, window_tokens)?;
+        Ok((soft_tokens, mid_task_tokens, safety_tokens))
+    }
+
+    fn validate_ordering(
+        soft_tokens: Option<u64>,
+        mid_task_tokens: Option<u64>,
+        safety_tokens: Option<u64>,
+        window_tokens: Option<u64>,
+    ) -> anyhow::Result<()> {
+        if let (Some(soft), Some(safety)) = (soft_tokens, safety_tokens) {
+            let window_tokens = window_tokens.unwrap_or_default();
+            anyhow::ensure!(
+                soft < safety,
+                "compaction soft threshold ({soft} tokens; set with soft_tokens/soft_percent or legacy trigger_tokens/threshold_percent) is at or above the derived safety limit ({safety} tokens for the {window_tokens}-token context window with {SAFETY_HEADROOM_PERCENT}% reserved). Lower the soft threshold or raise the model's context_window."
+            );
+        }
+        if let (Some(mid_task), Some(safety)) = (mid_task_tokens, safety_tokens) {
+            let window_tokens = window_tokens.unwrap_or_default();
+            anyhow::ensure!(
+                mid_task < safety,
+                "compaction mid-task threshold ({mid_task} tokens; set with mid_task_tokens/mid_task_percent or legacy hard_tokens/hard_percent/hard_limit_tokens/hard_limit_percent) is at or above the derived safety limit ({safety} tokens for the {window_tokens}-token context window with {SAFETY_HEADROOM_PERCENT}% reserved). Lower the mid-task threshold or raise the model's context_window."
+            );
+        }
+        if let (Some(soft), Some(mid_task)) = (soft_tokens, mid_task_tokens) {
+            let safety_detail = safety_tokens
+                .map_or_else(String::new, |safety| format!(" < safety ({safety} tokens)"));
+            anyhow::ensure!(
+                soft < mid_task,
+                "compaction soft threshold ({soft} tokens; soft_tokens/soft_percent or legacy trigger_tokens/threshold_percent) must be below the mid-task threshold ({mid_task} tokens; mid_task_tokens/mid_task_percent or legacy hard_tokens/hard_percent/hard_limit_tokens/hard_limit_percent); ordering is soft < mid_task{safety_detail}"
+            );
+        }
+        Ok(())
+    }
+
+    const fn safety_limit(window: u64) -> u64 {
+        let headroom = window.saturating_mul(SAFETY_HEADROOM_PERCENT) / 100;
+        let headroom = if headroom == 0 { 1 } else { headroom };
+        window.saturating_sub(headroom)
     }
 
     fn validate_percent(name: &str, percent: Option<u8>) -> anyhow::Result<()> {
@@ -1299,8 +1373,11 @@ pub struct ResolvedCompactionPolicy {
     pub enabled: bool,
     /// Effective soft threshold, when the policy or window supplies one.
     pub soft_tokens: Option<u64>,
-    /// Effective hard threshold, when the policy or window supplies one.
-    pub hard_tokens: Option<u64>,
+    /// Effective mid-task threshold, when the policy or window supplies one.
+    pub mid_task_tokens: Option<u64>,
+    /// Effective safety limit derived from the context window with headroom
+    /// reserved, when a window is known.
+    pub safety_tokens: Option<u64>,
     /// Token target for the retained tail after a checkpoint.
     pub retained_tokens: u64,
     /// Token target for the generated summary text.
@@ -1309,8 +1386,9 @@ pub struct ResolvedCompactionPolicy {
     pub summary_timeout: Duration,
     /// Preferred post-compaction input target.
     pub target_tokens: Option<u64>,
-    /// Fallback post-compaction ceiling for hard and provider-pressure
-    /// recovery, leaving a quarter of the hard line as headroom below it.
+    /// Fallback post-compaction ceiling for mid-task, safety-line, and
+    /// provider-pressure recovery, leaving a quarter of the mid-task line as
+    /// headroom below it.
     pub recovery_target_tokens: Option<u64>,
 }
 

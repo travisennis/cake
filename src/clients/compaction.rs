@@ -254,9 +254,10 @@ pub struct PreparationInput<'a> {
     /// The threshold line gating a `threshold` trigger. Manual and overflow
     /// triggers ignore it.
     pub threshold_tokens: Option<u64>,
-    /// Whether hard-line or provider-pressure recovery may accept the
-    /// hard-derived fallback target when the preferred target cannot be
-    /// reached. Optional attempts keep only the preferred target.
+    /// Whether mid-task, safety-line, or provider-pressure recovery may
+    /// accept the mid-task-derived fallback target when the preferred target
+    /// cannot be reached. Optional task-end and retry attempts keep only the
+    /// preferred target.
     pub recovery: bool,
     pub policy: CompactionPolicy,
 }
@@ -267,9 +268,20 @@ pub struct PreparationMeasure {
     pub before_tokens: u64,
     pub basis: EstimateBasis,
     pub soft_tokens: Option<u64>,
-    pub hard_tokens: Option<u64>,
+    pub mid_task_tokens: Option<u64>,
+    pub safety_tokens: Option<u64>,
     pub trigger_tokens: Option<u64>,
     pub trigger_reached: bool,
+}
+
+impl PreparationMeasure {
+    /// The effective safety limit when the projected request has reached it.
+    pub const fn safety_crossing(&self) -> Option<u64> {
+        match self.safety_tokens {
+            Some(safety) if self.before_tokens >= safety => Some(safety),
+            _ => None,
+        }
+    }
 }
 
 /// One preparation result with the estimate that produced it.
@@ -1070,7 +1082,8 @@ fn measure_with_policy(
             before_tokens,
             basis,
             soft_tokens: resolved.soft_tokens,
-            hard_tokens: resolved.hard_tokens,
+            mid_task_tokens: resolved.mid_task_tokens,
+            safety_tokens: resolved.safety_tokens,
             trigger_tokens: input.threshold_tokens,
             trigger_reached: trigger_is_reached(
                 input.trigger,
@@ -1404,9 +1417,9 @@ fn plan_post_checkpoint(
 /// Effective post-compaction bounds for one preparation.
 ///
 /// `preferred_target` is the soft-derived target used by every attempt.
-/// `recovery_target` exists only for hard-line and provider-pressure recovery,
-/// where selection falls back to the hard-derived ceiling when the preferred
-/// target cannot be reached.
+/// `recovery_target` exists only for mid-task, safety-line, and
+/// provider-pressure recovery, where selection falls back to the
+/// mid-task-derived ceiling when the preferred target cannot be reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SelectionBounds {
     preferred_target: Option<u64>,

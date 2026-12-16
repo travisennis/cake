@@ -587,13 +587,17 @@ const DEFAULT_SETTINGS: &str = r#"# Cake project settings, created by `cake init
 
 # Automatic adaptive compaction is opt-in. Enabling it requires the selected
 # model to declare context_window. soft_tokens or soft_percent sets the soft
-# line used after a successful task; hard_tokens or hard_percent sets the hard
-# line checked before every request. Unset, soft defaults to the lower of 25%
-# of context_window and 80,000 tokens, and hard defaults to 90% of
-# context_window. trigger_tokens and threshold_percent remain aliases for
-# soft_tokens and soft_percent. The retained tail and generated summary are
-# capped by their token targets. Existing checkpoints still restore when
-# enabled = false. See docs/configuration.md.
+# line used after a successful task; mid_task_tokens or mid_task_percent sets
+# the best-effort line attempted before a request. A separate safety limit is
+# derived from context_window with 10% reserved (900,000 on a 1M window) and
+# cannot be configured directly. Unset, soft defaults to the lower of 25% of
+# context_window and 80,000 tokens, and mid_task defaults to 80% of
+# context_window below safety. Ordering is soft < mid_task < safety.
+# trigger_tokens/threshold_percent remain aliases for soft; hard_tokens,
+# hard_percent, hard_limit_tokens, and hard_limit_percent are aliases for
+# mid_task. The retained tail and generated summary are capped by their token
+# targets. Existing checkpoints still restore when enabled = false. See
+# docs/configuration.md.
 # A selected profile can also set [profiles.NAME.compaction]; profile values
 # override top-level values per key. model selects a [[models]] entry for
 # checkpoint summaries;
@@ -604,8 +608,8 @@ const DEFAULT_SETTINGS: &str = r#"# Cake project settings, created by `cake init
 # enabled = false          # opt in to automatic adaptive compaction
 # soft_tokens = 80000      # post-task soft threshold; 25% of window up to 80k by default
 # soft_percent = 25        # alternative soft threshold as a percent of context_window
-# hard_tokens = 160000     # pre-request hard threshold; 90% of window by default
-# hard_percent = 90        # alternative hard threshold as a percent of context_window
+# mid_task_tokens = 160000 # best-effort mid-task threshold; 80% of window by default
+# mid_task_percent = 16    # alternative mid-task threshold as a percent of context_window
 # keep_recent_tokens = 20000 # retained-tail token target
 # summary_tokens = 4096    # generated summary token target
 # summary_timeout_secs = 180 # total summary budget; a timed-out attempt retries once

@@ -44,7 +44,7 @@ pub const HISTORICAL_SUMMARY_MARKER: &str = "[Historical context summary of earl
 pub enum CompactionTrigger {
     /// An explicit `cake sessions compact` operation.
     Manual,
-    /// Estimated input crossed a configured soft or hard threshold line.
+    /// Estimated input crossed a configured soft, mid-task, or safety threshold line.
     Threshold,
     /// A provider rejected or terminated a request under context pressure.
     Overflow,
@@ -95,15 +95,18 @@ pub fn bounded_compaction_reason(reason: &str) -> String {
 
 /// Recovery evidence carried from a restored session into the scheduler.
 ///
-/// The evidence is derived from durable lifecycle records so a retry after an
-/// optional task-end summarization failure survives process restart.
+/// The evidence is derived from durable lifecycle records so retry suppression
+/// after a failed optional or mid-task summarization survives process restart.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CompactionRecoveryEvidence {
     /// The last successful task ended with a failed optional task-end attempt.
     pub pending_optional_retry: bool,
-    /// The before estimate of the latest non-committed threshold attempt after
-    /// the latest committed checkpoint.
-    pub last_failed_before_tokens: Option<u64>,
+    /// The before estimate of the latest non-committed optional threshold
+    /// attempt after the latest committed checkpoint.
+    pub last_optional_failed_before_tokens: Option<u64>,
+    /// The before estimate of the latest non-committed mid-task or safety
+    /// threshold attempt after the latest committed checkpoint.
+    pub last_mid_task_failed_before_tokens: Option<u64>,
 }
 
 /// Terminal status of one automatic or explicit compaction operation.

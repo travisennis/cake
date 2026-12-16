@@ -8,10 +8,11 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::clients::mcp::McpServer;
-use crate::config::settings::LoadedSettings;
+use crate::config::settings::{CompactionPolicy, LoadedSettings};
 use crate::config::{AgentsFile, SkillCatalog};
 use crate::prompts::ResolvedSystemPromptSource;
 use crate::types::{
@@ -183,13 +184,13 @@ pub fn check(
     stored: Option<&ContextIdentity>,
     current: &ContextIdentity,
     allow_cwd_rebind: bool,
-    alternate_profile_digest: Option<&str>,
+    alternate_profile_digests: &[String],
 ) -> ContextIdentityCheck {
     compare_identity(
         stored,
         current,
         ComparisonScope::Full { allow_cwd_rebind },
-        alternate_profile_digest,
+        alternate_profile_digests,
     )
 }
 
@@ -203,7 +204,7 @@ pub fn check_preflight(
     stored: Option<&ContextIdentity>,
     current: &ContextIdentity,
     allow_cwd_rebind: bool,
-    alternate_profile_digest: Option<&str>,
+    alternate_profile_digests: &[String],
 ) -> ContextIdentityCheck {
     compare_identity(
         stored,
@@ -212,7 +213,7 @@ pub fn check_preflight(
             allow_cwd_rebind,
             include_system_prompt_digest: !current.system_prompt.digest.is_empty(),
         },
-        alternate_profile_digest,
+        alternate_profile_digests,
     )
 }
 
@@ -260,7 +261,7 @@ fn compare_identity(
     stored: Option<&ContextIdentity>,
     current: &ContextIdentity,
     scope: ComparisonScope,
-    alternate_profile_digest: Option<&str>,
+    alternate_profile_digests: &[String],
 ) -> ContextIdentityCheck {
     let Some(stored) = stored else {
         return ContextIdentityCheck::UnknownBaseline;
@@ -323,7 +324,7 @@ fn compare_identity(
         &mut differences,
         &stored.profile,
         &current.profile,
-        alternate_profile_digest,
+        alternate_profile_digests,
     );
     if differences.is_empty() {
         ContextIdentityCheck::Match
@@ -423,14 +424,48 @@ fn mcp_config_paths(
     config_paths
 }
 
-fn request_settings_digest(loaded: &LoadedSettings) -> String {
-    request_settings_digest_for(loaded, &loaded.compaction)
+const LEGACY_DIGEST_THRESHOLD_PERCENT: u8 = 80;
+
+/// Compaction settings that still affect request-context compatibility.
+///
+/// Scheduling fields (`enabled`, soft thresholds, and mid-task thresholds) are
+/// deliberately absent: changing when or whether future checkpoints are
+/// created does not change any stored request context.
+#[derive(Serialize)]
+struct RequestCompactionSettings {
+    retained_tokens: u64,
+    summary_tokens: u64,
+    summary_timeout_secs: u64,
 }
 
-fn request_settings_digest_for(
-    loaded: &LoadedSettings,
-    compaction: &crate::config::settings::CompactionPolicy,
-) -> String {
+impl From<&CompactionPolicy> for RequestCompactionSettings {
+    fn from(policy: &CompactionPolicy) -> Self {
+        Self {
+            retained_tokens: policy.retained_tokens,
+            summary_tokens: policy.summary_tokens,
+            summary_timeout_secs: policy.summary_timeout_secs,
+        }
+    }
+}
+
+/// The pre-safety-policy digest shape, preserved only for resume compatibility
+/// with sessions written by earlier builds.
+#[derive(Serialize)]
+struct LegacyCompactionDigestPolicy {
+    enabled: bool,
+    threshold_percent: u8,
+    trigger_tokens: Option<u64>,
+    retained_tokens: u64,
+    summary_tokens: u64,
+    summary_timeout_secs: u64,
+}
+
+fn request_settings_digest(loaded: &LoadedSettings) -> String {
+    let compaction = RequestCompactionSettings::from(&loaded.compaction);
+    request_settings_digest_with(loaded, &compaction)
+}
+
+fn request_settings_digest_with<T: Serialize>(loaded: &LoadedSettings, compaction: &T) -> String {
     let value = serde_json::json!({
         "tools_enabled": &loaded.tools_enabled,
         "skills": &loaded.skills,
@@ -443,16 +478,61 @@ fn request_settings_digest_for(
     sha256_hex(&bytes)
 }
 
-/// Digest of the request settings with the compaction enabled flag flipped.
+fn legacy_request_settings_digest(
+    loaded: &LoadedSettings,
+    enabled: bool,
+    threshold_percent: u8,
+    trigger_tokens: Option<u64>,
+) -> String {
+    let policy = &loaded.compaction;
+    let compaction = LegacyCompactionDigestPolicy {
+        enabled,
+        threshold_percent,
+        trigger_tokens,
+        retained_tokens: policy.retained_tokens,
+        summary_tokens: policy.summary_tokens,
+        summary_timeout_secs: policy.summary_timeout_secs,
+    };
+    request_settings_digest_with(loaded, &compaction)
+}
+
+/// Additional stored profile digests accepted on resume.
 ///
-/// Toggling whether new checkpoints are created does not change the request
-/// context already stored in a session, so resume accepts either enabled value
-/// while every other request-shaping change remains a hard mismatch.
+/// New sessions store the scheduling-neutral digest, so valid changes to
+/// `enabled`, soft thresholds, or mid-task thresholds (including the legacy
+/// hard aliases) resume consistently. Sessions written by earlier builds are
+/// matched against their legacy digest with the live scheduling fields, the
+/// toggled enabled flag, and the legacy default scheduling shape; unrelated
+/// request-settings drift remains a hard mismatch. A session created with
+/// non-default soft settings can still reject resume after those settings
+/// change because the stored legacy fingerprint included them and cannot be
+/// reconstructed.
 #[must_use]
-pub fn alternate_compaction_enabled_digest(loaded: &LoadedSettings) -> String {
-    let mut toggled = loaded.compaction;
-    toggled.enabled = !toggled.enabled;
-    request_settings_digest_for(loaded, &toggled)
+pub fn alternate_profile_digests(loaded: &LoadedSettings) -> Vec<String> {
+    let policy = &loaded.compaction;
+    let live_percent = policy
+        .soft_percent
+        .unwrap_or(LEGACY_DIGEST_THRESHOLD_PERCENT);
+    let live_tokens = policy.soft_tokens;
+    let mut digests = vec![
+        legacy_request_settings_digest(loaded, policy.enabled, live_percent, live_tokens),
+        legacy_request_settings_digest(loaded, !policy.enabled, live_percent, live_tokens),
+        legacy_request_settings_digest(
+            loaded,
+            policy.enabled,
+            LEGACY_DIGEST_THRESHOLD_PERCENT,
+            None,
+        ),
+        legacy_request_settings_digest(
+            loaded,
+            !policy.enabled,
+            LEGACY_DIGEST_THRESHOLD_PERCENT,
+            None,
+        ),
+    ];
+    digests.sort();
+    digests.dedup();
+    digests
 }
 
 fn compare_working_directory(
@@ -584,7 +664,7 @@ fn compare_profile(
     differences: &mut Vec<ContextDrift>,
     stored: &ContextProfileIdentity,
     current: &ContextProfileIdentity,
-    alternate_profile_digest: Option<&str>,
+    alternate_profile_digests: &[String],
 ) {
     compare_text(
         differences,
@@ -594,7 +674,9 @@ fn compare_profile(
         ContextDriftSeverity::Fail,
     );
     let digest_matches = stored.request_settings_digest == current.request_settings_digest
-        || alternate_profile_digest == Some(stored.request_settings_digest.as_str());
+        || alternate_profile_digests
+            .iter()
+            .any(|digest| digest == &stored.request_settings_digest);
     if !digest_matches {
         compare_text(
             differences,

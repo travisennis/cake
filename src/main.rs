@@ -3350,12 +3350,12 @@ impl CodingAssistant {
             return Ok(());
         };
         let current = self.build_context_preflight(prepared, resources);
-        let alternate = context_identity::alternate_compaction_enabled_digest(&resources.loaded);
+        let alternates = context_identity::alternate_profile_digests(&resources.loaded);
         match context_identity::check_preflight(
             stored,
             &current,
             self.allow_session_cwd_change,
-            Some(&alternate),
+            &alternates,
         ) {
             ContextIdentityCheck::Match => Ok(()),
             ContextIdentityCheck::UnknownBaseline => {
@@ -3382,13 +3382,8 @@ impl CodingAssistant {
         if !matches!(run_mode, RunMode::Resume { .. }) {
             return Ok(None);
         }
-        let alternate = context_identity::alternate_compaction_enabled_digest(loaded);
-        match context_identity::check(
-            stored,
-            current,
-            self.allow_session_cwd_change,
-            Some(&alternate),
-        ) {
+        let alternates = context_identity::alternate_profile_digests(loaded);
+        match context_identity::check(stored, current, self.allow_session_cwd_change, &alternates) {
             ContextIdentityCheck::Match => Ok(None),
             ContextIdentityCheck::UnknownBaseline => self.unknown_context_baseline(session_id),
             ContextIdentityCheck::Drift(differences) => {

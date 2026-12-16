@@ -89,6 +89,7 @@ struct ModelReport {
     provider_model: Option<String>,
     api_type: Option<&'static str>,
     base_url: Option<String>,
+    context_window: Option<u32>,
     supports_images: bool,
     /// Credential source and presence. The value is never read into the report.
     credential: Option<CredentialReport>,
@@ -119,6 +120,7 @@ impl ModelReport {
             provider_model: definition.map(|definition| definition.model.clone()),
             api_type: definition.map(|definition| api_type_label(definition.api_type)),
             base_url: definition.map(|definition| definition.base_url.clone()),
+            context_window: definition.and_then(|definition| definition.context_window),
             supports_images: definition.is_some_and(|definition| definition.supports_images),
             credential,
         }
@@ -266,8 +268,8 @@ struct CompactionSnapshot {
     enabled: bool,
     soft_tokens: Option<u64>,
     soft_percent: Option<u8>,
-    hard_tokens: Option<u64>,
-    hard_percent: Option<u8>,
+    mid_task_tokens: Option<u64>,
+    mid_task_percent: Option<u8>,
     threshold_percent: u8,
     trigger_tokens: Option<u64>,
     keep_recent_tokens: u64,
@@ -276,18 +278,50 @@ struct CompactionSnapshot {
     summarizer_model: Option<String>,
     summarizer_profile: Option<String>,
     summarizer_reasoning_effort: Option<String>,
+    effective: Option<CompactionEffectiveSnapshot>,
+    validation_error: Option<String>,
 }
 
-impl From<&LoadedSettings> for CompactionSnapshot {
-    fn from(loaded: &LoadedSettings) -> Self {
+/// Effective compaction lines after window resolution and clamping.
+#[derive(Debug, Serialize)]
+struct CompactionEffectiveSnapshot {
+    soft_tokens: Option<u64>,
+    mid_task_tokens: Option<u64>,
+    safety_tokens: Option<u64>,
+    target_tokens: Option<u64>,
+    recovery_target_tokens: Option<u64>,
+    retained_tokens: u64,
+    summary_tokens: u64,
+    summary_timeout_secs: u64,
+}
+
+impl CompactionSnapshot {
+    fn build(loaded: &LoadedSettings, context_window: Option<u32>) -> Self {
         let policy = &loaded.compaction;
         let summarizer = &loaded.compaction_summarizer;
+        let validated = policy.validate(context_window);
+        let (effective, validation_error) = match validated {
+            Ok(resolved) => (
+                Some(CompactionEffectiveSnapshot {
+                    soft_tokens: resolved.soft_tokens,
+                    mid_task_tokens: resolved.mid_task_tokens,
+                    safety_tokens: resolved.safety_tokens,
+                    target_tokens: resolved.target_tokens,
+                    recovery_target_tokens: resolved.recovery_target_tokens,
+                    retained_tokens: resolved.retained_tokens,
+                    summary_tokens: resolved.summary_tokens,
+                    summary_timeout_secs: resolved.summary_timeout.as_secs(),
+                }),
+                None,
+            ),
+            Err(error) => (None, Some(error.to_string())),
+        };
         Self {
             enabled: policy.enabled,
             soft_tokens: policy.soft_tokens,
             soft_percent: policy.soft_percent,
-            hard_tokens: policy.hard_tokens,
-            hard_percent: policy.hard_percent,
+            mid_task_tokens: policy.mid_task_tokens,
+            mid_task_percent: policy.mid_task_percent,
             threshold_percent: policy.soft_percent.unwrap_or(80),
             trigger_tokens: policy.soft_tokens,
             keep_recent_tokens: policy.retained_tokens,
@@ -298,6 +332,8 @@ impl From<&LoadedSettings> for CompactionSnapshot {
             summarizer_reasoning_effort: summarizer
                 .reasoning_effort
                 .map(|effort| effort.as_str().to_string()),
+            effective,
+            validation_error,
         }
     }
 }
@@ -327,7 +363,7 @@ impl From<&JudgeSettings> for JudgeSnapshot {
 }
 
 impl SettingsSnapshot {
-    fn build(loaded: &LoadedSettings, roots: &[PathBuf]) -> Self {
+    fn build(loaded: &LoadedSettings, roots: &[PathBuf], context_window: Option<u32>) -> Self {
         Self {
             directories: loaded.directories.clone(),
             sandbox: SandboxSnapshot {
@@ -345,7 +381,7 @@ impl SettingsSnapshot {
             tools_enabled: loaded.tools_enabled.clone(),
             limits: LimitsSnapshot::from(&loaded.limits),
             images: ImagesSnapshot::build(&loaded.images, &loaded.limits),
-            compaction: CompactionSnapshot::from(loaded),
+            compaction: CompactionSnapshot::build(loaded, context_window),
             judge: JudgeSnapshot::from(&loaded.judge),
         }
     }
@@ -806,7 +842,7 @@ impl ConfigReport {
         let tools = ToolsReport::build(loaded, inputs, &model, grants.policy);
         let settings_sources =
             SettingsSourceReport::build(trust, options.project_config_mode, &config_dir);
-        let settings = SettingsSnapshot::build(loaded, &roots);
+        let settings = SettingsSnapshot::build(loaded, &roots, model.context_window);
         let prompt = PromptReport::build(
             loaded,
             options.project_config_mode,
@@ -1128,28 +1164,7 @@ impl ConfigReport {
             option_label(images.read_image_max_bytes, "unlimited"),
             images.max_edge,
         );
-        let compaction = &self.settings.compaction;
-        _ = writeln!(
-            output,
-            "  compaction: enabled={}, soft_tokens={}, soft_percent={}, hard_tokens={}, hard_percent={}, threshold_percent={}, trigger_tokens={}, keep_recent_tokens={}, summary_tokens={}, summary_timeout_secs={}",
-            compaction.enabled,
-            option_label(compaction.soft_tokens, "unset"),
-            option_label(compaction.soft_percent, "unset"),
-            option_label(compaction.hard_tokens, "unset"),
-            option_label(compaction.hard_percent, "unset"),
-            compaction.threshold_percent,
-            option_label(compaction.trigger_tokens, "unset"),
-            compaction.keep_recent_tokens,
-            compaction.summary_tokens,
-            compaction.summary_timeout_secs,
-        );
-        _ = writeln!(
-            output,
-            "  compaction summarizer: model={}, profile={}, reasoning_effort={}",
-            option_label(compaction.summarizer_model.clone(), "unset"),
-            option_label(compaction.summarizer_profile.clone(), "unset"),
-            option_label(compaction.summarizer_reasoning_effort.clone(), "unset"),
-        );
+        self.append_compaction_settings(output);
         let judge = &self.settings.judge;
         _ = writeln!(
             output,
@@ -1159,6 +1174,53 @@ impl ConfigReport {
             judge.timeout_secs,
             judge.retry_budget_secs,
             judge.rubric_file
+        );
+    }
+
+    fn append_compaction_settings(&self, output: &mut String) {
+        let compaction = &self.settings.compaction;
+        _ = writeln!(
+            output,
+            "  compaction: enabled={}, soft_tokens={}, soft_percent={}, mid_task_tokens={}, mid_task_percent={}, threshold_percent={}, trigger_tokens={}, keep_recent_tokens={}, summary_tokens={}, summary_timeout_secs={}",
+            compaction.enabled,
+            option_label(compaction.soft_tokens, "unset"),
+            option_label(compaction.soft_percent, "unset"),
+            option_label(compaction.mid_task_tokens, "unset"),
+            option_label(compaction.mid_task_percent, "unset"),
+            compaction.threshold_percent,
+            option_label(compaction.trigger_tokens, "unset"),
+            compaction.keep_recent_tokens,
+            compaction.summary_tokens,
+            compaction.summary_timeout_secs,
+        );
+        match (&compaction.effective, &compaction.validation_error) {
+            (Some(effective), _) => {
+                _ = writeln!(
+                    output,
+                    "  compaction effective: soft_tokens={}, mid_task_tokens={}, safety_tokens={}, target_tokens={}, recovery_target_tokens={}, retained_tokens={}, summary_tokens={}, summary_timeout_secs={}",
+                    option_label(effective.soft_tokens, "unset"),
+                    option_label(effective.mid_task_tokens, "unset"),
+                    option_label(effective.safety_tokens, "unset"),
+                    option_label(effective.target_tokens, "unset"),
+                    option_label(effective.recovery_target_tokens, "unset"),
+                    effective.retained_tokens,
+                    effective.summary_tokens,
+                    effective.summary_timeout_secs,
+                );
+            },
+            (None, Some(error)) => {
+                _ = writeln!(output, "  compaction effective: invalid ({error})");
+            },
+            (None, None) => {
+                output.push_str("  compaction effective: unavailable\n");
+            },
+        }
+        _ = writeln!(
+            output,
+            "  compaction summarizer: model={}, profile={}, reasoning_effort={}",
+            option_label(compaction.summarizer_model.clone(), "unset"),
+            option_label(compaction.summarizer_profile.clone(), "unset"),
+            option_label(compaction.summarizer_reasoning_effort.clone(), "unset"),
         );
     }
 
