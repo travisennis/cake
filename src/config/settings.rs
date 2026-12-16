@@ -1151,9 +1151,12 @@ impl CompactionPolicy {
     /// [`DEFAULT_SOFT_CEILING_TOKENS`]. The hard default is
     /// [`DEFAULT_HARD_PERCENT`] of the window. A known window must leave at
     /// least [`HARD_HEADROOM_PERCENT`] above the hard line for fixed request
-    /// overhead, estimation error, and recovery. The post-compaction target
-    /// is three quarters of the soft line. The retained tail is clamped to one
-    /// quarter of the window and the summary text to one sixteenth.
+    /// overhead, estimation error, and recovery. The preferred
+    /// post-compaction target is three quarters of the soft line. Hard and
+    /// provider-pressure recovery may fall back to three quarters of the hard
+    /// line when the preferred target cannot be reached, leaving a quarter of
+    /// the hard line as headroom below it. The retained tail is clamped to
+    /// one quarter of the window and the summary text to one sixteenth.
     ///
     /// # Errors
     ///
@@ -1228,12 +1231,11 @@ impl CompactionPolicy {
             );
         }
         let target_tokens = soft_tokens.map(|soft| soft.saturating_mul(3) / 4);
-        if let Some(target) = target_tokens {
-            anyhow::ensure!(
-                target > 0,
-                "compaction soft threshold produces a zero post-compaction target"
-            );
-        }
+        anyhow::ensure!(
+            target_tokens.is_none_or(|target| target > 0),
+            "compaction soft threshold produces a zero post-compaction target"
+        );
+        let recovery_target_tokens = hard_tokens.map(|hard| hard.saturating_mul(3) / 4);
 
         let retained_tokens = window.map_or(self.retained_tokens, |window| {
             self.retained_tokens.min(u64::from(window) / 4)
@@ -1260,6 +1262,7 @@ impl CompactionPolicy {
             summary_tokens,
             summary_timeout: Duration::from_secs(self.summary_timeout_secs),
             target_tokens,
+            recovery_target_tokens,
         })
     }
 
@@ -1304,8 +1307,11 @@ pub struct ResolvedCompactionPolicy {
     pub summary_tokens: u64,
     /// Total wall-clock budget for one summary operation, including retries.
     pub summary_timeout: Duration,
-    /// Post-compaction input target.
+    /// Preferred post-compaction input target.
     pub target_tokens: Option<u64>,
+    /// Fallback post-compaction ceiling for hard and provider-pressure
+    /// recovery, leaving a quarter of the hard line as headroom below it.
+    pub recovery_target_tokens: Option<u64>,
 }
 
 /// Resolved runtime limits for the agent loop and tools.

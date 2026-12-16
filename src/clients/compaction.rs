@@ -254,6 +254,10 @@ pub struct PreparationInput<'a> {
     /// The threshold line gating a `threshold` trigger. Manual and overflow
     /// triggers ignore it.
     pub threshold_tokens: Option<u64>,
+    /// Whether hard-line or provider-pressure recovery may accept the
+    /// hard-derived fallback target when the preferred target cannot be
+    /// reached. Optional attempts keep only the preferred target.
+    pub recovery: bool,
     pub policy: CompactionPolicy,
 }
 
@@ -1176,6 +1180,7 @@ pub fn prepare(input: PreparationInput<'_>) -> anyhow::Result<Preparation> {
         .before_tokens
         .saturating_add(MIN_REDUCTION_DIVISOR - 1)
         / MIN_REDUCTION_DIVISOR;
+    let bounds = SelectionBounds::new(resolved, input.recovery);
     let selection = select_exchanges(
         &input,
         &source,
@@ -1183,7 +1188,7 @@ pub fn prepare(input: PreparationInput<'_>) -> anyhow::Result<Preparation> {
         &prefix,
         measure.before_tokens,
         minimum_reduction,
-        resolved,
+        bounds,
         fixed_tokens,
     )?;
     Ok(Preparation {
@@ -1195,7 +1200,7 @@ pub fn prepare(input: PreparationInput<'_>) -> anyhow::Result<Preparation> {
             measure.before_tokens,
             minimum_reduction,
             measure.basis,
-            resolved,
+            bounds,
         ),
         measure,
     })
@@ -1213,7 +1218,7 @@ fn outcome_from_selection(
     before_tokens: u64,
     minimum_reduction: u64,
     basis: EstimateBasis,
-    resolved: ResolvedCompactionPolicy,
+    bounds: SelectionBounds,
 ) -> PrepareOutcome {
     match selection {
         Selection::Fits {
@@ -1226,7 +1231,7 @@ fn outcome_from_selection(
             before_tokens,
             after_tokens,
             basis,
-            resolved,
+            bounds,
         ),
         Selection::PinnedNoFit(reason) => PrepareOutcome::NoFit { reason },
         Selection::None => no_fit_outcome(
@@ -1234,7 +1239,7 @@ fn outcome_from_selection(
             body_exchanges,
             before_tokens,
             minimum_reduction,
-            resolved,
+            bounds,
         ),
     }
 }
@@ -1396,15 +1401,73 @@ fn plan_post_checkpoint(
     })
 }
 
-fn meets_bounds(
-    before_tokens: u64,
-    after_tokens: u64,
-    minimum_reduction: u64,
-    target_tokens: Option<u64>,
-) -> bool {
-    let meets_target = target_tokens.is_none_or(|target| after_tokens <= target);
-    let meets_reduction = before_tokens.saturating_sub(after_tokens) >= minimum_reduction;
-    meets_target && meets_reduction
+/// Effective post-compaction bounds for one preparation.
+///
+/// `preferred_target` is the soft-derived target used by every attempt.
+/// `recovery_target` exists only for hard-line and provider-pressure recovery,
+/// where selection falls back to the hard-derived ceiling when the preferred
+/// target cannot be reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SelectionBounds {
+    preferred_target: Option<u64>,
+    recovery_target: Option<u64>,
+    retained_target: u64,
+    summary_tokens: u64,
+}
+
+impl SelectionBounds {
+    const fn new(resolved: ResolvedCompactionPolicy, recovery: bool) -> Self {
+        Self {
+            preferred_target: resolved.target_tokens,
+            recovery_target: if recovery {
+                resolved.recovery_target_tokens
+            } else {
+                None
+            },
+            retained_target: resolved.retained_tokens,
+            summary_tokens: resolved.summary_tokens,
+        }
+    }
+
+    fn meets_target(&self, after_tokens: u64) -> bool {
+        self.preferred_target
+            .is_none_or(|target| after_tokens <= target)
+    }
+
+    const fn with_target(self, target: Option<u64>) -> Self {
+        Self {
+            preferred_target: target,
+            recovery_target: None,
+            retained_target: self.retained_target,
+            summary_tokens: self.summary_tokens,
+        }
+    }
+
+    fn meets_bounds(&self, before_tokens: u64, after_tokens: u64, minimum_reduction: u64) -> bool {
+        self.meets_target(after_tokens)
+            && before_tokens.saturating_sub(after_tokens) >= minimum_reduction
+    }
+
+    const fn selection_ready(
+        &self,
+        retained_tokens: u64,
+        eligible_seen: usize,
+        eligible_total: usize,
+    ) -> bool {
+        retained_tokens <= self.retained_target || eligible_seen == eligible_total
+    }
+
+    fn target_description(&self) -> String {
+        self.recovery_target.map_or_else(
+            || format!("target {:?}", self.preferred_target),
+            |recovery| {
+                format!(
+                    "preferred target {:?}, recovery target {recovery}",
+                    self.preferred_target
+                )
+            },
+        )
+    }
 }
 
 enum Selection {
@@ -1440,7 +1503,7 @@ fn evaluate_candidate(
     pinned_source: &[bool],
     before_tokens: u64,
     minimum_reduction: u64,
-    resolved: ResolvedCompactionPolicy,
+    bounds: SelectionBounds,
     fixed_tokens: u64,
 ) -> anyhow::Result<CandidateEvaluation> {
     let retained_indices =
@@ -1463,17 +1526,12 @@ fn evaluate_candidate(
     let after_tokens = estimate_after(
         &planned.prefix_items,
         &planned.retained_items,
-        resolved.summary_tokens,
+        bounds.summary_tokens,
         fixed_tokens,
     );
     let retained_tokens = estimate_items_tokens(&planned.retained_items)
         .saturating_add(source_metadata_tokens(&retained));
-    if !meets_bounds(
-        before_tokens,
-        after_tokens,
-        minimum_reduction,
-        resolved.target_tokens,
-    ) {
+    if !bounds.meets_bounds(before_tokens, after_tokens, minimum_reduction) {
         return Ok(CandidateEvaluation::Rejected);
     }
     let checkpoint = candidate_checkpoint(
@@ -1494,15 +1552,6 @@ fn evaluate_candidate(
         after_tokens,
         retained_tokens,
     }))
-}
-
-const fn selection_ready(
-    retained_tokens: u64,
-    retained_target: u64,
-    eligible_seen: usize,
-    eligible_total: usize,
-) -> bool {
-    retained_tokens <= retained_target || eligible_seen == eligible_total
 }
 
 /// Per-record costs that let selection reject most candidates without cloning
@@ -1575,7 +1624,7 @@ impl SourceTokenCosts {
         &self,
         before_tokens: u64,
         minimum_reduction: u64,
-        resolved: ResolvedCompactionPolicy,
+        bounds: SelectionBounds,
         fixed_tokens: u64,
         eligible_seen: usize,
         eligible_total: usize,
@@ -1583,18 +1632,9 @@ impl SourceTokenCosts {
         if !self.can_estimate_without_image_plan() {
             return false;
         }
-        let after_tokens = self.after_tokens_without_images(resolved.summary_tokens, fixed_tokens);
-        !meets_bounds(
-            before_tokens,
-            after_tokens,
-            minimum_reduction,
-            resolved.target_tokens,
-        ) || !selection_ready(
-            self.retained_item_tokens,
-            resolved.retained_tokens,
-            eligible_seen,
-            eligible_total,
-        )
+        let after_tokens = self.after_tokens_without_images(bounds.summary_tokens, fixed_tokens);
+        !bounds.meets_bounds(before_tokens, after_tokens, minimum_reduction)
+            || !bounds.selection_ready(self.retained_item_tokens, eligible_seen, eligible_total)
     }
 }
 
@@ -1609,7 +1649,51 @@ fn select_exchanges(
     prefix: &[ConversationItem],
     before_tokens: u64,
     minimum_reduction: u64,
-    resolved: ResolvedCompactionPolicy,
+    bounds: SelectionBounds,
+    fixed_tokens: u64,
+) -> anyhow::Result<Selection> {
+    let first_target = bounds.preferred_target.or(bounds.recovery_target);
+    let first = select_with_target(
+        input,
+        source,
+        body_exchanges,
+        prefix,
+        before_tokens,
+        minimum_reduction,
+        bounds.with_target(first_target),
+        fixed_tokens,
+    )?;
+    if !matches!(first, Selection::None) {
+        return Ok(first);
+    }
+    let recovery = bounds.recovery_target;
+    if recovery.is_none() || first_target == recovery {
+        return Ok(first);
+    }
+    select_with_target(
+        input,
+        source,
+        body_exchanges,
+        prefix,
+        before_tokens,
+        minimum_reduction,
+        bounds.with_target(recovery),
+        fixed_tokens,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "selection threads the source, target, and fixed request surface"
+)]
+fn select_with_target(
+    input: &PreparationInput<'_>,
+    source: &[RetainedRecord],
+    body_exchanges: &[Exchange],
+    prefix: &[ConversationItem],
+    before_tokens: u64,
+    minimum_reduction: u64,
+    bounds: SelectionBounds,
     fixed_tokens: u64,
 ) -> anyhow::Result<Selection> {
     let pinned_source = pinned_source_records(source, body_exchanges);
@@ -1632,7 +1716,7 @@ fn select_exchanges(
         if source_costs.cannot_fit_without_images(
             before_tokens,
             minimum_reduction,
-            resolved,
+            bounds,
             fixed_tokens,
             eligible_seen,
             eligible_total,
@@ -1648,17 +1732,13 @@ fn select_exchanges(
             &pinned_source,
             before_tokens,
             minimum_reduction,
-            resolved,
+            bounds,
             fixed_tokens,
         )? {
             CandidateEvaluation::Evaluated(candidate) => {
                 pinned_failure = None;
-                if selection_ready(
-                    candidate.retained_tokens,
-                    resolved.retained_tokens,
-                    eligible_seen,
-                    eligible_total,
-                ) {
+                if bounds.selection_ready(candidate.retained_tokens, eligible_seen, eligible_total)
+                {
                     return Ok(Selection::Fits {
                         retired_ranges,
                         after_tokens: candidate.after_tokens,
@@ -1681,7 +1761,7 @@ fn no_fit_outcome(
     body_exchanges: &[Exchange],
     before_tokens: u64,
     minimum_reduction: u64,
-    resolved: ResolvedCompactionPolicy,
+    bounds: SelectionBounds,
 ) -> PrepareOutcome {
     let all_pinned = !body_exchanges.is_empty()
         && body_exchanges
@@ -1692,8 +1772,8 @@ fn no_fit_outcome(
     } else {
         format!(
             "cannot reach the compaction bounds: {before_tokens} tokens before, \
-             minimum reduction {minimum_reduction} tokens, target {:?}",
-            resolved.target_tokens
+             minimum reduction {minimum_reduction} tokens, {}",
+            bounds.target_description()
         )
     };
     PrepareOutcome::NoFit { reason }
@@ -1706,7 +1786,7 @@ fn finalize_prepared(
     before_tokens: u64,
     after_tokens: u64,
     basis: EstimateBasis,
-    resolved: ResolvedCompactionPolicy,
+    bounds: SelectionBounds,
 ) -> PrepareOutcome {
     let retired_exchanges: Vec<Vec<RetainedRecord>> = retired_ranges
         .iter()
@@ -1727,7 +1807,7 @@ fn finalize_prepared(
             after_tokens,
             basis,
         },
-        summary_tokens: resolved.summary_tokens,
+        summary_tokens: bounds.summary_tokens,
         context_window: input.context_window,
         session_id: input.session_id,
         task_id: input.task_id,

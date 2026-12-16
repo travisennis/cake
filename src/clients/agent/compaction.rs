@@ -543,12 +543,14 @@ impl Agent {
         {
             return Ok(AttemptOutcome::Cancelled);
         }
+        let recovery = matches!(kind, AttemptKind::Hard | AttemptKind::Overflow);
         let preparation = self.prepare_for_request(
             turn_mode,
             invocation,
             checkpoint_id.clone(),
             trigger,
             threshold_tokens,
+            recovery,
         )?;
         let measure = preparation.measure;
         let soft_tokens = self
@@ -631,9 +633,10 @@ impl Agent {
         checkpoint_id: String,
         trigger: CompactionTrigger,
         threshold_tokens: Option<u64>,
+        recovery: bool,
     ) -> anyhow::Result<Preparation> {
         let source = self.preparation_source(turn_mode, invocation)?;
-        let input = self.preparation_input(
+        let mut input = self.preparation_input(
             &source,
             turn_mode,
             invocation,
@@ -641,6 +644,7 @@ impl Agent {
             trigger,
             threshold_tokens,
         )?;
+        input.recovery = recovery;
         compaction::prepare(input)
     }
 
@@ -695,6 +699,7 @@ impl Agent {
             model: self.model_identity(),
             trigger,
             threshold_tokens,
+            recovery: false,
             policy,
         })
     }
