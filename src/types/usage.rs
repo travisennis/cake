@@ -61,28 +61,77 @@ impl ReportedUsage {
 }
 
 /// Usage statistics for API calls.
+///
+/// Required counters use zero plus [`UsagePresence`]. Optional detail counters
+/// are `Option<u64>` so an unreported provider detail is distinguishable from
+/// a reported zero: `None` means the provider did not send the detail, while
+/// `Some(0)` is a measured zero. An empty detail object is omitted when
+/// serialized.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default)]
 pub struct Usage {
     pub input_tokens: u64,
+    #[serde(default, skip_serializing_if = "InputTokensDetails::is_empty")]
     pub input_tokens_details: InputTokensDetails,
     pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "OutputTokensDetails::is_empty")]
     pub output_tokens_details: OutputTokensDetails,
     pub total_tokens: u64,
 }
 
 /// Details about input tokens.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default)]
+///
+/// Each counter is optional because providers may omit either detail. `None`
+/// means unreported; `Some(0)` means a reported zero.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct InputTokensDetails {
-    pub cached_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
     /// Tokens written to the provider's prompt cache on this request.
     ///
-    /// Providers may omit this field. Missing values deserialize as zero.
-    #[serde(default)]
-    pub cache_write_tokens: u64,
+    /// Providers may omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+}
+
+impl InputTokensDetails {
+    /// Whether no detail counter was reported.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.cached_tokens.is_none() && self.cache_write_tokens.is_none()
+    }
+
+    /// Add one reported detail set, preserving unreported values.
+    pub fn add(&mut self, other: Self) {
+        add_counter(&mut self.cached_tokens, other.cached_tokens);
+        add_counter(&mut self.cache_write_tokens, other.cache_write_tokens);
+    }
 }
 
 /// Details about output tokens.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default)]
+///
+/// The counter is optional because providers may omit it. `None` means
+/// unreported; `Some(0)` means a reported zero.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OutputTokensDetails {
-    pub reasoning_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+}
+
+impl OutputTokensDetails {
+    /// Whether no detail counter was reported.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.reasoning_tokens.is_none()
+    }
+
+    /// Add one reported detail set, preserving unreported values.
+    pub fn add(&mut self, other: Self) {
+        add_counter(&mut self.reasoning_tokens, other.reasoning_tokens);
+    }
+}
+
+fn add_counter(total: &mut Option<u64>, value: Option<u64>) {
+    if let Some(value) = value {
+        *total = Some(total.unwrap_or(0).saturating_add(value));
+    }
 }

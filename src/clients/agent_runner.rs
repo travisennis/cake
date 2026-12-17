@@ -1,3 +1,4 @@
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::types::Timestamp;
@@ -164,6 +165,54 @@ struct FailureBody {
     failure: Option<BodyReadFailure>,
 }
 
+/// Shared first-token timestamp for one in-flight provider attempt.
+///
+/// The probe records the first observed assistant text delta and the attempt
+/// derives elapsed milliseconds against the same start used for `total_ms`.
+#[derive(Debug, Clone)]
+struct FirstTokenClock {
+    first_at: Arc<OnceLock<Instant>>,
+}
+
+impl FirstTokenClock {
+    fn new() -> Self {
+        Self {
+            first_at: Arc::new(OnceLock::new()),
+        }
+    }
+
+    fn record(&self) {
+        let _recorded = self.first_at.set(Instant::now());
+    }
+
+    fn elapsed_ms(&self, started: Instant) -> Option<u64> {
+        self.first_at.get().map(|at| {
+            u64::try_from(at.saturating_duration_since(started).as_millis()).unwrap_or(u64::MAX)
+        })
+    }
+}
+
+/// Provider stream probe that records the first observed assistant text delta.
+struct FirstTokenProbe<'a> {
+    clock: FirstTokenClock,
+    inner: Option<&'a mut dyn ProviderStreamSink>,
+}
+
+impl ProviderStreamSink for FirstTokenProbe<'_> {
+    fn text_delta(&mut self, id: Option<&str>, delta: &str) -> anyhow::Result<()> {
+        self.clock.record();
+        self.inner
+            .as_mut()
+            .map_or_else(|| Ok(()), |sink| sink.text_delta(id, delta))
+    }
+
+    fn abort(&mut self) -> anyhow::Result<()> {
+        self.inner
+            .as_mut()
+            .map_or_else(|| Ok(()), |sink| sink.abort())
+    }
+}
+
 /// Emits a bounded start/phase record immediately and closes the attempt when
 /// the provider operation finishes or is cancelled.
 struct InFlightAttempt<'a, F: FnMut(AgentRunnerTelemetryEvent)> {
@@ -176,6 +225,7 @@ struct InFlightAttempt<'a, F: FnMut(AgentRunnerTelemetryEvent)> {
     request_start: Instant,
     request_ms: Option<u64>,
     parse_start: Option<Instant>,
+    first_token: FirstTokenClock,
     phase: &'a mut AttemptPhase,
     status_code: Option<u16>,
     history_items: usize,
@@ -205,6 +255,7 @@ impl<'a, F: FnMut(AgentRunnerTelemetryEvent)> InFlightAttempt<'a, F> {
             request_start,
             request_ms: None,
             parse_start: None,
+            first_token: FirstTokenClock::new(),
             phase,
             status_code: None,
             history_items,
@@ -215,6 +266,7 @@ impl<'a, F: FnMut(AgentRunnerTelemetryEvent)> InFlightAttempt<'a, F> {
         let operation_start = Instant::now();
         attempt.total_start = operation_start;
         attempt.request_start = operation_start;
+        attempt.first_token = FirstTokenClock::new();
         attempt
     }
 
@@ -263,6 +315,7 @@ impl<'a, F: FnMut(AgentRunnerTelemetryEvent)> InFlightAttempt<'a, F> {
 
     fn finish(&mut self, mut attempt: ApiAttemptTelemetry) {
         attempt.phase = (*self.phase).active();
+        attempt.first_token_ms = self.first_token.elapsed_ms(self.total_start);
         *self.phase = AttemptPhase::Finished;
         (self.reporter)(AgentRunnerTelemetryEvent::ApiAttempt(attempt));
     }
@@ -302,6 +355,7 @@ impl<F: FnMut(AgentRunnerTelemetryEvent)> Drop for InFlightAttempt<'_, F> {
             request_ms,
             parse_ms,
             total_ms,
+            first_token_ms: self.first_token.elapsed_ms(self.total_start),
             history_items,
             status_code,
             error: Some(format!(
@@ -600,17 +654,21 @@ impl AgentRunner {
     where
         F: FnMut(AgentRunnerTelemetryEvent),
     {
-        let parse_result = self
-            .backend
-            .parse_response(
-                response,
-                &request.config.model_config.model,
-                self.stall_window,
-                delta_sink
-                    .as_mut()
-                    .map(|sink| &mut **sink as &mut dyn ProviderStreamSink),
-            )
-            .await;
+        let parse_result = {
+            let clock = in_flight.first_token.clone();
+            let inner = delta_sink
+                .as_mut()
+                .map(|sink| &mut **sink as &mut dyn ProviderStreamSink);
+            let mut probe = FirstTokenProbe { clock, inner };
+            self.backend
+                .parse_response(
+                    response,
+                    &request.config.model_config.model,
+                    self.stall_window,
+                    Some(&mut probe),
+                )
+                .await
+        };
         let parse_ms = in_flight.parse_ms();
         let total_ms = in_flight.total_ms();
 
@@ -661,6 +719,7 @@ impl AgentRunner {
             request_ms,
             parse_ms,
             total_ms,
+            first_token_ms: None,
             history_items: in_flight.history_items,
             status_code,
             error: error_detail,
@@ -821,6 +880,7 @@ impl AgentRunner {
             request_ms: in_flight.request_ms(),
             parse_ms: 0,
             total_ms: in_flight.total_ms(),
+            first_token_ms: None,
             history_items: in_flight.history_items,
             status_code: in_flight.status_code,
             error: Some(error),
@@ -931,6 +991,7 @@ impl AgentRunner {
             request_ms: in_flight.request_ms(),
             parse_ms: 0,
             total_ms: in_flight.total_ms(),
+            first_token_ms: None,
             history_items: in_flight.history_items,
             status_code: None,
             error: Some(error_detail),

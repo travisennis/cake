@@ -25,7 +25,7 @@ pub mod owner_only;
 pub mod provider_identity;
 pub mod session;
 pub mod session_jsonl;
-mod session_paths;
+pub mod session_paths;
 pub mod settings;
 pub mod skills;
 pub mod toolbox;

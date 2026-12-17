@@ -24,7 +24,8 @@ use fs4::{FileExt, TryLockError};
 
 use crate::types::ProviderIdentity;
 use crate::types::compaction::{
-    CompactionEndData, CompactionRecoveryEvidence, CompactionStatus, CompactionTrigger,
+    CompactionCause, CompactionEndData, CompactionRecoveryEvidence, CompactionStatus,
+    CompactionTrigger,
 };
 use crate::types::session::{SessionRecordEvent, SessionSequence};
 use crate::types::{
@@ -360,7 +361,9 @@ impl Session {
     /// non-committed optional and mid-task threshold estimates after the newest
     /// checkpoint feed retry suppression so repeated resume attempts do not
     /// loop. A successful task completion clears mid-task suppression while
-    /// preserving a pending optional retry.
+    /// preserving a pending optional retry. Records carrying a compaction
+    /// cause are classified directly; older records without one retain the
+    /// task-end position heuristic.
     pub fn compaction_recovery_evidence(&self) -> CompactionRecoveryEvidence {
         let mut latest_optional = None;
         let mut latest_mid_task = None;
@@ -373,14 +376,12 @@ impl Session {
                 SessionRecord::CompactionEnd(data)
                     if data.trigger == CompactionTrigger::Threshold =>
                 {
-                    if data.status == CompactionStatus::Committed {
-                        latest_optional = None;
-                        latest_mid_task = None;
-                    } else if self.is_task_end_threshold_end(index, data) {
-                        latest_optional = data.estimated_before_tokens;
-                    } else {
-                        latest_mid_task = data.estimated_before_tokens;
-                    }
+                    self.apply_recovery_end(
+                        index,
+                        data,
+                        &mut latest_optional,
+                        &mut latest_mid_task,
+                    );
                 },
                 SessionRecord::TaskComplete(data)
                     if matches!(data.outcome, TaskOutcome::Success { .. }) =>
@@ -394,6 +395,37 @@ impl Session {
             pending_optional_retry: self.pending_optional_retry(),
             last_optional_failed_before_tokens: latest_optional,
             last_mid_task_failed_before_tokens: latest_mid_task,
+        }
+    }
+
+    fn apply_recovery_end(
+        &self,
+        index: usize,
+        data: &CompactionEndData,
+        latest_optional: &mut Option<u64>,
+        latest_mid_task: &mut Option<u64>,
+    ) {
+        if data.status == CompactionStatus::Committed {
+            *latest_optional = None;
+            *latest_mid_task = None;
+            return;
+        }
+        match data.cause {
+            Some(CompactionCause::TaskEnd | CompactionCause::PreRequestRetry) => {
+                *latest_optional = data.estimated_before_tokens;
+                *latest_mid_task = data.estimated_before_tokens;
+            },
+            Some(CompactionCause::MidTask) => {
+                *latest_mid_task = data.estimated_before_tokens;
+            },
+            Some(CompactionCause::Safety | CompactionCause::Overflow) => {},
+            None => {
+                if self.is_task_end_threshold_end(index, data) {
+                    *latest_optional = data.estimated_before_tokens;
+                } else {
+                    *latest_mid_task = data.estimated_before_tokens;
+                }
+            },
         }
     }
 
@@ -455,15 +487,29 @@ impl Session {
             !record.is_undelivered_prompt() && record.to_conversation_item().is_some()
         });
         let tail_start = last_conversation.map_or(0, |index| index.saturating_add(1));
-        task[tail_start..].iter().any(|record| {
-            matches!(
-                record,
+        for record in task[tail_start..].iter().rev() {
+            match record {
+                SessionRecord::Compaction(_) => return false,
                 SessionRecord::CompactionEnd(data)
                     if data.task_id == complete.task_id
-                        && data.trigger == CompactionTrigger::Threshold
-                        && data.status == CompactionStatus::Failed
-            )
-        })
+                        && data.trigger == CompactionTrigger::Threshold =>
+                {
+                    match data.cause {
+                        Some(CompactionCause::TaskEnd) | None => {
+                            return data.status == CompactionStatus::Failed;
+                        },
+                        Some(
+                            CompactionCause::PreRequestRetry
+                            | CompactionCause::MidTask
+                            | CompactionCause::Safety
+                            | CompactionCause::Overflow,
+                        ) => {},
+                    }
+                },
+                _ => {},
+            }
+        }
+        false
     }
 
     /// Returns the record index of the latest `compaction` checkpoint.

@@ -45,13 +45,14 @@ pub use crate::config::settings::{CompactionPolicy, ResolvedCompactionPolicy};
 use crate::session_telemetry::{AgentRunnerTelemetryEvent, ProviderTermination};
 use crate::text::{utf8_index_ceil, utf8_index_floor};
 use crate::types::compaction::{
-    CompactionData, CompactionTrigger, ESTIMATE_MARGIN_DENOMINATOR, ESTIMATE_MARGIN_NUMERATOR,
+    CompactionCause, CompactionData, CompactionTrigger, ContextProvenance, ContextSeed,
+    ESTIMATE_MARGIN_DENOMINATOR, ESTIMATE_MARGIN_NUMERATOR, EffectiveCompactionStrategy,
     EstimateBasis, EstimatedInput, HISTORICAL_SUMMARY_MARKER, MAX_CHECKPOINT_RECORD_BYTES,
     MessageOrigin, ModelIdentity, PinReason, RetainedConversationRecord, RetainedRecord, SkillRead,
     SummaryFailureClass, SummaryUsage, estimate_item_tokens, estimate_items_tokens,
-    estimate_text_tokens,
+    estimate_text_tokens, historical_summary_record, project_context, prompt_context_prefix_len,
 };
-use crate::types::session::{FunctionCallOutputData, MessageData, ReasoningData};
+use crate::types::session::{FunctionCallData, FunctionCallOutputData, MessageData, ReasoningData};
 use crate::types::{ConversationItem, ImagePart, ReportedUsage, Role, Usage, UsagePresence};
 
 /// Version of the summary instructions and request formats below.
@@ -73,7 +74,7 @@ pub const SUMMARY_ATTEMPTS_PER_BATCH: u32 = 2;
 
 /// Divisor applied to the configured full summary deadline for a best-effort
 /// mid-task attempt.
-const BEST_EFFORT_SUMMARY_TIMEOUT_DIVISOR: u32 = 2;
+pub const BEST_EFFORT_SUMMARY_TIMEOUT_DIVISOR: u32 = 2;
 
 /// Default wall time spent in summary calls, including retries.
 pub const DEFAULT_SUMMARY_TIMEOUT: Duration =
@@ -83,13 +84,28 @@ pub const DEFAULT_SUMMARY_TIMEOUT: Duration =
 pub const MAX_SUMMARY_OUTPUT_TOKENS: u32 = 16_384;
 
 /// One extra over-budget corrective request per compaction operation.
-const MAX_OVER_BUDGET_CORRECTIONS: u32 = 1;
+pub const MAX_OVER_BUDGET_CORRECTIONS: u32 = 1;
 
 /// Serialized-summary reservation kept inside the checkpoint ceiling.
 pub const SUMMARY_RESERVATION_BYTES: usize = 256 * 1024;
 
 /// The minimum reduction: `ceil(source / 10)`.
 pub const MIN_REDUCTION_DIVISOR: u64 = 10;
+
+/// Maximum repeated safety-line checkpoints one pre-request check may commit.
+pub const MAX_SAFETY_ROUNDS: u32 = 4;
+
+/// Fraction of a threshold line the projection must grow by after a
+/// non-committed attempt before another attempt at that line is eligible.
+pub const RETRY_GROWTH_DIVISOR: u64 = 10;
+
+/// The projection size at which a line becomes eligible again after a
+/// non-committed attempt at `line_tokens` with `before_tokens` input.
+#[must_use]
+pub const fn retry_suppression_threshold(before_tokens: u64, line_tokens: u64) -> u64 {
+    let growth = line_tokens / RETRY_GROWTH_DIVISOR;
+    before_tokens.saturating_add(if growth == 0 { 1 } else { growth })
+}
 
 /// A one-way cancellation channel for optional task-end compaction.
 ///
@@ -352,6 +368,23 @@ pub enum SummaryStrategy {
     Transcript,
     /// The live compatible request prefix with one appended instruction.
     Continuation { fallback_to_transcript: bool },
+}
+
+/// The concrete summary path one operation ran and whether it fell back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SummaryStrategyTrace {
+    /// The concrete strategy path that ran.
+    pub strategy: EffectiveCompactionStrategy,
+    /// Whether an `auto` or continuation operation fell back to transcript.
+    pub fallback: bool,
+}
+
+impl SummaryStrategyTrace {
+    /// Build a trace for a resolved strategy.
+    #[must_use]
+    pub const fn new(strategy: EffectiveCompactionStrategy, fallback: bool) -> Self {
+        Self { strategy, fallback }
+    }
 }
 
 /// Wall-clock budget and timeout-retry policy for one summary operation.
@@ -1137,6 +1170,11 @@ fn candidate_checkpoint(
         task_id: input.task_id.to_string(),
         timestamp: Timestamp::now(),
         trigger: input.trigger,
+        cause: None,
+        strategy: None,
+        strategy_fallback: false,
+        summary_target_tokens: None,
+        estimated_summary_tokens: None,
         summary: String::new(),
         retained: retained.to_vec(),
         model: input.model.clone(),
@@ -2529,20 +2567,22 @@ fn validated_summary_text(
 }
 
 /// Add one reported usage to the checkpoint summary aggregate.
-const fn add_summary_usage(total: &mut SummaryUsage, usage: Usage) {
+fn add_summary_usage(total: &mut SummaryUsage, usage: Usage) {
     total.input_tokens = total.input_tokens.saturating_add(usage.input_tokens);
-    total.cached_tokens = total
-        .cached_tokens
-        .saturating_add(usage.input_tokens_details.cached_tokens);
+    let cached = usage.input_tokens_details.cached_tokens;
+    total.cached_tokens = total.cached_tokens.saturating_add(cached.unwrap_or(0));
+    total.cached_tokens_reported =
+        Some(total.cached_tokens_reported.unwrap_or(false) || cached.is_some());
     total.output_tokens = total.output_tokens.saturating_add(usage.output_tokens);
+    let reasoning = usage.output_tokens_details.reasoning_tokens;
     total.reasoning_tokens = total
         .reasoning_tokens
-        .saturating_add(usage.output_tokens_details.reasoning_tokens);
-    total.summary_visible_tokens = total.summary_visible_tokens.saturating_add(
-        usage
-            .output_tokens
-            .saturating_sub(usage.output_tokens_details.reasoning_tokens),
-    );
+        .saturating_add(reasoning.unwrap_or(0));
+    total.reasoning_tokens_reported =
+        Some(total.reasoning_tokens_reported.unwrap_or(false) || reasoning.is_some());
+    total.summary_visible_tokens = total
+        .summary_visible_tokens
+        .saturating_add(usage.output_tokens.saturating_sub(reasoning.unwrap_or(0)));
     total.total_tokens = total.total_tokens.saturating_add(usage.total_tokens);
 }
 
@@ -2564,6 +2604,7 @@ pub async fn summarize<C: SummaryCaller>(
     strategy: SummaryStrategy,
     caller: &mut C,
     budget: SummaryBudget,
+    trace: &mut SummaryStrategyTrace,
 ) -> Result<CompactionData, SummaryFailure> {
     if budget.timeout().is_zero() {
         return Err(SummaryFailure::new(
@@ -2595,6 +2636,7 @@ pub async fn summarize<C: SummaryCaller>(
         limits,
         started,
         budget,
+        trace,
     )
     .await?;
     build_checkpoint(
@@ -2602,9 +2644,14 @@ pub async fn summarize<C: SummaryCaller>(
         summary,
         usage,
         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        *trace,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one summary stage threads its prepared input, strategy, limits, budget, and trace"
+)]
 async fn summarize_with_strategy<C: SummaryCaller>(
     prepared: &PreparedCompaction,
     strategy: SummaryStrategy,
@@ -2613,14 +2660,17 @@ async fn summarize_with_strategy<C: SummaryCaller>(
     limits: PromptLimits,
     started: Instant,
     budget: SummaryBudget,
+    trace: &mut SummaryStrategyTrace,
 ) -> Result<(String, Option<SummaryUsage>), SummaryFailure> {
     match strategy {
         SummaryStrategy::Transcript => {
+            trace.strategy = EffectiveCompactionStrategy::Transcript;
             summarize_transcript(prepared, caller, generation_cap, limits, started, budget).await
         },
         SummaryStrategy::Continuation {
             fallback_to_transcript,
         } => {
+            trace.strategy = EffectiveCompactionStrategy::Continuation;
             match summarize_continuation(prepared, caller, generation_cap, limits, started, budget)
                 .await
             {
@@ -2629,6 +2679,8 @@ async fn summarize_with_strategy<C: SummaryCaller>(
                     if fallback_to_transcript
                         && error.class() == SummaryFailureClass::LimitExceeded =>
                 {
+                    trace.strategy = EffectiveCompactionStrategy::Transcript;
+                    trace.fallback = true;
                     summarize_transcript(prepared, caller, generation_cap, limits, started, budget)
                         .await
                 },
@@ -2726,6 +2778,7 @@ fn build_checkpoint(
     summary: String,
     usage: Option<SummaryUsage>,
     summary_time_ms: u64,
+    trace: SummaryStrategyTrace,
 ) -> Result<CompactionData, SummaryFailure> {
     if summary.trim().is_empty() {
         return Err(SummaryFailure::new(
@@ -2740,6 +2793,11 @@ fn build_checkpoint(
         task_id: prepared.task_id.to_string(),
         timestamp: Timestamp::now(),
         trigger: prepared.trigger,
+        cause: None,
+        strategy: Some(trace.strategy),
+        strategy_fallback: trace.fallback,
+        summary_target_tokens: Some(prepared.summary_tokens),
+        estimated_summary_tokens: Some(estimate_text_tokens(&summary)),
         summary,
         retained: prepared.retained,
         model: prepared.model,
@@ -3190,4 +3248,501 @@ pub fn summary_generation_cap(config: &ResolvedModelConfig) -> u32 {
         .max_output_tokens
         .unwrap_or(MAX_SUMMARY_OUTPUT_TOKENS)
         .min(MAX_SUMMARY_OUTPUT_TOKENS)
+}
+
+/// Read-only projection diagnostic input over one persisted context seed.
+pub struct ProjectionDiagnosticInput<'a> {
+    pub seed: &'a ContextSeed,
+    pub current_task_id: String,
+    pub session_id: Uuid,
+    pub task_id: Uuid,
+    pub model: ModelIdentity,
+    pub policy: CompactionPolicy,
+    pub context_window: Option<u32>,
+    pub supports_images: bool,
+    pub image_policy: &'a ResolvedImagePolicy,
+}
+
+/// Pure projection and preparation findings for one stored context seed.
+#[derive(Debug)]
+pub struct ProjectionDiagnostic {
+    pub projected_item_count: usize,
+    pub estimated_tokens: u64,
+    pub basis: EstimateBasis,
+    pub prompt_prefix_records: usize,
+    pub pinned_exchange_count: usize,
+    pub retirable_exchange_count: usize,
+    pub pinned_record_count: usize,
+    pub retirable_record_count: usize,
+    pub checkpoint_applied: bool,
+    pub decisions: Vec<SchedulingDecisionDiagnostic>,
+}
+
+/// One scheduling line's pure preparation decision.
+#[derive(Debug)]
+pub struct SchedulingDecisionDiagnostic {
+    pub cause: CompactionCause,
+    pub trigger: CompactionTrigger,
+    pub threshold_tokens: Option<u64>,
+    pub recovery: bool,
+    pub applicable: bool,
+    pub applicability_note: Option<&'static str>,
+    pub trigger_reached: bool,
+    pub status: &'static str,
+    pub reason: Option<String>,
+    pub before_tokens: Option<u64>,
+    pub after_tokens: Option<u64>,
+    pub reduction_tokens: Option<u64>,
+    pub basis: Option<EstimateBasis>,
+    pub retired_record_count: Option<usize>,
+    pub retained_record_count: Option<usize>,
+    pub summary_target_tokens: Option<u64>,
+}
+
+/// Diagnose the current projection without sending a model request or
+/// mutating the session.
+///
+/// The fixed request surface and live cached tool-output projections are not
+/// available from a stored session, so their contribution is zero and the
+/// estimate uses the content-class basis. Callers report that limitation
+/// alongside the result.
+///
+/// # Errors
+///
+/// Returns an error for an invalid or unsatisfiable compaction policy, an
+/// unplannable image budget, or an inconsistent source exchange.
+pub fn projection_diagnostic(
+    input: &ProjectionDiagnosticInput<'_>,
+) -> anyhow::Result<ProjectionDiagnostic> {
+    let ProjectedDiagnosticSource {
+        records: source,
+        image_consumption,
+        projected_item_count,
+        prompt_prefix_len,
+    } = projected_source_records(input.seed);
+    let projections = vec![None; source.len()];
+    let context = DiagnosticContext {
+        source: &source,
+        prompt_prefix_len,
+        projections: &projections,
+        image_consumption: &image_consumption,
+        image_policy: input.image_policy,
+        input,
+    };
+    let resolved = input.policy.validate(input.context_window)?;
+    let base = context.preparation_input(CompactionTrigger::Threshold, None, false);
+    let measure = measure(&base)?;
+    let normalized = apply_pins(&base)?;
+    let counts = count_exchanges(&normalized, prompt_prefix_len)?;
+    let decisions = diagnostic_lines(resolved)
+        .into_iter()
+        .map(|line| decision_for_line(&context, input.context_window, line))
+        .collect();
+    Ok(ProjectionDiagnostic {
+        projected_item_count,
+        estimated_tokens: measure.before_tokens,
+        basis: measure.basis,
+        prompt_prefix_records: prompt_prefix_len,
+        pinned_exchange_count: counts.pinned_exchanges,
+        retirable_exchange_count: counts.retirable_exchanges,
+        pinned_record_count: counts.pinned_records,
+        retirable_record_count: counts.retirable_records,
+        checkpoint_applied: input.seed.checkpoint.is_some(),
+        decisions,
+    })
+}
+
+struct DiagnosticContext<'a, 'i> {
+    source: &'a [RetainedRecord],
+    prompt_prefix_len: usize,
+    projections: &'a [Option<Arc<str>>],
+    image_consumption: &'a [ImageConsumption],
+    image_policy: &'a ResolvedImagePolicy,
+    input: &'i ProjectionDiagnosticInput<'a>,
+}
+
+impl DiagnosticContext<'_, '_> {
+    fn preparation_input(
+        &self,
+        trigger: CompactionTrigger,
+        threshold_tokens: Option<u64>,
+        recovery: bool,
+    ) -> PreparationInput<'_> {
+        PreparationInput {
+            source: self.source,
+            prompt_prefix_len: self.prompt_prefix_len,
+            current_user_input: None,
+            invocation_pins: &[],
+            image_consumption: self.image_consumption,
+            current_task_id: self.input.current_task_id.clone(),
+            fixed: FixedRequest {
+                tool_schemas: &[],
+                output_schema: None,
+            },
+            surface: MeasuredSurface {
+                model: self.input.model.model.clone(),
+                tool_registry_revision: 0,
+                tools_disabled: false,
+                schema_attached: false,
+            },
+            context_window: self.input.context_window,
+            measured: None,
+            supports_images: self.input.supports_images,
+            image_policy: self.image_policy,
+            projections: self.projections,
+            checkpoint_id: String::new(),
+            session_id: self.input.session_id,
+            task_id: self.input.task_id,
+            model: self.input.model.clone(),
+            trigger,
+            threshold_tokens,
+            recovery,
+            policy: self.input.policy,
+        }
+    }
+}
+
+struct ProjectedDiagnosticSource {
+    records: Vec<RetainedRecord>,
+    image_consumption: Vec<ImageConsumption>,
+    projected_item_count: usize,
+    prompt_prefix_len: usize,
+}
+
+fn projected_source_records(seed: &ContextSeed) -> ProjectedDiagnosticSource {
+    let history_len = seed.messages.len();
+    let prompt_len = prompt_context_prefix_len(&seed.messages).min(history_len);
+    let boundary = seed.boundary.unwrap_or(history_len).min(history_len);
+    let projected = project_context(&seed.messages, seed.checkpoint.as_ref(), boundary);
+    let projected_item_count = projected.len();
+    let mut records = Vec::with_capacity(projected.len());
+    let mut image_consumption = Vec::with_capacity(projected.len());
+    let Some(checkpoint) = seed.checkpoint.as_ref() else {
+        for (index, item) in projected.iter().enumerate() {
+            let provenance = seed.provenance.get(index).copied().unwrap_or_default();
+            records.push(diagnostic_retained_record(item, provenance));
+            image_consumption.push(if index < prompt_len {
+                ImageConsumption::Consumed
+            } else {
+                restored_diagnostic_consumption(item)
+            });
+        }
+        return ProjectedDiagnosticSource {
+            records,
+            image_consumption,
+            projected_item_count,
+            prompt_prefix_len: prompt_len,
+        };
+    };
+    let tail_start = boundary.max(prompt_len);
+    let retained_start = prompt_len.saturating_add(1);
+    let retained_end = retained_start.saturating_add(checkpoint.retained.len());
+    for (index, item) in projected.iter().enumerate() {
+        if index < prompt_len {
+            let provenance = seed.provenance.get(index).copied().unwrap_or_default();
+            records.push(diagnostic_retained_record(item, provenance));
+            image_consumption.push(ImageConsumption::Consumed);
+        } else if index == prompt_len {
+            records.push(historical_summary_record(checkpoint));
+            image_consumption.push(ImageConsumption::Consumed);
+        } else if index >= retained_start && index < retained_end {
+            let retained = &checkpoint.retained[index - retained_start];
+            records.push(retained.clone());
+            image_consumption.push(diagnostic_retained_consumption(retained));
+        } else {
+            let raw_index = tail_start.saturating_add(index.saturating_sub(retained_end));
+            let provenance = seed.provenance.get(raw_index).copied().unwrap_or_default();
+            records.push(diagnostic_retained_record(item, provenance));
+            image_consumption.push(restored_diagnostic_consumption(item));
+        }
+    }
+    ProjectedDiagnosticSource {
+        records,
+        image_consumption,
+        projected_item_count,
+        prompt_prefix_len: prompt_len,
+    }
+}
+
+fn diagnostic_retained_record(
+    item: &ConversationItem,
+    provenance: ContextProvenance,
+) -> RetainedRecord {
+    let record = match item {
+        ConversationItem::Message {
+            role,
+            content,
+            id,
+            status,
+            timestamp,
+            images,
+        } => RetainedConversationRecord::Message(MessageData {
+            role: *role,
+            content: content.clone(),
+            id: id.clone(),
+            status: status.clone(),
+            timestamp: *timestamp,
+            images: images.clone(),
+            undelivered: false,
+        }),
+        ConversationItem::Reasoning {
+            id,
+            summary,
+            encrypted_content,
+            content,
+            timestamp,
+        } => RetainedConversationRecord::Reasoning(ReasoningData {
+            id: id.clone(),
+            summary: summary.clone(),
+            encrypted_content: encrypted_content.clone(),
+            content: content.clone(),
+            timestamp: *timestamp,
+        }),
+        ConversationItem::FunctionCall {
+            id,
+            call_id,
+            name,
+            arguments,
+            timestamp,
+        } => RetainedConversationRecord::FunctionCall(FunctionCallData {
+            id: id.clone(),
+            call_id: call_id.clone(),
+            name: name.clone(),
+            arguments: arguments.clone(),
+            arguments_parse_error: serde_json::from_str::<serde_json::Value>(arguments)
+                .err()
+                .map(|error| error.to_string()),
+            replay: provenance.replay,
+            timestamp: *timestamp,
+        }),
+        ConversationItem::FunctionCallOutput {
+            call_id,
+            output,
+            timestamp,
+            images,
+        } => RetainedConversationRecord::FunctionCallOutput(FunctionCallOutputData {
+            call_id: call_id.clone(),
+            output: output.to_string(),
+            content_id: None,
+            replay: provenance.replay,
+            timestamp: *timestamp,
+            images: images.clone(),
+        }),
+    };
+    RetainedRecord {
+        record,
+        pin: None,
+        unconsumed_images: false,
+        source_task: None,
+        origin: None,
+        skill_read: None,
+    }
+}
+
+const fn restored_diagnostic_consumption(item: &ConversationItem) -> ImageConsumption {
+    if item.image_count() == 0 {
+        ImageConsumption::Consumed
+    } else {
+        ImageConsumption::Unknown
+    }
+}
+
+const fn diagnostic_retained_consumption(record: &RetainedRecord) -> ImageConsumption {
+    if record.unconsumed_images || matches!(record.pin, Some(PinReason::UnconsumedImage)) {
+        ImageConsumption::Unconsumed
+    } else {
+        ImageConsumption::Consumed
+    }
+}
+
+struct ExchangeCounts {
+    pinned_exchanges: usize,
+    retirable_exchanges: usize,
+    pinned_records: usize,
+    retirable_records: usize,
+}
+
+fn count_exchanges(
+    normalized: &[RetainedRecord],
+    prompt_prefix_len: usize,
+) -> anyhow::Result<ExchangeCounts> {
+    let exchanges = segment_exchanges(normalized, prompt_prefix_len)?;
+    validate_exchanges(normalized, &exchanges)?;
+    let mut counts = ExchangeCounts {
+        pinned_exchanges: 0,
+        retirable_exchanges: 0,
+        pinned_records: 0,
+        retirable_records: 0,
+    };
+    for exchange in &exchanges {
+        let records = exchange.range.len();
+        if exchange.contains_pin(normalized) {
+            counts.pinned_exchanges = counts.pinned_exchanges.saturating_add(1);
+            counts.pinned_records = counts.pinned_records.saturating_add(records);
+        } else {
+            counts.retirable_exchanges = counts.retirable_exchanges.saturating_add(1);
+            counts.retirable_records = counts.retirable_records.saturating_add(records);
+        }
+    }
+    Ok(counts)
+}
+
+const fn diagnostic_lines(
+    resolved: ResolvedCompactionPolicy,
+) -> [(CompactionCause, CompactionTrigger, Option<u64>, bool); 5] {
+    [
+        (
+            CompactionCause::TaskEnd,
+            CompactionTrigger::Threshold,
+            resolved.soft_tokens,
+            false,
+        ),
+        (
+            CompactionCause::PreRequestRetry,
+            CompactionTrigger::Threshold,
+            resolved.soft_tokens,
+            false,
+        ),
+        (
+            CompactionCause::MidTask,
+            CompactionTrigger::Threshold,
+            resolved.mid_task_tokens,
+            true,
+        ),
+        (
+            CompactionCause::Safety,
+            CompactionTrigger::Threshold,
+            resolved.safety_tokens,
+            true,
+        ),
+        (
+            CompactionCause::Overflow,
+            CompactionTrigger::Overflow,
+            None,
+            true,
+        ),
+    ]
+}
+
+const fn decision_applicability(
+    cause: CompactionCause,
+    context_window: Option<u32>,
+) -> (bool, Option<&'static str>) {
+    match cause {
+        CompactionCause::Overflow if context_window.is_none() => (
+            false,
+            Some("overflow recovery requires a configured context window"),
+        ),
+        CompactionCause::MidTask | CompactionCause::Safety if context_window.is_none() => (
+            false,
+            Some("this scheduling line requires a configured context window"),
+        ),
+        CompactionCause::TaskEnd
+        | CompactionCause::PreRequestRetry
+        | CompactionCause::MidTask
+        | CompactionCause::Safety
+        | CompactionCause::Overflow => (true, None),
+    }
+}
+
+fn decision_for_line(
+    context: &DiagnosticContext<'_, '_>,
+    context_window: Option<u32>,
+    line: (CompactionCause, CompactionTrigger, Option<u64>, bool),
+) -> SchedulingDecisionDiagnostic {
+    let (cause, trigger, threshold_tokens, recovery) = line;
+    let (applicable, applicability_note) = decision_applicability(cause, context_window);
+    let input = context.preparation_input(trigger, threshold_tokens, recovery);
+    match prepare(input) {
+        Ok(Preparation { outcome, measure }) => decision_from_preparation(
+            cause,
+            trigger,
+            threshold_tokens,
+            recovery,
+            applicable,
+            applicability_note,
+            outcome,
+            measure,
+        ),
+        Err(error) => SchedulingDecisionDiagnostic {
+            cause,
+            trigger,
+            threshold_tokens,
+            recovery,
+            applicable,
+            applicability_note,
+            trigger_reached: false,
+            status: "error",
+            reason: Some(format!("{error:#}")),
+            before_tokens: None,
+            after_tokens: None,
+            reduction_tokens: None,
+            basis: None,
+            retired_record_count: None,
+            retained_record_count: None,
+            summary_target_tokens: None,
+        },
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one decision carries its scheduling line, applicability, and preparation result"
+)]
+fn decision_from_preparation(
+    cause: CompactionCause,
+    trigger: CompactionTrigger,
+    threshold_tokens: Option<u64>,
+    recovery: bool,
+    applicable: bool,
+    applicability_note: Option<&'static str>,
+    outcome: PrepareOutcome,
+    measure: PreparationMeasure,
+) -> SchedulingDecisionDiagnostic {
+    let base = SchedulingDecisionDiagnostic {
+        cause,
+        trigger,
+        threshold_tokens,
+        recovery,
+        applicable,
+        applicability_note,
+        trigger_reached: measure.trigger_reached,
+        status: "no_op",
+        reason: None,
+        before_tokens: Some(measure.before_tokens),
+        after_tokens: None,
+        reduction_tokens: None,
+        basis: Some(measure.basis),
+        retired_record_count: None,
+        retained_record_count: None,
+        summary_target_tokens: None,
+    };
+    match outcome {
+        PrepareOutcome::NoOp { reason } => SchedulingDecisionDiagnostic {
+            reason: Some(reason),
+            ..base
+        },
+        PrepareOutcome::NoFit { reason } => SchedulingDecisionDiagnostic {
+            status: "no_fit",
+            reason: Some(reason),
+            ..base
+        },
+        PrepareOutcome::Prepared(prepared) => {
+            let after = prepared.estimated_input.after_tokens;
+            let retired = prepared
+                .retired_exchanges
+                .iter()
+                .map(Vec::len)
+                .fold(0_usize, usize::saturating_add);
+            SchedulingDecisionDiagnostic {
+                status: "prepared",
+                after_tokens: Some(after),
+                reduction_tokens: Some(measure.before_tokens.saturating_sub(after)),
+                retired_record_count: Some(retired),
+                retained_record_count: Some(prepared.retained.len()),
+                summary_target_tokens: Some(prepared.summary_tokens),
+                ..base
+            }
+        },
+    }
 }

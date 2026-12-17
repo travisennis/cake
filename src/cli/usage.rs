@@ -138,13 +138,13 @@ struct UsageTokens {
 }
 
 impl UsageTokens {
-    const fn from_usage(usage: &Usage) -> Self {
+    fn from_usage(usage: &Usage) -> Self {
         Self {
             input_tokens: usage.input_tokens,
-            cached_tokens: usage.input_tokens_details.cached_tokens,
-            cache_write_tokens: usage.input_tokens_details.cache_write_tokens,
+            cached_tokens: usage.input_tokens_details.cached_tokens.unwrap_or(0),
+            cache_write_tokens: usage.input_tokens_details.cache_write_tokens.unwrap_or(0),
             output_tokens: usage.output_tokens,
-            reasoning_tokens: usage.output_tokens_details.reasoning_tokens,
+            reasoning_tokens: usage.output_tokens_details.reasoning_tokens.unwrap_or(0),
             total_tokens: usage.total_tokens,
         }
     }
@@ -208,7 +208,7 @@ struct BodyTotals {
 }
 
 impl BodyTotals {
-    const fn observe(&mut self, record: &SessionRecord) {
+    fn observe(&mut self, record: &SessionRecord) {
         match record {
             SessionRecord::TaskStart(_) => self.task_count += 1,
             SessionRecord::TaskComplete(data) => {

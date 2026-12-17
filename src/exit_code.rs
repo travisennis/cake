@@ -129,6 +129,10 @@ fn classify_cli_command_error(err: &anyhow::Error) -> Option<u8> {
         return Some(session_err.exit_code());
     }
 
+    if let Some(compaction_err) = err.downcast_ref::<crate::cli::CompactionDiagnosticError>() {
+        return Some(compaction_err.exit_code());
+    }
+
     if let Some(checkpoint_err) = err.downcast_ref::<crate::cli::CheckpointError>() {
         return Some(checkpoint_err.exit_code());
     }

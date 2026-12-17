@@ -257,9 +257,20 @@ pub struct ApiAttemptInFlightTelemetry {
 pub struct ApiAttemptTelemetry {
     pub turn_index: u32,
     pub attempt: u32,
+    /// Milliseconds from attempt start to response headers.
     pub request_ms: u64,
+    /// Milliseconds from response headers to a parsed response body. Zero when
+    /// headers never arrived.
     pub parse_ms: u64,
+    /// Milliseconds from attempt start to the terminal attempt record.
     pub total_ms: u64,
+    /// Milliseconds from attempt start to the first observed assistant text
+    /// delta. Absent for non-streaming responses and streams that emitted no
+    /// text token; absence means unobserved, not a zero placeholder, and a
+    /// sub-millisecond observation can record `0`. When present, the
+    /// remaining generation time is `total_ms - first_token_ms`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_token_ms: Option<u64>,
     pub history_items: usize,
     pub status_code: Option<u16>,
     /// Provider or transport error text, bounded at serialization so an

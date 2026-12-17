@@ -405,11 +405,11 @@ pub(super) fn map_usage<U: ProviderUsage>(api_usage: &U, response_id: &str) -> R
             output_tokens: output_tokens.unwrap_or(0),
             total_tokens: total_tokens.unwrap_or(0),
             input_tokens_details: InputTokensDetails {
-                cached_tokens: api_usage.cached_tokens().unwrap_or(0),
-                cache_write_tokens: api_usage.cache_write_tokens().unwrap_or(0),
+                cached_tokens: api_usage.cached_tokens(),
+                cache_write_tokens: api_usage.cache_write_tokens(),
             },
             output_tokens_details: OutputTokensDetails {
-                reasoning_tokens: api_usage.reasoning_tokens().unwrap_or(0),
+                reasoning_tokens: api_usage.reasoning_tokens(),
             },
         },
         presence,

@@ -1,5 +1,7 @@
 //! cake - AI coding assistant CLI
 
+#![recursion_limit = "256"]
+
 mod build_info;
 mod cli;
 mod clients;

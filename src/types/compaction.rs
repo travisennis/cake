@@ -50,6 +50,64 @@ pub enum CompactionTrigger {
     Overflow,
 }
 
+/// The scheduling point that produced one automatic compaction attempt.
+///
+/// The trigger says why compaction was considered; the cause says where in
+/// the task lifecycle the scheduler considered it. Historical records written
+/// before this field existed omit it and do not imply a cause.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionCause {
+    /// The successful task-end soft check.
+    TaskEnd,
+    /// The optional retry before the next task's first provider request.
+    PreRequestRetry,
+    /// A best-effort pre-request check at the mid-task line.
+    MidTask,
+    /// A mandatory pre-request check at the derived safety limit.
+    Safety,
+    /// Provider-pressure recovery after a rejected or terminated request.
+    Overflow,
+}
+
+impl CompactionCause {
+    /// The serialized name, for human-readable diagnostics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TaskEnd => "task_end",
+            Self::PreRequestRetry => "pre_request_retry",
+            Self::MidTask => "mid_task",
+            Self::Safety => "safety",
+            Self::Overflow => "overflow",
+        }
+    }
+}
+
+/// The effective built-in summary strategy used for one prepared attempt.
+///
+/// `auto` is a configuration choice; a lifecycle record names the concrete
+/// path that actually ran. A continuation configured or resolved under
+/// `auto` that falls back to bounded transcript requests records
+/// `strategy_fallback: true`.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectiveCompactionStrategy {
+    /// The live compatible request prefix with one appended instruction.
+    Continuation,
+    /// Bounded standalone transcript requests.
+    Transcript,
+}
+
+impl EffectiveCompactionStrategy {
+    /// The serialized name, for human-readable diagnostics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Continuation => "continuation",
+            Self::Transcript => "transcript",
+        }
+    }
+}
+
 /// How the recorded input sizes were obtained.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -101,11 +159,12 @@ pub fn bounded_compaction_reason(reason: &str) -> String {
 pub struct CompactionRecoveryEvidence {
     /// The last successful task ended with a failed optional task-end attempt.
     pub pending_optional_retry: bool,
-    /// The before estimate of the latest non-committed optional threshold
-    /// attempt after the latest committed checkpoint.
+    /// The before estimate of the latest non-committed optional or optional
+    /// retry threshold attempt after the latest committed checkpoint.
     pub last_optional_failed_before_tokens: Option<u64>,
-    /// The before estimate of the latest non-committed mid-task or safety
-    /// threshold attempt after the latest committed checkpoint.
+    /// The before estimate of the latest non-committed mid-task, optional, or
+    /// optional retry threshold attempt after the latest committed checkpoint
+    /// that suppresses mid-task attempts.
     pub last_mid_task_failed_before_tokens: Option<u64>,
 }
 
@@ -173,7 +232,19 @@ pub struct CompactionStartData {
     pub trigger: CompactionTrigger,
     pub estimated_before_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_after_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_reduction_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<CompactionCause>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<EffectiveCompactionStrategy>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub strategy_fallback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_target_tokens: Option<u64>,
     pub summary_instruction_version: u32,
 }
 
@@ -197,11 +268,25 @@ pub struct CompactionEndData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_after_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_reduction_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basis: Option<EstimateBasis>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retired_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<CompactionCause>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<EffectiveCompactionStrategy>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub strategy_fallback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_target_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_summary_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -503,12 +588,12 @@ impl RetainedRecord {
 /// summarizer has no provider usage to record. `cached_tokens` is a subset of
 /// `input_tokens`; `summary_visible_tokens` is `output_tokens - reasoning_tokens`
 /// clamped at zero; `total_tokens` is the provider-reported total.
+/// `cached_tokens_reported` and `reasoning_tokens_reported` are additive
+/// presence markers: `false` distinguishes an unreported provider detail from
+/// a measured zero, and `null` (absent) marks a record written before the
+/// markers existed or one supplied without them.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(deny_unknown_fields)]
-#[expect(
-    clippy::struct_field_names,
-    reason = "the field names mirror the external checkpoint protocol"
-)]
 pub struct SummaryUsage {
     pub input_tokens: u64,
     pub cached_tokens: u64,
@@ -516,6 +601,10 @@ pub struct SummaryUsage {
     pub reasoning_tokens: u64,
     pub summary_visible_tokens: u64,
     pub total_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens_reported: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens_reported: Option<bool>,
 }
 
 /// One saved summary plus the retained tail that replaces retired history.
@@ -531,6 +620,16 @@ pub struct CompactionData {
     pub task_id: String,
     pub timestamp: Timestamp,
     pub trigger: CompactionTrigger,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<CompactionCause>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<EffectiveCompactionStrategy>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub strategy_fallback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_target_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_summary_tokens: Option<u64>,
     /// Summary of everything before the retained tail. Never empty.
     pub summary: String,
     /// Complete exchanges plus pinned records, in original source order.
@@ -562,6 +661,16 @@ struct CompactionDataWire {
     task_id: String,
     timestamp: Timestamp,
     trigger: CompactionTrigger,
+    #[serde(default)]
+    cause: Option<CompactionCause>,
+    #[serde(default)]
+    strategy: Option<EffectiveCompactionStrategy>,
+    #[serde(default)]
+    strategy_fallback: bool,
+    #[serde(default)]
+    summary_target_tokens: Option<u64>,
+    #[serde(default)]
+    estimated_summary_tokens: Option<u64>,
     summary: String,
     retained: Vec<RetainedRecord>,
     model: ModelIdentity,
@@ -582,6 +691,11 @@ impl From<CompactionDataWire> for CompactionData {
             task_id: wire.task_id,
             timestamp: wire.timestamp,
             trigger: wire.trigger,
+            cause: wire.cause,
+            strategy: wire.strategy,
+            strategy_fallback: wire.strategy_fallback,
+            summary_target_tokens: wire.summary_target_tokens,
+            estimated_summary_tokens: wire.estimated_summary_tokens,
             summary: wire.summary,
             retained: wire.retained,
             model: wire.model,

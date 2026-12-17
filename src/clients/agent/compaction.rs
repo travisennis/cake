@@ -14,7 +14,7 @@
 //! retry. Non-committed attempts suppress retries until meaningful projection
 //! growth or task completion without dropping history.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::types::Timestamp;
 use uuid::Uuid;
@@ -23,28 +23,22 @@ use crate::clients::agent_state::PreparationSource;
 use crate::clients::backend::ToolChoice;
 use crate::clients::compaction::{
     self, AgentSummaryCaller, CompactionCancellationWatcher, ContinuationBase,
-    DEFAULT_SUMMARY_TIMEOUT, FixedRequest, Preparation, PreparationInput, PreparationMeasure,
-    PrepareOutcome, PreparedCompaction, SUMMARY_INSTRUCTION_VERSION, SummaryBudget, SummaryFailure,
-    SummaryStrategy, summary_request_config,
+    DEFAULT_SUMMARY_TIMEOUT, FixedRequest, MAX_SAFETY_ROUNDS, Preparation, PreparationInput,
+    PreparationMeasure, PrepareOutcome, PreparedCompaction, SUMMARY_INSTRUCTION_VERSION,
+    SummaryBudget, SummaryFailure, SummaryStrategy, SummaryStrategyTrace,
+    retry_suppression_threshold, summary_request_config,
 };
 use crate::clients::retry::RequestOverrides;
 use crate::config::settings::{CompactionStrategy, SAFETY_HEADROOM_PERCENT};
 use crate::types::compaction::{
-    CompactionEndData, CompactionRecoveryEvidence, CompactionStartData, CompactionStatus,
-    CompactionTrigger, EstimateBasis, ModelIdentity, SummaryFailureClass,
-    bounded_compaction_reason,
+    CompactionCause, CompactionEndData, CompactionRecoveryEvidence, CompactionStartData,
+    CompactionStatus, CompactionTrigger, EffectiveCompactionStrategy, EstimateBasis, ModelIdentity,
+    SummaryFailureClass, bounded_compaction_reason,
 };
 use crate::types::{CutOffError, StreamRecord};
 
 use crate::clients::agent::invocation::TurnMode;
 use crate::clients::agent::{Agent, record_turn_usage};
-
-/// Maximum repeated safety-line checkpoints one pre-request check may commit.
-const MAX_SAFETY_ROUNDS: u32 = 4;
-
-/// Fraction of a threshold line the projection must grow by after a
-/// non-committed attempt before another attempt at that line is eligible.
-const RETRY_GROWTH_DIVISOR: u64 = 10;
 
 /// The source anchors of the task's latest invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,23 +74,26 @@ impl CompactionRetryState {
         self.pending_after_task_retry = evidence.pending_optional_retry;
         self.optional_suppressed_at =
             match (evidence.last_optional_failed_before_tokens, soft_tokens) {
-                (Some(before), Some(soft)) => Some(retry_at_tokens(before, soft)),
+                (Some(before), Some(soft)) => Some(retry_suppression_threshold(before, soft)),
                 _ => None,
             };
         self.mid_task_suppressed_at =
             match (evidence.last_mid_task_failed_before_tokens, mid_task_tokens) {
-                (Some(before), Some(mid_task)) => Some(retry_at_tokens(before, mid_task)),
+                (Some(before), Some(mid_task)) => {
+                    Some(retry_suppression_threshold(before, mid_task))
+                },
                 _ => None,
             };
     }
 
     fn suppress_optional_after(&mut self, before_tokens: u64, soft_tokens: Option<u64>) {
-        self.optional_suppressed_at = soft_tokens.map(|soft| retry_at_tokens(before_tokens, soft));
+        self.optional_suppressed_at =
+            soft_tokens.map(|soft| retry_suppression_threshold(before_tokens, soft));
     }
 
     fn suppress_mid_task_after(&mut self, before_tokens: u64, mid_task_tokens: Option<u64>) {
         self.mid_task_suppressed_at =
-            mid_task_tokens.map(|mid_task| retry_at_tokens(before_tokens, mid_task));
+            mid_task_tokens.map(|mid_task| retry_suppression_threshold(before_tokens, mid_task));
     }
 
     const fn clear_mid_task_on_completion(&mut self) {
@@ -150,11 +147,6 @@ impl CompactionRetryState {
     }
 }
 
-const fn retry_at_tokens(before_tokens: u64, line_tokens: u64) -> u64 {
-    let growth = line_tokens / RETRY_GROWTH_DIVISOR;
-    before_tokens.saturating_add(if growth == 0 { 1 } else { growth })
-}
-
 /// Per-invocation source anchors and the first-request latch.
 ///
 /// Reset by every [`Agent::send`]. The first logical request of an invocation
@@ -189,6 +181,17 @@ impl InvocationCompactionState {
     }
 }
 
+/// Typed result of one compaction attempt.
+#[derive(Debug, Clone)]
+enum AttemptOutcome {
+    Committed,
+    NotCommitted {
+        status: CompactionStatus,
+        reason: String,
+    },
+    Cancelled,
+}
+
 /// How one threshold attempt was scheduled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AttemptKind {
@@ -199,15 +202,16 @@ enum AttemptKind {
     Overflow,
 }
 
-/// Typed result of one compaction attempt.
-#[derive(Debug, Clone)]
-enum AttemptOutcome {
-    Committed,
-    NotCommitted {
-        status: CompactionStatus,
-        reason: String,
-    },
-    Cancelled,
+impl AttemptKind {
+    const fn cause(self) -> CompactionCause {
+        match self {
+            Self::Safety => CompactionCause::Safety,
+            Self::MidTask => CompactionCause::MidTask,
+            Self::PreRequestRetry => CompactionCause::PreRequestRetry,
+            Self::TaskEnd => CompactionCause::TaskEnd,
+            Self::Overflow => CompactionCause::Overflow,
+        }
+    }
 }
 
 /// Metadata shared by one compaction attempt's lifecycle records.
@@ -222,11 +226,17 @@ struct CompactionRun {
     task_id: Uuid,
     checkpoint_id: String,
     trigger: CompactionTrigger,
+    cause: CompactionCause,
     before_tokens: u64,
     basis: EstimateBasis,
     after_tokens: Option<u64>,
     retired_count: Option<usize>,
     retained_count: Option<usize>,
+    strategy: Option<EffectiveCompactionStrategy>,
+    strategy_fallback: bool,
+    summary_target_tokens: Option<u64>,
+    estimated_summary_tokens: Option<u64>,
+    attempt_started: Instant,
 }
 
 impl CompactionRun {
@@ -235,22 +245,34 @@ impl CompactionRun {
         task_id: Uuid,
         checkpoint_id: &str,
         trigger: CompactionTrigger,
+        cause: CompactionCause,
         measure: PreparationMeasure,
+        attempt_started: Instant,
     ) -> Self {
         Self {
             session_id,
             task_id,
             checkpoint_id: checkpoint_id.to_string(),
             trigger,
+            cause,
             before_tokens: measure.before_tokens,
             basis: measure.basis,
             after_tokens: None,
             retired_count: None,
             retained_count: None,
+            strategy: None,
+            strategy_fallback: false,
+            summary_target_tokens: None,
+            estimated_summary_tokens: None,
+            attempt_started,
         }
     }
 
-    fn prepared(prepared: &PreparedCompaction) -> Self {
+    fn prepared(
+        prepared: &PreparedCompaction,
+        cause: CompactionCause,
+        attempt_started: Instant,
+    ) -> Self {
         let retired_count = prepared
             .retired_exchanges
             .iter()
@@ -261,12 +283,32 @@ impl CompactionRun {
             task_id: prepared.task_id,
             checkpoint_id: prepared.checkpoint_id.clone(),
             trigger: prepared.trigger,
+            cause,
             before_tokens: prepared.estimated_input.before_tokens,
             basis: prepared.estimated_input.basis,
             after_tokens: Some(prepared.estimated_input.after_tokens),
             retired_count: Some(retired_count),
             retained_count: Some(prepared.retained.len()),
+            strategy: None,
+            strategy_fallback: false,
+            summary_target_tokens: Some(prepared.summary_tokens),
+            estimated_summary_tokens: None,
+            attempt_started,
         }
+    }
+
+    const fn set_strategy(&mut self, strategy: EffectiveCompactionStrategy, fallback: bool) {
+        self.strategy = Some(strategy);
+        self.strategy_fallback = fallback;
+    }
+
+    fn reduction_tokens(&self) -> Option<u64> {
+        self.after_tokens
+            .map(|after| self.before_tokens.saturating_sub(after))
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.attempt_started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     fn start_data(&self, context_window: Option<u32>) -> CompactionStartData {
@@ -277,7 +319,13 @@ impl CompactionRun {
             timestamp: Timestamp::now(),
             trigger: self.trigger,
             estimated_before_tokens: self.before_tokens,
+            estimated_after_tokens: self.after_tokens,
+            estimated_reduction_tokens: self.reduction_tokens(),
             context_window,
+            cause: Some(self.cause),
+            strategy: self.strategy,
+            strategy_fallback: self.strategy_fallback,
+            summary_target_tokens: self.summary_target_tokens,
             summary_instruction_version: SUMMARY_INSTRUCTION_VERSION,
         }
     }
@@ -297,9 +345,16 @@ impl CompactionRun {
             status,
             estimated_before_tokens: Some(self.before_tokens),
             estimated_after_tokens: self.after_tokens,
+            estimated_reduction_tokens: self.reduction_tokens(),
             basis: Some(self.basis),
             retired_count: self.retired_count,
             retained_count: self.retained_count,
+            cause: Some(self.cause),
+            strategy: self.strategy,
+            strategy_fallback: self.strategy_fallback,
+            summary_target_tokens: self.summary_target_tokens,
+            estimated_summary_tokens: self.estimated_summary_tokens,
+            elapsed_ms: Some(self.elapsed_ms()),
             reason,
             failure_class,
         }
@@ -314,8 +369,12 @@ struct PreparedCompactionRun {
 }
 
 impl PreparedCompactionRun {
-    fn new(prepared: Box<PreparedCompaction>) -> Self {
-        let metadata = CompactionRun::prepared(&prepared);
+    fn new(
+        prepared: Box<PreparedCompaction>,
+        cause: CompactionCause,
+        attempt_started: Instant,
+    ) -> Self {
+        let metadata = CompactionRun::prepared(&prepared, cause, attempt_started);
         Self { metadata, prepared }
     }
 
@@ -341,6 +400,18 @@ impl PreparedCompactionRun {
 #[derive(Debug)]
 struct StartedCompactionRun {
     metadata: CompactionRun,
+}
+
+/// The resolved summary strategy and its initial effective trace.
+struct ResolvedSummaryStrategy {
+    strategy: SummaryStrategy,
+    trace: SummaryStrategyTrace,
+}
+
+/// The result of one summary stage and the trace of the path it took.
+struct SummarizeOutcome {
+    result: Result<crate::types::CompactionData, SummaryFailure>,
+    trace: Option<SummaryStrategyTrace>,
 }
 
 impl Agent {
@@ -705,6 +776,7 @@ impl Agent {
         checkpoint_id: String,
         cancel: Option<&mut CompactionCancellationWatcher>,
     ) -> anyhow::Result<AttemptOutcome> {
+        let attempt_started = Instant::now();
         if cancel
             .as_deref()
             .is_some_and(CompactionCancellationWatcher::is_cancelled)
@@ -739,6 +811,7 @@ impl Agent {
                     CompactionStatus::NoOp,
                     measure,
                     &reason,
+                    attempt_started,
                 )?;
                 Ok(AttemptOutcome::NotCommitted {
                     status: CompactionStatus::NoOp,
@@ -753,6 +826,7 @@ impl Agent {
                     CompactionStatus::NoFit,
                     measure,
                     &reason,
+                    attempt_started,
                 )?;
                 Ok(AttemptOutcome::NotCommitted {
                     status: CompactionStatus::NoFit,
@@ -767,7 +841,7 @@ impl Agent {
                     return Ok(AttemptOutcome::Cancelled);
                 }
                 self.commit_prepared(
-                    PreparedCompactionRun::new(prepared),
+                    PreparedCompactionRun::new(prepared, kind.cause(), attempt_started),
                     kind,
                     turn_mode,
                     cancel,
@@ -903,6 +977,10 @@ impl Agent {
     }
 
     /// Record a no-op or no-fit lifecycle end and update retry suppression.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the skip record carries its schedule, outcome, measure, and attempt start"
+    )]
     fn record_compaction_skip(
         &mut self,
         checkpoint_id: &str,
@@ -911,13 +989,16 @@ impl Agent {
         status: CompactionStatus,
         measure: PreparationMeasure,
         reason: &str,
+        attempt_started: Instant,
     ) -> anyhow::Result<()> {
         let run = CompactionRun::skipped(
             self.session_id,
             self.task_id,
             checkpoint_id,
             trigger,
+            kind.cause(),
             measure,
+            attempt_started,
         );
         self.update_retry_state(kind, status, run.before_tokens);
         let reason = bounded_compaction_reason(reason);
@@ -948,8 +1029,13 @@ impl Agent {
 
     fn start_prepared(
         &mut self,
-        run: PreparedCompactionRun,
+        mut run: PreparedCompactionRun,
+        strategy: Option<EffectiveCompactionStrategy>,
+        strategy_fallback: bool,
     ) -> anyhow::Result<(StartedCompactionRun, Box<PreparedCompaction>)> {
+        if let Some(strategy) = strategy {
+            run.metadata.set_strategy(strategy, strategy_fallback);
+        }
         let before_tokens = run.before_tokens();
         self.stream_record(StreamRecord::CompactionStart(
             run.start_data(self.context_window()),
@@ -975,9 +1061,15 @@ impl Agent {
         turn_mode: TurnMode,
         cancel: Option<&mut CompactionCancellationWatcher>,
     ) -> anyhow::Result<AttemptOutcome> {
-        let (started, prepared) = self.start_prepared(run)?;
-        let Some(summary_result) = self
-            .summarize_with_cancellation(*prepared, turn_mode, kind, cancel)
+        let resolution = self.resolve_summary_strategy(turn_mode);
+        let (initial_strategy, initial_fallback) =
+            resolution.as_ref().map_or((None, false), |resolved| {
+                (Some(resolved.trace.strategy), resolved.trace.fallback)
+            });
+        let (mut started, prepared) =
+            self.start_prepared(run, initial_strategy, initial_fallback)?;
+        let Some(outcome) = self
+            .summarize_with_cancellation(*prepared, turn_mode, kind, resolution, cancel)
             .await
         else {
             tracing::info!(
@@ -986,15 +1078,27 @@ impl Agent {
             );
             return Ok(AttemptOutcome::Cancelled);
         };
-        let checkpoint = match summary_result {
-            Ok(checkpoint) => checkpoint,
+        if let Some(trace) = outcome.trace {
+            started
+                .metadata
+                .set_strategy(trace.strategy, trace.fallback);
+        }
+        let checkpoint = match outcome.result {
+            Ok(mut checkpoint) => {
+                checkpoint.cause = Some(started.metadata.cause);
+                checkpoint.strategy = started.metadata.strategy;
+                checkpoint.strategy_fallback = started.metadata.strategy_fallback;
+                checkpoint.summary_target_tokens = started.metadata.summary_target_tokens;
+                checkpoint
+            },
             Err(error) => {
-                return self.summary_failure_outcome(&started, kind, &error);
+                return self.summary_failure_outcome(&mut started, kind, &error);
             },
         };
         if let Err(error) = checkpoint.validate_structure() {
             return self.validation_failure_outcome(&started, kind, &error);
         }
+        started.metadata.estimated_summary_tokens = checkpoint.estimated_summary_tokens;
 
         let (recorded, stream_result) = self
             .observer
@@ -1011,11 +1115,12 @@ impl Agent {
 
     fn summary_failure_outcome(
         &mut self,
-        started: &StartedCompactionRun,
+        started: &mut StartedCompactionRun,
         kind: AttemptKind,
         error: &SummaryFailure,
     ) -> anyhow::Result<AttemptOutcome> {
         tracing::warn!(target: "cake", %error, "Context compaction summary failed");
+        started.metadata.estimated_summary_tokens = error.estimated_visible_tokens();
         let reason = match error.class() {
             SummaryFailureClass::Unsupported
             | SummaryFailureClass::LimitExceeded
@@ -1083,15 +1188,19 @@ impl Agent {
         prepared: PreparedCompaction,
         turn_mode: TurnMode,
         kind: AttemptKind,
+        resolution: Result<ResolvedSummaryStrategy, SummaryFailure>,
         cancel: Option<&mut CompactionCancellationWatcher>,
-    ) -> Option<Result<crate::types::CompactionData, SummaryFailure>> {
+    ) -> Option<SummarizeOutcome> {
         match cancel {
             Some(watcher) => tokio::select! {
                 biased;
                 () = watcher.cancelled() => None,
-                result = self.summarize_prepared(prepared, turn_mode, kind) => Some(result),
+                outcome = self.summarize_prepared(prepared, turn_mode, kind, resolution) => Some(outcome),
             },
-            None => Some(self.summarize_prepared(prepared, turn_mode, kind).await),
+            None => Some(
+                self.summarize_prepared(prepared, turn_mode, kind, resolution)
+                    .await,
+            ),
         }
     }
 
@@ -1100,8 +1209,37 @@ impl Agent {
         prepared: PreparedCompaction,
         turn_mode: TurnMode,
         kind: AttemptKind,
+        resolution: Result<ResolvedSummaryStrategy, SummaryFailure>,
+    ) -> SummarizeOutcome {
+        let ResolvedSummaryStrategy {
+            strategy,
+            mut trace,
+        } = match resolution {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                return SummarizeOutcome {
+                    result: Err(error),
+                    trace: None,
+                };
+            },
+        };
+        let result = self
+            .summarize_resolved(prepared, turn_mode, kind, strategy, &mut trace)
+            .await;
+        SummarizeOutcome {
+            result,
+            trace: Some(trace),
+        }
+    }
+
+    async fn summarize_resolved(
+        &mut self,
+        prepared: PreparedCompaction,
+        turn_mode: TurnMode,
+        kind: AttemptKind,
+        strategy: SummaryStrategy,
+        trace: &mut SummaryStrategyTrace,
     ) -> Result<crate::types::CompactionData, SummaryFailure> {
-        let strategy = self.resolve_summary_strategy(turn_mode)?;
         let summarizer = self.compaction_summarizer_config.as_deref();
         let summary_config = summary_request_config(&self.config, summarizer)
             .map_err(|error| SummaryFailure::new(SummaryFailureClass::Unsupported, error))?;
@@ -1146,30 +1284,39 @@ impl Agent {
             .resolved_compaction_policy
             .map_or(DEFAULT_SUMMARY_TIMEOUT, |policy| policy.summary_timeout);
         let budget = summary_budget(kind, timeout);
-        compaction::summarize(prepared, strategy, &mut caller, budget).await
+        compaction::summarize(prepared, strategy, &mut caller, budget, trace).await
     }
 
     fn resolve_summary_strategy(
         &self,
         turn_mode: TurnMode,
-    ) -> Result<SummaryStrategy, SummaryFailure> {
+    ) -> Result<ResolvedSummaryStrategy, SummaryFailure> {
         let configured = self
             .resolved_compaction_policy
             .map_or(CompactionStrategy::Auto, |policy| policy.strategy);
         if configured == CompactionStrategy::Transcript {
-            return Ok(SummaryStrategy::Transcript);
+            return Ok(ResolvedSummaryStrategy {
+                strategy: SummaryStrategy::Transcript,
+                trace: SummaryStrategyTrace::new(EffectiveCompactionStrategy::Transcript, false),
+            });
         }
         if let Some(reason) = self.continuation_incompatibility(turn_mode) {
             if configured == CompactionStrategy::Auto {
-                return Ok(SummaryStrategy::Transcript);
+                return Ok(ResolvedSummaryStrategy {
+                    strategy: SummaryStrategy::Transcript,
+                    trace: SummaryStrategyTrace::new(EffectiveCompactionStrategy::Transcript, true),
+                });
             }
             return Err(SummaryFailure::new(
                 SummaryFailureClass::Unsupported,
                 reason,
             ));
         }
-        Ok(SummaryStrategy::Continuation {
-            fallback_to_transcript: configured == CompactionStrategy::Auto,
+        Ok(ResolvedSummaryStrategy {
+            strategy: SummaryStrategy::Continuation {
+                fallback_to_transcript: configured == CompactionStrategy::Auto,
+            },
+            trace: SummaryStrategyTrace::new(EffectiveCompactionStrategy::Continuation, false),
         })
     }
 

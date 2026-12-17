@@ -23,12 +23,14 @@ use serde_json::json;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+mod compaction_report;
 mod config_report;
 pub mod grants;
 mod session_report;
 mod skills_report;
 mod tools_report;
 
+pub use compaction_report::CompactionDiagnosticError;
 pub use session_report::SessionDiagnosticError;
 
 /// Debug and introspection commands.
@@ -43,7 +45,9 @@ Examples:
   cake debug skills --json | jq '.data.skills[].name'
   cake debug grants --json | jq '.data.read_write[]'
   cake debug models --json | jq '.data.models[].name'
-  cake debug tools --json | jq '.data.builtins[] | select(.status == \"filtered\")'")]
+  cake debug tools --json | jq '.data.builtins[] | select(.status == \"filtered\")'
+  cake debug compaction
+  cake debug compaction --session 550e8400-e29b-41d4-a716-446655440000 --json | jq '.data.session.operations'")]
 pub struct DebugCommand {
     #[command(subcommand)]
     command: DebugSubcommand,
@@ -51,6 +55,23 @@ pub struct DebugCommand {
 
 #[derive(Clone, Debug, Subcommand)]
 enum DebugSubcommand {
+    /// Inspect effective compaction configuration and optionally one stored session
+    #[command(after_help = "\
+Examples:
+  cake debug compaction
+  cake debug compaction --json | jq '.data.configuration.effective'
+  cake debug compaction --session 550e8400-e29b-41d4-a716-446655440000
+  cake debug compaction --session 550e8400-e29b-41d4-a716-446655440000 --json | jq '.data.session.operations'
+
+This command is read-only: it makes no model calls and never locks or mutates a session.")]
+    Compaction {
+        /// Diagnose compaction records and projection for this session UUID
+        #[arg(long, value_name = "UUID")]
+        session: Option<String>,
+        /// Output the compaction report as one diagnostic JSON document
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
     /// Report the effective runtime configuration and project trust
     #[command(after_help = "\
 Examples:
@@ -211,6 +232,14 @@ impl CmdRunner for DebugCommand {
     async fn run(&self, data_dir: &DataDir, options: &CommandRunOptions<'_>) -> anyhow::Result<()> {
         std::future::ready(()).await;
         match &self.command {
+            DebugSubcommand::Compaction { session, json } => compaction_report::run_compaction(
+                &compaction_report::CompactionInputs {
+                    session: session.as_deref(),
+                },
+                *json,
+                data_dir,
+                options,
+            ),
             DebugSubcommand::Config {
                 sandbox,
                 add_dir,

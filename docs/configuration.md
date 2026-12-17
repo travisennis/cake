@@ -40,7 +40,7 @@ One-run modes never write a record:
 - `--trust-project` or `CAKE_TRUST_PROJECT=1` accepts the current snapshot for one invocation. Use it in CI after reviewing the checkout.
 - `--no-project-config` or `CAKE_PROJECT_CONFIG=off` ignores project `.cake/` settings, hooks, toolbox tools, MCP servers, and the automatic project prompt for one invocation. Repository content such as `AGENTS.md` and default-root skills remains untrusted model input.
 
-The two modes conflict and fail closed. When authority-bearing configuration is present and untrusted, Cake exits `3` before resolving a provider credential, running a hook, describing a toolbox tool, starting an MCP server or gate, creating a writable grant, registering a tool, or opening a session. Read-only inspection commands (`cake trust --status`, `cake doctor`, `cake debug config`, `cake debug session`, `cake debug models`, `cake debug skills`, `cake debug grants`, `cake debug tools`, `cake debug mcp`, `cake mcp list`, `cake mcp get`, `cake gates list`) report the state without applying authority; `cake gates doctor` and `cake bash check` enforce the trust check.
+The two modes conflict and fail closed. When authority-bearing configuration is present and untrusted, Cake exits `3` before resolving a provider credential, running a hook, describing a toolbox tool, starting an MCP server or gate, creating a writable grant, registering a tool, or opening a session. Read-only inspection commands (`cake trust --status`, `cake doctor`, `cake debug config`, `cake debug compaction`, `cake debug session`, `cake debug models`, `cake debug skills`, `cake debug grants`, `cake debug tools`, `cake debug mcp`, `cake mcp list`, `cake mcp get`, `cake gates list`) report the state without applying authority; `cake gates doctor` and `cake bash check` enforce the trust check.
 
 ## Settings health with `cake doctor`
 
@@ -355,6 +355,18 @@ Project `[compaction]` values override global values per key, and a selected pro
 Creating a checkpoint requires the configured reasoning allowance to fit the summary generation cap; a larger `reasoning_max_tokens` fails before the run with a diagnostic instead of silently changing effort. Restoring an existing checkpoint remains supported without that check.
 
 `[compaction]` is low-authority configuration: it can change request size, cost, and which globally configured model summarizes, but cannot add filesystem authority, execute code, or introduce a provider endpoint; `model` and `profile` resolve only to entries and profiles already defined in settings. `cake debug config` reports the configured strategy, enabled flag, soft and mid-task token or percent values before window resolution, the resolved effective soft, mid-task, and safety lines plus targets and clamped budgets, any validation error, and the summarizer selection. The generated `cake init` settings template includes the same keys and defaults. See [Integrations](integrations.md#compaction-lifecycle) for the session and replay records.
+
+Inspect the effective policy and, optionally, one stored session's compaction state without enabling compaction or starting a run:
+
+```bash
+cake debug compaction
+cake debug compaction --json | jq '.data.configuration.effective'
+cake debug compaction --session 550e8400-e29b-41d4-a716-446655440000
+cake debug compaction --session 550e8400-e29b-41d4-a716-446655440000 --json | jq '.data.session.operations'
+```
+
+`cake debug compaction` reports the configured and effective policy, defaults and hard limits, legacy alias precedence, strategy resolution and compatibility rules, every scheduling point and its budget, recovery headroom, suppression and next-task retry rules, no-op and no-fit behavior, and automatic-continuation versus safe-stop outcomes. Diagnostics run independently of `enabled`, so a disabled policy is still validated and explained. With `--session`, the command reads one stored session without locking, repairing, or mutating it, correlates lifecycle records by `checkpoint_id`, separates observed provider usage from estimates and unavailable live state, restores persisted retry evidence with the same rules as resume, and computes projection decisions. It calls no model or provider, and its report never includes prompt text, summary text, credentials, or payload bytes. `--json` emits one diagnostic document; see [Diagnostic payloads](integrations.md#diagnostic-payloads). Policy,
+window, hydration, projection, and incomplete-operation findings are warnings and exit `0`; invalid or missing session identity exits `3`; corrupt or unreadable sessions exit `1`.
 
 ## Tool selection
 

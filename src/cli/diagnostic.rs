@@ -163,6 +163,24 @@ pub const CHECK_SESSION_LOGS_UNREADABLE: &str = "session.logs_unreadable";
 /// transcript task.
 pub const CHECK_SESSION_INVOCATION_UNMATCHED: &str = "session.invocation_unmatched";
 
+/// Check id for a compaction policy that is invalid or unsatisfiable for
+/// the effective context window.
+pub const CHECK_COMPACTION_POLICY: &str = "compaction.policy_invalid";
+
+/// Check id for a compaction diagnostic with no resolved context window.
+pub const CHECK_COMPACTION_WINDOW: &str = "compaction.window_unavailable";
+
+/// Check id for payloads that could not be hydrated for a compaction
+/// diagnostic.
+pub const CHECK_COMPACTION_SESSION_HYDRATION: &str = "compaction.session_hydration_failed";
+
+/// Check id for a stored-session projection diagnostic that could not be
+/// computed.
+pub const CHECK_COMPACTION_PROJECTION: &str = "compaction.projection_unavailable";
+
+/// Check id for a compaction lifecycle operation with no terminal record.
+pub const CHECK_COMPACTION_INCOMPLETE_OPERATION: &str = "compaction.incomplete_operation";
+
 /// Check id for an exact-name tool selection entry that resolves to no known
 /// built-in, toolbox, or MCP source.
 pub const CHECK_TOOLS_SELECTION: &str = "tools.unknown_selection";
