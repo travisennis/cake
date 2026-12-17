@@ -33,9 +33,7 @@ use crate::cli::{
 };
 use crate::config::owner_only;
 use crate::config::session::CURRENT_FORMAT_VERSION;
-use crate::config::session_jsonl::{
-    FramedSessionLine, LEGACY_RESULT_TASK_ID, SessionFormat, SessionFramer,
-};
+use crate::config::session_jsonl::{FramedSessionLine, SessionFormat, SessionFramer};
 use crate::config::{DataDir, SessionLiveness, probe_session_liveness};
 use crate::types::Timestamp;
 use crate::types::session::{SessionRecordEvent, SessionSequence};
@@ -1006,7 +1004,6 @@ impl TranscriptScan {
             session_id: None,
             created_at: None,
             working_directory: None,
-            latest_v3_init_at: None,
             record_count: 0,
             record_types: BTreeMap::new(),
             unknown_record_count: 0,
@@ -1134,19 +1131,6 @@ impl TranscriptScan {
         let current_task = sequence
             .open_task_id()
             .and_then(|task_id| self.tasks.iter().position(|task| task.task_id == task_id));
-        if self.format_version == Some(SessionFormat::V3.version()) {
-            if record_type == "init" {
-                if let Some(timestamp) = timestamp_field(value, "timestamp") {
-                    self.latest_v3_init_at = Some(timestamp);
-                }
-                self.count_transcript_record(record_type, current_task);
-                self.touch_transcript_task(value, record_type, current_task);
-                return Ok(());
-            }
-            if record_type == "result" {
-                return self.consume_legacy_result(value, sequence);
-            }
-        }
         let event = SessionRecordEvent::from_json(value)?;
         sequence
             .observe(event)
@@ -1154,35 +1138,6 @@ impl TranscriptScan {
         self.count_transcript_record(record_type, current_task);
         self.touch_transcript_task(value, record_type, current_task);
         self.classify_transcript_record(value, record_type, current_task);
-        Ok(())
-    }
-
-    fn consume_legacy_result(
-        &mut self,
-        value: &Value,
-        sequence: &mut SessionSequence,
-    ) -> Result<(), String> {
-        let started_at = self.latest_v3_init_at.or(self.created_at);
-        sequence
-            .observe(SessionRecordEvent::TaskStart {
-                task_id: LEGACY_RESULT_TASK_ID,
-            })
-            .map_err(|error| format!("invalid record sequence: {error}"))?;
-        let index = self.task_index(LEGACY_RESULT_TASK_ID);
-        {
-            let task = &mut self.tasks[index];
-            task.started_at = started_at;
-            task.touch(started_at);
-        }
-        sequence
-            .observe(SessionRecordEvent::TaskComplete {
-                task_id: LEGACY_RESULT_TASK_ID,
-            })
-            .map_err(|error| format!("invalid record sequence: {error}"))?;
-        self.record_count += 1;
-        increment(&mut self.record_types, "result");
-        self.tasks[index].record_count += 1;
-        self.task_complete(value, index);
         Ok(())
     }
 
@@ -1248,6 +1203,10 @@ impl TranscriptScan {
             | "mcp_tools_activated"
             | "turn_usage"
             | "compaction" => {},
+            "init" | "result"
+                if self
+                    .format_version
+                    .is_some_and(|version| version < CURRENT_FORMAT_VERSION) => {},
             _ => self.unknown_record_count += 1,
         }
     }
@@ -1384,8 +1343,6 @@ struct TranscriptScan {
     session_id: Option<String>,
     created_at: Option<Timestamp>,
     working_directory: Option<String>,
-    /// Latest format-3 body `init` timestamp, used as the result task start.
-    latest_v3_init_at: Option<Timestamp>,
     record_count: usize,
     record_types: BTreeMap<String, usize>,
     unknown_record_count: usize,

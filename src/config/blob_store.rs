@@ -25,9 +25,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::config::owner_only;
-use crate::config::session_jsonl::{
-    FramedSessionLine, HeaderError, SessionFramer, SessionHeader, SessionRecordDecoder,
-};
+use crate::config::session_jsonl::{FramedSessionLine, HeaderError, SessionFramer, SessionHeader};
 use crate::types::ImagePart;
 use crate::types::compaction::{CompactionData, RetainedConversationRecord};
 use crate::types::session::{FunctionCallOutputData, SessionRecord};
@@ -1388,7 +1386,9 @@ fn scan_session_records(
             return true;
         },
     };
-    let mut decoder = SessionRecordDecoder::new(&header);
+    if header.format.is_legacy() {
+        return true;
+    }
     loop {
         let line = match framer.next_record() {
             Ok(Some(line)) => line,
@@ -1401,7 +1401,7 @@ fn scan_session_records(
                 break;
             },
         };
-        if !scan_session_record(&line, path, scan, &mut decoder) {
+        if !scan_session_record(&line, path, scan) {
             break;
         }
     }
@@ -1412,7 +1412,6 @@ fn scan_session_record(
     line: &FramedSessionLine,
     path: &Path,
     scan: &mut SessionReferenceScan,
-    decoder: &mut SessionRecordDecoder,
 ) -> bool {
     let Some(text) = line.text.as_deref() else {
         scan.fail(format!(
@@ -1422,11 +1421,9 @@ fn scan_session_record(
         ));
         return false;
     };
-    match decoder.decode(text) {
-        Ok(records) => {
-            for record in &records {
-                collect_record_content_ids(record, path, line.line_number, scan);
-            }
+    match serde_json::from_str::<SessionRecord>(text) {
+        Ok(record) => {
+            collect_record_content_ids(&record, path, line.line_number, scan);
             true
         },
         Err(error) if line.partial_tail => {

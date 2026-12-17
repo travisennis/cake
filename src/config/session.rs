@@ -11,8 +11,8 @@ use std::{
 use crate::config::{
     BlobStore, owner_only,
     session_jsonl::{
-        FileTail, HeaderError, JsonlWriteError, SessionFramer, SessionHeader, SessionRecordDecoder,
-        append_json_record,
+        FileTail, HeaderError, JsonlWriteError, SessionFormat, SessionFramer, SessionHeader,
+        SessionRecordDecoder, append_json_record, probe_header_format,
     },
     session_paths::{validate_session_parent, validate_session_target},
 };
@@ -722,7 +722,7 @@ impl Session {
             );
         }
         lock_session_file(&file, path)?;
-        ensure_appendable_format(&file)?;
+        ensure_appendable_format(&file, path)?;
         owner_only::set_file_owner_only(&file).with_context(|| {
             format!(
                 "Failed to open session file '{}': cannot set owner-only mode {:04o}",
@@ -761,16 +761,31 @@ impl Session {
 }
 
 /// Reject a legacy session file before an append can change its mode or tail.
-fn ensure_appendable_format(file: &File) -> anyhow::Result<()> {
+fn ensure_appendable_format(file: &File, path: &Path) -> anyhow::Result<()> {
     let mut reader = BufReader::new(file);
-    match SessionHeader::read(&mut reader) {
-        Ok(header) if header.format.is_legacy() => Err(LegacySessionWriteError {
-            session_id: header.session_id,
-            version: header.format.version(),
-        }
-        .into()),
-        Ok(_) | Err(_) => Ok(()),
+    let Ok(probe) = probe_header_format(&mut reader) else {
+        return Ok(());
+    };
+    let legacy = probe
+        .format
+        .filter(|format| format.is_legacy())
+        .or_else(|| {
+            probe
+                .format_version
+                .and_then(SessionFormat::from_legacy_version)
+        });
+    let Some(legacy) = legacy else {
+        return Ok(());
+    };
+    Err(LegacySessionWriteError {
+        session_id: path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("<unknown>")
+            .to_owned(),
+        version: probe.format_version.unwrap_or_else(|| legacy.version()),
     }
+    .into())
 }
 
 /// Restore a record boundary in a session file whose last write was interrupted.
