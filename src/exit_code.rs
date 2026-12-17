@@ -97,10 +97,7 @@ fn classify_typed_error(err: &anyhow::Error) -> Option<u8> {
         return Some(classify_settings_error(settings_err));
     }
 
-    if err
-        .downcast_ref::<crate::config::SessionHeaderError>()
-        .is_some()
-    {
+    if is_session_input_error(err) {
         return Some(code::INPUT_ERROR);
     }
 
@@ -141,6 +138,15 @@ fn classify_cli_command_error(err: &anyhow::Error) -> Option<u8> {
     }
 
     None
+}
+
+/// Session header and appendability failures are input errors.
+fn is_session_input_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<crate::config::SessionHeaderError>()
+        .is_some()
+        || err
+            .downcast_ref::<crate::config::LegacySessionWriteError>()
+            .is_some()
 }
 
 /// CLI usage and configuration-state conflicts, root agent-run options

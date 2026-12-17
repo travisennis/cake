@@ -1,18 +1,20 @@
 //! Shared persistence codec for session JSONL files.
 //!
-//! A session file is append-only JSONL: a leading `session_meta` header line
-//! followed by one `SessionRecord` per line. Full load, replay, discovery, and
-//! listing share this module for framing, header decoding, append framing, and
-//! the backward scan used by tail repair.
+//! A session file is append-only JSONL: a leading header line followed by one
+//! `SessionRecord` per line in the current format. Full load, replay, discovery,
+//! and listing share this module for framing, header decoding, body decoding,
+//! append framing, and the backward scan used by tail repair.
 //!
 //! [`SessionFramer`] reads a `BufRead` as raw bytes, splits on the newline
 //! byte, decodes each line as UTF-8, trims it, skips empty and whitespace-only
 //! lines, and yields a positioned [`FramedSessionLine`]. [`SessionHeader`]
-//! decodes the first record and enforces the `session_meta` and format-version
-//! contract once. [`append_json_record`] owns the serialize-newline-flush
-//! sequence. [`FileTail`] owns the backward scan and classifies the final
-//! unterminated bytes; each writer keeps its own repair policy because session
-//! and telemetry crash edges differ deliberately.
+//! decodes the first record for format versions 2, 3, and 4 and normalizes
+//! legacy headers to the current metadata record. [`SessionRecordDecoder`]
+//! decodes body lines for every supported format, including format-3 duplicate
+//! `init` lines and result task boundaries. [`append_json_record`] owns the
+//! serialize-newline-flush sequence. [`FileTail`] owns the backward scan and
+//! classifies the final unterminated bytes; each writer keeps its own repair
+//! policy because session and telemetry crash edges differ deliberately.
 //!
 //! Framing is byte-oriented so an interrupted writer that stops inside a
 //! multibyte character cannot be mistaken for a corrupt session. A
@@ -25,13 +27,61 @@ use std::io::{BufRead, Error, ErrorKind, Read, Result, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 use crate::types::Timestamp;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::types::{ContextIdentity, GitState, ProviderIdentity, SessionRecord, SessionRunConfig};
+use crate::types::{
+    ContextIdentity, GitState, ProviderIdentity, SessionRecord, SessionRunConfig, TaskCompleteData,
+    TaskOutcome, TaskStartData, Usage,
+};
 
 /// Current on-disk session format version.
 pub const CURRENT_FORMAT_VERSION: u32 = 4;
+
+/// Synthetic task id assigned to a format-3 `result` record's task boundary.
+pub const LEGACY_RESULT_TASK_ID: &str = "legacy-result";
+
+/// Source on-disk format of a session JSONL file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionFormat {
+    /// Legacy format 2 with a `session_start` header.
+    V2,
+    /// Legacy format 3 with an `init` header.
+    V3,
+    /// Current format 4 with a `session_meta` header.
+    V4,
+}
+
+impl SessionFormat {
+    /// Format version written in the header line.
+    pub const fn version(self) -> u32 {
+        match self {
+            Self::V2 => 2,
+            Self::V3 => 3,
+            Self::V4 => CURRENT_FORMAT_VERSION,
+        }
+    }
+
+    /// Whether this format is legacy and read-only.
+    pub const fn is_legacy(self) -> bool {
+        !matches!(self, Self::V4)
+    }
+
+    /// The format identified by a header record type alone.
+    pub(crate) fn for_header_type(record_type: &str) -> Option<Self> {
+        match record_type {
+            "session_start" => Some(Self::V2),
+            "init" => Some(Self::V3),
+            "session_meta" => Some(Self::V4),
+            _ => None,
+        }
+    }
+
+    /// Exact supported header record type and format-version pair.
+    pub(crate) fn for_header(record_type: &str, version: u32) -> Option<Self> {
+        Self::for_header_type(record_type).filter(|format| format.version() == version)
+    }
+}
 
 /// One framed (non-empty, trimmed) record line of a session file.
 #[derive(Debug, Clone)]
@@ -120,16 +170,20 @@ impl<R: BufRead> SessionFramer<R> {
     }
 }
 
-/// A decoded `session_meta` header plus the fields needed to continue a load.
+/// A decoded session header plus the fields needed to continue a load.
 ///
 /// Every session reader decodes the first line through this type, so the
-/// required `type`, format version, and header fields have one owner. Callers
-/// that need a specific session UUID validate [`Self::parsed_session_id`]
-/// themselves to preserve their own error vocabulary.
+/// supported `type` and format-version pairs and header fields have one owner.
+/// Legacy formats 2 and 3 are normalized to a current `session_meta` record;
+/// [`Self::format`] retains the source format. Callers that need a specific
+/// session UUID validate [`Self::parsed_session_id`] themselves to preserve
+/// their own error vocabulary.
 #[derive(Debug)]
 pub struct SessionHeader {
-    /// The complete `session_meta` record, retained as the first loaded record.
+    /// The normalized `session_meta` record, retained as the first loaded record.
     pub meta: SessionRecord,
+    /// Source on-disk format of the header line.
+    pub format: SessionFormat,
     /// Session UUID exactly as written in the header.
     pub session_id: String,
     /// Session creation timestamp from the header.
@@ -173,12 +227,9 @@ impl SessionHeader {
             return Err(HeaderError::NotUtf8);
         };
         let value: serde_json::Value = serde_json::from_str(text).map_err(HeaderError::Parse)?;
-        if value.get("type").and_then(serde_json::Value::as_str) != Some("session_meta") {
-            return Err(HeaderError::NotSessionMeta);
-        }
-        let meta: SessionRecord = serde_json::from_str(text).map_err(HeaderError::Parse)?;
+        let expected_format = parse_header_format(&value)?;
+        let meta = decode_header_meta(value, expected_format)?;
         let SessionRecord::SessionMeta {
-            format_version,
             session_id,
             timestamp,
             working_directory,
@@ -194,12 +245,6 @@ impl SessionHeader {
         else {
             return Err(HeaderError::NotSessionMeta);
         };
-        if *format_version != CURRENT_FORMAT_VERSION {
-            return Err(HeaderError::UnsupportedVersion {
-                found: *format_version,
-                expected: CURRENT_FORMAT_VERSION,
-            });
-        }
         let session_id_value = session_id.clone();
         let timestamp_value = *timestamp;
         let working_directory_value = working_directory.clone();
@@ -212,6 +257,7 @@ impl SessionHeader {
         let git_value = git.clone();
         Ok(Self {
             meta,
+            format: expected_format,
             session_id: session_id_value,
             timestamp: timestamp_value,
             working_directory: working_directory_value,
@@ -232,6 +278,62 @@ impl SessionHeader {
     }
 }
 
+fn parse_header_format(
+    value: &serde_json::Value,
+) -> std::result::Result<SessionFormat, HeaderError> {
+    let record_type = value
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(HeaderError::NotSessionMeta)?;
+    let expected_format =
+        SessionFormat::for_header_type(record_type).ok_or(HeaderError::NotSessionMeta)?;
+    let version: HeaderFormatVersion =
+        serde_json::from_value(value.clone()).map_err(HeaderError::Parse)?;
+    if version.format_version != expected_format.version() {
+        return Err(HeaderError::UnsupportedVersion {
+            found: version.format_version,
+            expected: expected_format.version(),
+        });
+    }
+    Ok(expected_format)
+}
+
+fn decode_header_meta(
+    value: serde_json::Value,
+    format: SessionFormat,
+) -> std::result::Result<SessionRecord, HeaderError> {
+    match format {
+        SessionFormat::V4 => {
+            let meta: SessionRecord = serde_json::from_value(value).map_err(HeaderError::Parse)?;
+            if !matches!(meta, SessionRecord::SessionMeta { .. }) {
+                return Err(HeaderError::NotSessionMeta);
+            }
+            Ok(meta)
+        },
+        SessionFormat::V2 | SessionFormat::V3 => {
+            let legacy: LegacySessionHeader =
+                serde_json::from_value(value).map_err(HeaderError::Parse)?;
+            Ok(SessionRecord::SessionMeta {
+                format_version: CURRENT_FORMAT_VERSION,
+                session_id: legacy.session_id,
+                timestamp: legacy.timestamp.unwrap_or_else(Timestamp::now),
+                working_directory: legacy.working_directory,
+                model: legacy.model,
+                model_config: legacy.model_config,
+                provider_identity: None,
+                tools: legacy.tools,
+                cake_version: None,
+                build_commit: None,
+                build_dirty: None,
+                system_prompt: None,
+                run_config: None,
+                context_identity: None,
+                git: GitState::default(),
+            })
+        },
+    }
+}
+
 /// A session header that cannot be decoded.
 #[derive(Debug, thiserror::Error)]
 pub enum HeaderError {
@@ -244,8 +346,10 @@ pub enum HeaderError {
     /// The underlying stream could not be read.
     #[error("Failed to read session header")]
     Read(#[source] std::io::Error),
-    /// The first record was not a `session_meta` record.
-    #[error("Unsupported or legacy session file format: expected session_meta as first record")]
+    /// The first record was not a supported session header.
+    #[error(
+        "Unsupported session file format: expected session_meta, session_start, or init as first record"
+    )]
     NotSessionMeta,
     /// The header declared an unsupported format version.
     #[error("Unsupported session format_version: {found} (expected {expected})")]
@@ -258,6 +362,177 @@ pub enum HeaderError {
     /// The header record was not valid JSON for `session_meta`.
     #[error("Failed to parse session_meta record")]
     Parse(#[source] serde_json::Error),
+}
+
+/// Stateful decoder for session body lines across supported format versions.
+///
+/// Current bodies are ordinary [`SessionRecord`] values. Format-2 bodies decode
+/// through a JSON value so historical lines with duplicate `timestamp` fields
+/// normalize to the item timestamp. Format-3 `init` lines are duplicate
+/// metadata and yield no record; a format-3 `result` yields a synthetic
+/// `task_start` and `task_complete` pair carrying the resolved task outcome and
+/// usage.
+pub struct SessionRecordDecoder {
+    format: SessionFormat,
+    session_id: String,
+    header_timestamp: Timestamp,
+    model: Option<String>,
+    model_config: Option<String>,
+    latest_v3_init_timestamp: Option<Timestamp>,
+}
+
+impl SessionRecordDecoder {
+    /// Create a decoder for the body that follows `header`.
+    pub fn new(header: &SessionHeader) -> Self {
+        Self {
+            format: header.format,
+            session_id: header.session_id.clone(),
+            header_timestamp: header.timestamp,
+            model: header.model.clone(),
+            model_config: header.model_config.clone(),
+            latest_v3_init_timestamp: None,
+        }
+    }
+
+    /// Decode one body line into zero, one, or two normalized records.
+    pub fn decode(
+        &mut self,
+        text: &str,
+    ) -> std::result::Result<Vec<SessionRecord>, SessionDecodeError> {
+        match self.format {
+            SessionFormat::V4 => Ok(vec![serde_json::from_str(text)?]),
+            SessionFormat::V2 => {
+                let value: serde_json::Value = serde_json::from_str(text)?;
+                Ok(vec![serde_json::from_value(value)?])
+            },
+            SessionFormat::V3 => self.decode_v3(text),
+        }
+    }
+
+    fn decode_v3(
+        &mut self,
+        text: &str,
+    ) -> std::result::Result<Vec<SessionRecord>, SessionDecodeError> {
+        let value: serde_json::Value = serde_json::from_str(text)?;
+        match value.get("type").and_then(serde_json::Value::as_str) {
+            Some("init") => {
+                if let Some(timestamp) = value
+                    .get("timestamp")
+                    .and_then(|raw| serde_json::from_value::<Timestamp>(raw.clone()).ok())
+                {
+                    self.latest_v3_init_timestamp = Some(timestamp);
+                }
+                Ok(Vec::new())
+            },
+            Some("result") => self.decode_v3_result(value),
+            _ => Ok(vec![serde_json::from_value(value)?]),
+        }
+    }
+
+    fn decode_v3_result(
+        &self,
+        value: serde_json::Value,
+    ) -> std::result::Result<Vec<SessionRecord>, SessionDecodeError> {
+        let result: LegacyV3Result = serde_json::from_value(value.clone())?;
+        if result.session_id != self.session_id {
+            return Err(SessionDecodeError::ResultSessionMismatch {
+                found: result.session_id,
+                expected: self.session_id.clone(),
+            });
+        }
+        let outcome = decode_legacy_v3_outcome(value)?;
+        let task_id = LEGACY_RESULT_TASK_ID.to_string();
+        let timestamp = self
+            .latest_v3_init_timestamp
+            .unwrap_or(self.header_timestamp);
+        let start = SessionRecord::TaskStart(TaskStartData {
+            session_id: self.session_id.clone(),
+            task_id: task_id.clone(),
+            prompt_id: None,
+            timestamp,
+            model: self.model.clone(),
+            model_config: self.model_config.clone(),
+            prompt_prefix: None,
+        });
+        let complete = SessionRecord::TaskComplete(TaskCompleteData {
+            outcome,
+            duration_ms: result.duration_ms,
+            turn_count: result.turn_count,
+            tool_call_count: None,
+            session_id: result.session_id,
+            task_id,
+            usage: result.usage,
+            permission_denials: result.permission_denials,
+        });
+        Ok(vec![start, complete])
+    }
+}
+
+fn decode_legacy_v3_outcome(
+    value: serde_json::Value,
+) -> std::result::Result<TaskOutcome, serde_json::Error> {
+    if value.get("subtype").and_then(serde_json::Value::as_str) == Some("error_max_turns") {
+        let detail = value
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("max_turns limit reached")
+            .to_owned();
+        let result = value
+            .get("result")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        return Ok(TaskOutcome::LimitExceeded {
+            limit: "max_turns".to_owned(),
+            detail,
+            result,
+        });
+    }
+    serde_json::from_value(value)
+}
+
+/// A session body record that cannot be decoded in its file's format.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionDecodeError {
+    /// The record was not valid JSON for its format.
+    #[error("{0}")]
+    Json(#[from] serde_json::Error),
+    /// A format-3 `result` named a different session.
+    #[error("format-3 result session_id '{found}' does not match session {expected}")]
+    ResultSessionMismatch {
+        /// Session id written in the result record.
+        found: String,
+        /// Session id from the header.
+        expected: String,
+    },
+}
+
+#[derive(Deserialize)]
+struct HeaderFormatVersion {
+    format_version: u32,
+}
+
+#[derive(Deserialize)]
+struct LegacySessionHeader {
+    session_id: String,
+    #[serde(default)]
+    timestamp: Option<Timestamp>,
+    working_directory: PathBuf,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    model_config: Option<String>,
+    #[serde(default)]
+    tools: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct LegacyV3Result {
+    duration_ms: u64,
+    turn_count: u32,
+    session_id: String,
+    usage: Usage,
+    #[serde(default)]
+    permission_denials: Option<Vec<String>>,
 }
 
 /// Append one JSON object as a newline-terminated JSONL record and flush it.

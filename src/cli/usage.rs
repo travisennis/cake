@@ -22,7 +22,9 @@ use crate::cli::{
     DiagnosticDocument, report_failure,
 };
 use crate::config::DataDir;
-use crate::config::session_jsonl::{FramedSessionLine, SessionFramer, SessionHeader};
+use crate::config::session_jsonl::{
+    FramedSessionLine, SessionFramer, SessionHeader, SessionRecordDecoder,
+};
 use crate::types::session::{SessionRecord, SessionSequence};
 use crate::types::{Timestamp, Usage};
 
@@ -497,6 +499,7 @@ fn scan_body(
     sequence
         .observe(header.meta.sequence_event())
         .map_err(|error| anyhow::anyhow!("invalid session record sequence: {error}"))?;
+    let mut decoder = SessionRecordDecoder::new(header);
     let mut totals = BodyTotals::default();
     let mut partial_tail = None;
 
@@ -504,7 +507,7 @@ fn scan_body(
         .next_record()
         .map_err(|error| anyhow::anyhow!("failed to read session file: {error}"))?
     {
-        if let Some(warning) = scan_line(path, &line, &mut sequence, &mut totals)? {
+        if let Some(warning) = scan_line(path, &line, &mut sequence, &mut totals, &mut decoder)? {
             partial_tail = Some(warning);
             break;
         }
@@ -521,6 +524,7 @@ fn scan_line(
     line: &FramedSessionLine,
     sequence: &mut SessionSequence,
     totals: &mut BodyTotals,
+    decoder: &mut SessionRecordDecoder,
 ) -> anyhow::Result<Option<String>> {
     let Some(text) = line.text.as_deref() else {
         return Ok(Some(format!(
@@ -529,8 +533,8 @@ fn scan_line(
             line.line_number
         )));
     };
-    let record: SessionRecord = match serde_json::from_str(text) {
-        Ok(record) => record,
+    let parsed = match decoder.decode(text) {
+        Ok(parsed) => parsed,
         Err(error) if line.partial_tail => {
             return Ok(Some(format!(
                 "ignored partial final session record in {}: {error}",
@@ -544,13 +548,15 @@ fn scan_line(
             ));
         },
     };
-    sequence.observe(record.sequence_event()).map_err(|error| {
-        anyhow::anyhow!(
-            "invalid session record sequence on line {}: {error}",
-            line.line_number
-        )
-    })?;
-    totals.observe(&record);
+    for record in parsed {
+        sequence.observe(record.sequence_event()).map_err(|error| {
+            anyhow::anyhow!(
+                "invalid session record sequence on line {}: {error}",
+                line.line_number
+            )
+        })?;
+        totals.observe(&record);
+    }
     Ok(None)
 }
 

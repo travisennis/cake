@@ -131,9 +131,9 @@ pub enum SessionHeaderError {
         #[source]
         source: serde_json::Error,
     },
-    /// The first record was not a session header.
+    /// The first record was not a supported session header.
     #[error(
-        "Unsupported or legacy session file format: expected session_meta as first record in {path}"
+        "Unsupported session file format: expected session_meta, session_start, or init as first record in {path}"
     )]
     LegacyFormat {
         /// The session path.

@@ -25,7 +25,9 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::config::owner_only;
-use crate::config::session_jsonl::{FramedSessionLine, SessionFramer};
+use crate::config::session_jsonl::{
+    FramedSessionLine, HeaderError, SessionFramer, SessionHeader, SessionRecordDecoder,
+};
 use crate::types::ImagePart;
 use crate::types::compaction::{CompactionData, RetainedConversationRecord};
 use crate::types::session::{FunctionCallOutputData, SessionRecord};
@@ -1375,7 +1377,18 @@ fn scan_session_records(
     path: &Path,
     scan: &mut SessionReferenceScan,
 ) -> bool {
-    let mut saw_record = false;
+    let header = match SessionHeader::read_framed(framer) {
+        Ok(header) => header,
+        Err(HeaderError::Empty) => return false,
+        Err(error) => {
+            scan.fail(format!(
+                "session file '{}' line 1 is malformed: {error}",
+                path.display()
+            ));
+            return true;
+        },
+    };
+    let mut decoder = SessionRecordDecoder::new(&header);
     loop {
         let line = match framer.next_record() {
             Ok(Some(line)) => line,
@@ -1388,18 +1401,18 @@ fn scan_session_records(
                 break;
             },
         };
-        saw_record = true;
-        if !scan_session_record(&line, path, scan) {
+        if !scan_session_record(&line, path, scan, &mut decoder) {
             break;
         }
     }
-    saw_record
+    true
 }
 
 fn scan_session_record(
     line: &FramedSessionLine,
     path: &Path,
     scan: &mut SessionReferenceScan,
+    decoder: &mut SessionRecordDecoder,
 ) -> bool {
     let Some(text) = line.text.as_deref() else {
         scan.fail(format!(
@@ -1409,9 +1422,11 @@ fn scan_session_record(
         ));
         return false;
     };
-    match serde_json::from_str::<SessionRecord>(text) {
-        Ok(record) => {
-            collect_record_content_ids(&record, path, line.line_number, scan);
+    match decoder.decode(text) {
+        Ok(records) => {
+            for record in &records {
+                collect_record_content_ids(record, path, line.line_number, scan);
+            }
             true
         },
         Err(error) if line.partial_tail => {

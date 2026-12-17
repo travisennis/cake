@@ -11,7 +11,8 @@ use std::{
 use crate::config::{
     BlobStore, owner_only,
     session_jsonl::{
-        FileTail, HeaderError, JsonlWriteError, SessionFramer, SessionHeader, append_json_record,
+        FileTail, HeaderError, JsonlWriteError, SessionFramer, SessionHeader, SessionRecordDecoder,
+        append_json_record,
     },
     session_paths::{validate_session_parent, validate_session_target},
 };
@@ -587,11 +588,13 @@ impl Session {
             .collect()
     }
 
-    /// Loads a v4 append-only session from a JSONL file as raw records.
+    /// Loads an append-only session from a JSONL file as raw records.
     ///
-    /// Payload references are not resolved here. Callers that build provider
-    /// input must hydrate through [`crate::config::DataDir`] or
-    /// [`crate::config::BlobStore::hydrate_session`] first.
+    /// Current format-4 sessions and read-only legacy formats 2 and 3 decode
+    /// through the shared header and record codec. Payload references are not
+    /// resolved here. Callers that build provider input must hydrate through
+    /// [`crate::config::DataDir`] or [`crate::config::BlobStore::hydrate_session`]
+    /// first.
     ///
     /// # Errors
     ///
@@ -628,6 +631,7 @@ impl Session {
         let id = header
             .parsed_session_id()
             .with_context(|| format!("Invalid session UUID '{}'", header.session_id))?;
+        let mut decoder = SessionRecordDecoder::new(&header);
         let SessionHeader {
             meta,
             timestamp,
@@ -641,7 +645,7 @@ impl Session {
             git,
             ..
         } = header;
-        let records = read_session_records(&mut framer, path, timestamp, meta, id)?;
+        let records = read_session_records(&mut framer, path, timestamp, meta, id, &mut decoder)?;
 
         Ok(Self {
             id,
@@ -690,11 +694,12 @@ impl Session {
     /// Open an existing session file for append and acquire an advisory lock.
     ///
     /// The final component must be a regular file, not a symlink, and its
-    /// parent must be a real directory. On Unix a broader file mode is
-    /// tightened to `0600` before the caller can write. An incomplete final
-    /// record left by an interrupted writer is repaired under the lock after
-    /// the mode check, so the next append starts at a record boundary. See
-    /// [`repair_partial_tail`].
+    /// parent must be a real directory. A legacy format-2 or format-3 header
+    /// is rejected with [`LegacySessionWriteError`] before any mode change or
+    /// tail repair. On Unix a broader file mode is tightened to `0600` before
+    /// the caller can write. An incomplete final record left by an interrupted
+    /// writer is repaired under the lock after the mode check, so the next
+    /// append starts at a record boundary. See [`repair_partial_tail`].
     pub fn open_for_append(path: &Path) -> anyhow::Result<File> {
         validate_session_parent(path, false, "open")?;
         validate_session_target(path, "open")?;
@@ -717,6 +722,7 @@ impl Session {
             );
         }
         lock_session_file(&file, path)?;
+        ensure_appendable_format(&file)?;
         owner_only::set_file_owner_only(&file).with_context(|| {
             format!(
                 "Failed to open session file '{}': cannot set owner-only mode {:04o}",
@@ -751,6 +757,19 @@ impl Session {
             Self::append_record(file, record)?;
         }
         Ok(())
+    }
+}
+
+/// Reject a legacy session file before an append can change its mode or tail.
+fn ensure_appendable_format(file: &File) -> anyhow::Result<()> {
+    let mut reader = BufReader::new(file);
+    match SessionHeader::read(&mut reader) {
+        Ok(header) if header.format.is_legacy() => Err(LegacySessionWriteError {
+            session_id: header.session_id,
+            version: header.format.version(),
+        }
+        .into()),
+        Ok(_) | Err(_) => Ok(()),
     }
 }
 
@@ -824,7 +843,7 @@ fn header_error(error: HeaderError, path: &Path) -> anyhow::Error {
         HeaderError::Read(source) => anyhow::Error::new(source)
             .context(format!("Failed to read session file: {}", path.display())),
         HeaderError::NotSessionMeta => anyhow::anyhow!(
-            "Unsupported or legacy session file format: expected session_meta as first record in {}",
+            "Unsupported session file format: expected session_meta, session_start, or init as first record in {}",
             path.display()
         ),
         HeaderError::UnsupportedVersion { found, expected } => anyhow::anyhow!(
@@ -844,6 +863,7 @@ fn read_session_records<R: std::io::BufRead>(
     session_timestamp: crate::types::Timestamp,
     meta: SessionRecord,
     session_id: uuid::Uuid,
+    decoder: &mut SessionRecordDecoder,
 ) -> anyhow::Result<Vec<SessionRecord>> {
     let mut records = vec![meta];
     let session_id = session_id.to_string();
@@ -860,20 +880,22 @@ fn read_session_records<R: std::io::BufRead>(
             );
             break;
         };
-        match serde_json::from_str::<SessionRecord>(text) {
-            Ok(mut record) => {
-                record.normalize_legacy_fields(session_timestamp);
-                if let SessionRecord::Compaction(checkpoint) = &record {
-                    ensure_checkpoint_matches_session(checkpoint, &session_id).with_context(
-                        || {
-                            format!(
-                                "Failed to validate compaction checkpoint in session file: {}",
-                                path.display()
-                            )
-                        },
-                    )?;
+        match decoder.decode(text) {
+            Ok(parsed) => {
+                for mut record in parsed {
+                    record.normalize_legacy_fields(session_timestamp);
+                    if let SessionRecord::Compaction(checkpoint) = &record {
+                        ensure_checkpoint_matches_session(checkpoint, &session_id).with_context(
+                            || {
+                                format!(
+                                    "Failed to validate compaction checkpoint in session file: {}",
+                                    path.display()
+                                )
+                            },
+                        )?;
+                    }
+                    records.push(record);
                 }
-                records.push(record);
             },
             Err(error) if line.partial_tail => {
                 tracing::warn!(
@@ -962,6 +984,18 @@ pub fn probe_session_liveness(path: &Path) -> SessionLiveness {
         Err(TryLockError::WouldBlock) => SessionLiveness::Live,
         Err(TryLockError::Error(_)) => SessionLiveness::Unknown,
     }
+}
+
+/// The session file uses a legacy format that cannot be appended in place.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Session {session_id} uses legacy format_version {version} and cannot be appended in place; use --read-only to resume it or --fork to create a current-format session"
+)]
+pub struct LegacySessionWriteError {
+    /// Session id from the legacy header.
+    pub session_id: String,
+    /// Legacy header format version.
+    pub version: u32,
 }
 
 /// The session file is locked by another cake invocation.

@@ -135,7 +135,7 @@ pub fn header_error(error: HeaderError) -> anyhow::Error {
             anyhow::anyhow!("failed to read session header: {source}")
         },
         HeaderError::NotSessionMeta => anyhow::anyhow!(
-            "unsupported or legacy session file format: expected session_meta as first record"
+            "unsupported session file format: expected session_meta, session_start, or init as first record"
         ),
         HeaderError::UnsupportedVersion { found, expected } => {
             anyhow::anyhow!("Unsupported session format_version: {found} (expected {expected})")

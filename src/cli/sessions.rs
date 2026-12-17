@@ -97,7 +97,7 @@ fn list_sessions_command(data_dir: &DataDir, json: bool) -> anyhow::Result<()> {
 struct SessionInfo {
     /// Session UUID
     session_id: String,
-    /// Timestamp from `session_meta`
+    /// Timestamp from the session header
     timestamp: Timestamp,
     /// The first user message content (truncated to a single line)
     first_prompt: String,
@@ -168,7 +168,7 @@ fn read_session_info(path: &Path, working_dir: &Path) -> anyhow::Result<Option<S
     }))
 }
 
-/// Read lines after the `session_meta` to find the first `message` with `role: "user"`.
+/// Read lines after the session header to find the first `message` with `role: "user"`.
 /// Returns the content text (first line only, trimmed).
 fn find_first_user_prompt(reader: &mut std::io::BufReader<std::fs::File>) -> Option<String> {
     let mut line = String::new();
