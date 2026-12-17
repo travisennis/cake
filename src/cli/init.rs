@@ -592,7 +592,10 @@ const DEFAULT_SETTINGS: &str = r#"# Cake project settings, created by `cake init
 # derived from context_window with 10% reserved (900,000 on a 1M window) and
 # cannot be configured directly. Unset, soft defaults to the lower of 25% of
 # context_window and 80,000 tokens, and mid_task defaults to 80% of
-# context_window below safety. Ordering is soft < mid_task < safety.
+# context_window below safety. When mid_task is unset and a legacy soft line
+# would reach that default while room remains below safety, mid_task resolves
+# to soft + 1; explicit lines are never adjusted. Ordering is
+# soft < mid_task < safety.
 # trigger_tokens/threshold_percent remain aliases for soft; hard_tokens,
 # hard_percent, hard_limit_tokens, and hard_limit_percent are aliases for
 # mid_task. The retained tail and generated summary are capped by their token

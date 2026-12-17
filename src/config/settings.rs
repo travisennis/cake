@@ -1222,14 +1222,18 @@ impl CompactionPolicy {
     /// [`DEFAULT_SOFT_PERCENT`] of the window and
     /// [`DEFAULT_SOFT_CEILING_TOKENS`]. The mid-task default is
     /// [`DEFAULT_MID_TASK_PERCENT`] of the window, capped below the safety
-    /// limit. The safety limit is derived from the window with
-    /// [`SAFETY_HEADROOM_PERCENT`] reserved. Ordering is `soft < mid_task <
-    /// safety`. The preferred post-compaction target is three quarters of the
-    /// soft line. Mid-task, safety-line, and provider-pressure recovery may
-    /// fall back to three quarters of the mid-task line when the preferred
-    /// target cannot be reached, leaving a quarter of the mid-task line as
-    /// headroom below it. The retained tail is clamped to one quarter of the
-    /// window and the summary text to one sixteenth.
+    /// limit. When both mid-task keys are omitted and that default would not
+    /// exceed a previously valid soft line, the omitted mid-task line resolves
+    /// to the smallest integer above soft that still fits below safety; an
+    /// explicit mid-task line is never adjusted. The safety limit is derived
+    /// from the window with [`SAFETY_HEADROOM_PERCENT`] reserved. Ordering is
+    /// `soft < mid_task < safety`. The preferred post-compaction target is
+    /// three quarters of the soft line. Mid-task, safety-line, and
+    /// provider-pressure recovery may fall back to three quarters of the
+    /// mid-task line when the preferred target cannot be reached, leaving a
+    /// quarter of the mid-task line as headroom below it. The retained tail is
+    /// clamped to one quarter of the window and the summary text to one
+    /// sixteenth.
     ///
     /// # Errors
     ///
@@ -1312,29 +1316,22 @@ impl CompactionPolicy {
                 "compaction context_window ({window} tokens) leaves no room for a safety limit with {SAFETY_HEADROOM_PERCENT}% reserved"
             );
         }
-        let soft_tokens = Self::resolve_line(
-            self.soft_tokens,
-            self.soft_percent,
-            window_tokens,
-            |window| {
-                window
-                    .saturating_mul(u64::from(DEFAULT_SOFT_PERCENT))
-                    .saturating_div(100)
-                    .min(DEFAULT_SOFT_CEILING_TOKENS)
-            },
-        );
-        let mid_task_tokens = Self::resolve_line(
-            self.mid_task_tokens,
-            self.mid_task_percent,
-            window_tokens,
-            |window| {
-                let safety = Self::safety_limit(window);
-                window
-                    .saturating_mul(u64::from(DEFAULT_MID_TASK_PERCENT))
-                    .saturating_div(100)
-                    .min(safety.saturating_sub(1))
-            },
-        );
+        let soft_tokens =
+            Self::resolve_threshold(self.soft_tokens, self.soft_percent, window_tokens).or_else(
+                || {
+                    window_tokens.map(|window| {
+                        window
+                            .saturating_mul(u64::from(DEFAULT_SOFT_PERCENT))
+                            .saturating_div(100)
+                            .min(DEFAULT_SOFT_CEILING_TOKENS)
+                    })
+                },
+            );
+        let mid_task_tokens = if self.mid_task_tokens.is_none() && self.mid_task_percent.is_none() {
+            Self::resolve_default_mid_task(soft_tokens, window_tokens)?
+        } else {
+            Self::resolve_threshold(self.mid_task_tokens, self.mid_task_percent, window_tokens)
+        };
         if let Some(soft) = soft_tokens {
             anyhow::ensure!(soft > 0, "compaction soft threshold must be positive");
         }
@@ -1358,14 +1355,14 @@ impl CompactionPolicy {
             let window_tokens = window_tokens.unwrap_or_default();
             anyhow::ensure!(
                 soft < safety,
-                "compaction soft threshold ({soft} tokens; set with soft_tokens/soft_percent or legacy trigger_tokens/threshold_percent) is at or above the derived safety limit ({safety} tokens for the {window_tokens}-token context window with {SAFETY_HEADROOM_PERCENT}% reserved). Lower the soft threshold or raise the model's context_window."
+                "compaction soft threshold ({soft} tokens; set with soft_tokens/soft_percent or legacy trigger_tokens/threshold_percent) is at or above the derived safety limit ({safety} tokens for the {window_tokens}-token context window with {SAFETY_HEADROOM_PERCENT}% reserved). Lower soft_tokens/soft_percent or legacy trigger_tokens/threshold_percent below the safety limit or raise the model's context_window."
             );
         }
         if let (Some(mid_task), Some(safety)) = (mid_task_tokens, safety_tokens) {
             let window_tokens = window_tokens.unwrap_or_default();
             anyhow::ensure!(
                 mid_task < safety,
-                "compaction mid-task threshold ({mid_task} tokens; set with mid_task_tokens/mid_task_percent or legacy hard_tokens/hard_percent/hard_limit_tokens/hard_limit_percent) is at or above the derived safety limit ({safety} tokens for the {window_tokens}-token context window with {SAFETY_HEADROOM_PERCENT}% reserved). Lower the mid-task threshold or raise the model's context_window."
+                "compaction mid-task threshold ({mid_task} tokens; set with mid_task_tokens/mid_task_percent or legacy hard_tokens/hard_percent/hard_limit_tokens/hard_limit_percent) is at or above the derived safety limit ({safety} tokens for the {window_tokens}-token context window with {SAFETY_HEADROOM_PERCENT}% reserved). Lower mid_task_tokens/mid_task_percent or the legacy hard aliases below the safety limit or raise the model's context_window."
             );
         }
         if let (Some(soft), Some(mid_task)) = (soft_tokens, mid_task_tokens) {
@@ -1373,7 +1370,7 @@ impl CompactionPolicy {
                 .map_or_else(String::new, |safety| format!(" < safety ({safety} tokens)"));
             anyhow::ensure!(
                 soft < mid_task,
-                "compaction soft threshold ({soft} tokens; soft_tokens/soft_percent or legacy trigger_tokens/threshold_percent) must be below the mid-task threshold ({mid_task} tokens; mid_task_tokens/mid_task_percent or legacy hard_tokens/hard_percent/hard_limit_tokens/hard_limit_percent); ordering is soft < mid_task{safety_detail}"
+                "compaction soft threshold ({soft} tokens; soft_tokens/soft_percent or legacy trigger_tokens/threshold_percent) must be below the mid-task threshold ({mid_task} tokens; mid_task_tokens/mid_task_percent or legacy hard_tokens/hard_percent/hard_limit_tokens/hard_limit_percent); ordering is soft < mid_task{safety_detail}. Lower the soft threshold, raise the mid-task threshold, or raise the model's context_window."
             );
         }
         Ok(())
@@ -1395,19 +1392,43 @@ impl CompactionPolicy {
         Ok(())
     }
 
-    fn resolve_line(
+    fn resolve_threshold(
         tokens: Option<u64>,
         percent: Option<u8>,
         window: Option<u64>,
-        default: impl FnOnce(u64) -> u64,
     ) -> Option<u64> {
         if let Some(tokens) = tokens {
             return Some(tokens);
         }
-        if let Some(percent) = percent {
-            return window.map(|window| window.saturating_mul(u64::from(percent)) / 100);
+        percent.and_then(|percent| {
+            window.map(|window| window.saturating_mul(u64::from(percent)) / 100)
+        })
+    }
+
+    fn resolve_default_mid_task(
+        soft_tokens: Option<u64>,
+        window_tokens: Option<u64>,
+    ) -> anyhow::Result<Option<u64>> {
+        let Some(window) = window_tokens else {
+            return Ok(None);
+        };
+        let safety = Self::safety_limit(window);
+        let default = window
+            .saturating_mul(u64::from(DEFAULT_MID_TASK_PERCENT))
+            .saturating_div(100)
+            .min(safety.saturating_sub(1));
+        let Some(soft) = soft_tokens else {
+            return Ok(Some(default));
+        };
+        if default > soft || soft >= safety {
+            return Ok(Some(default));
         }
-        window.map(default)
+        let mid_task = soft.saturating_add(1);
+        anyhow::ensure!(
+            mid_task < safety,
+            "compaction soft threshold ({soft} tokens; set with soft_tokens/soft_percent or legacy trigger_tokens/threshold_percent) leaves no room for an omitted mid-task threshold below the derived safety limit ({safety} tokens for the {window}-token context window with {SAFETY_HEADROOM_PERCENT}% reserved). Lower the soft threshold or raise the model's context_window."
+        );
+        Ok(Some(mid_task))
     }
 }
 
