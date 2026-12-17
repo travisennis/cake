@@ -6,10 +6,12 @@
 //! pure: it gates on the trigger, selects whole exchanges, applies pins, and
 //! returns a typed no-op, no-fit, or prepared candidate without making a
 //! provider call. [`summarize`] drives a [`SummaryCaller`] through at most four
-//! logical requests, each with at most two bounded attempts sharing one
-//! configurable deadline, and validates every result before it can become a
-//! checkpoint. A response rejected for tool-call markup gets one corrective
-//! retry with the same batch.
+//! logical requests under one [`SummaryBudget`], with at most two bounded
+//! attempts per request when the budget allows a timeout retry, and validates
+//! every result before it can become a checkpoint. A best-effort budget halves
+//! the configured deadline and never immediately repeats a timed-out request.
+//! A response rejected for tool-call markup gets one corrective retry with the
+//! same batch.
 //!
 //! Adaptive scheduling calls [`measure`], [`prepare`], and [`summarize`] from
 //! the agent loop for task-end soft checks, hard pre-request checks, and
@@ -62,12 +64,16 @@ pub const MAX_SUMMARY_PROMPT_BYTES: usize = 1024 * 1024;
 pub const MAX_SUMMARY_REQUESTS: u32 = 4;
 
 /// Attempts allowed per logical summary request for a timed-out call, including
-/// the first.
+/// the first, when the budget allows a timeout retry.
 ///
 /// Each attempt is bounded by its share of the operation's remaining budget so
 /// one stalled provider request cannot consume it all. A response rejected for
 /// tool-call markup gets one additional corrective request outside this count.
 pub const SUMMARY_ATTEMPTS_PER_BATCH: u32 = 2;
+
+/// Divisor applied to the configured full summary deadline for a best-effort
+/// mid-task attempt.
+const BEST_EFFORT_SUMMARY_TIMEOUT_DIVISOR: u32 = 2;
 
 /// Default wall time spent in summary calls, including retries.
 pub const DEFAULT_SUMMARY_TIMEOUT: Duration =
@@ -346,6 +352,50 @@ pub enum SummaryStrategy {
     Transcript,
     /// The live compatible request prefix with one appended instruction.
     Continuation { fallback_to_transcript: bool },
+}
+
+/// Wall-clock budget and timeout-retry policy for one summary operation.
+///
+/// The timeout covers every provider call the operation makes, including
+/// transport retries inside one logical request, continuation fallback to
+/// transcript, and corrective requests. A best-effort budget is shorter than
+/// the configured full deadline and never immediately repeats a timed-out
+/// request while the pending conversation can safely continue below the safety
+/// limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SummaryBudget {
+    timeout: Duration,
+    attempts_per_batch: u32,
+}
+
+impl SummaryBudget {
+    /// Use the configured full deadline with one bounded timeout retry per
+    /// logical request.
+    #[must_use]
+    pub const fn full(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            attempts_per_batch: SUMMARY_ATTEMPTS_PER_BATCH,
+        }
+    }
+
+    /// Use a shorter deadline bounded by `timeout` and never retry a timed-out
+    /// logical request.
+    #[must_use]
+    pub fn best_effort(timeout: Duration) -> Self {
+        Self {
+            timeout: timeout / BEST_EFFORT_SUMMARY_TIMEOUT_DIVISOR,
+            attempts_per_batch: 1,
+        }
+    }
+
+    const fn timeout(self) -> Duration {
+        self.timeout
+    }
+
+    const fn attempts_per_batch(self) -> u32 {
+        self.attempts_per_batch
+    }
 }
 
 /// One provider turn returned by a [`SummaryCaller`].
@@ -2497,24 +2547,25 @@ const fn add_summary_usage(total: &mut SummaryUsage, usage: Usage) {
 }
 
 /// Generate the summary for a prepared candidate through a bounded number of
-/// logical requests.
+/// logical requests under one [`SummaryBudget`].
 ///
 /// # Errors
 ///
 /// Returns a classified [`SummaryFailure`] when a summary request fails, a
 /// response is unusable, the summary exceeds its target, the batch count
 /// exceeds four, the deadline is exceeded, or the final checkpoint cannot fit
-/// its ceiling. A timed-out request is retried once within the same total
-/// budget, a response rejected for tool-call markup gets one corrective retry,
-/// and an over-budget response gets at most one corrective retry per operation
-/// that is bounded by the remaining deadline and one extra generation cap.
+/// its ceiling. A full budget retries a timed-out request once within the same
+/// total deadline, while a best-effort budget does not immediately repeat it.
+/// A response rejected for tool-call markup gets one corrective retry, and an
+/// over-budget response gets at most one corrective retry per operation that
+/// is bounded by the remaining deadline and one extra generation cap.
 pub async fn summarize<C: SummaryCaller>(
     prepared: PreparedCompaction,
     strategy: SummaryStrategy,
     caller: &mut C,
-    timeout: Duration,
+    budget: SummaryBudget,
 ) -> Result<CompactionData, SummaryFailure> {
-    if timeout.is_zero() {
+    if budget.timeout().is_zero() {
         return Err(SummaryFailure::new(
             SummaryFailureClass::Unsupported,
             "the summary deadline must be positive",
@@ -2543,7 +2594,7 @@ pub async fn summarize<C: SummaryCaller>(
         generation_cap,
         limits,
         started,
-        timeout,
+        budget,
     )
     .await?;
     build_checkpoint(
@@ -2561,16 +2612,16 @@ async fn summarize_with_strategy<C: SummaryCaller>(
     generation_cap: u32,
     limits: PromptLimits,
     started: Instant,
-    timeout: Duration,
+    budget: SummaryBudget,
 ) -> Result<(String, Option<SummaryUsage>), SummaryFailure> {
     match strategy {
         SummaryStrategy::Transcript => {
-            summarize_transcript(prepared, caller, generation_cap, limits, started, timeout).await
+            summarize_transcript(prepared, caller, generation_cap, limits, started, budget).await
         },
         SummaryStrategy::Continuation {
             fallback_to_transcript,
         } => {
-            match summarize_continuation(prepared, caller, generation_cap, limits, started, timeout)
+            match summarize_continuation(prepared, caller, generation_cap, limits, started, budget)
                 .await
             {
                 Ok(result) => Ok(result),
@@ -2578,7 +2629,7 @@ async fn summarize_with_strategy<C: SummaryCaller>(
                     if fallback_to_transcript
                         && error.class() == SummaryFailureClass::LimitExceeded =>
                 {
-                    summarize_transcript(prepared, caller, generation_cap, limits, started, timeout)
+                    summarize_transcript(prepared, caller, generation_cap, limits, started, budget)
                         .await
                 },
                 Err(error) => Err(error),
@@ -2593,12 +2644,12 @@ async fn summarize_transcript<C: SummaryCaller>(
     generation_cap: u32,
     limits: PromptLimits,
     started: Instant,
-    timeout: Duration,
+    budget: SummaryBudget,
 ) -> Result<(String, Option<SummaryUsage>), SummaryFailure> {
     let guidance = SummaryOutputGuidance::new(prepared, generation_cap, caller);
     let batches = pack_batches(prepared, limits, &guidance)
         .map_err(|error| SummaryFailure::new(SummaryFailureClass::LimitExceeded, error))?;
-    let mut run = SummaryRun::new(caller, prepared, limits, generation_cap, started, timeout);
+    let mut run = SummaryRun::new(caller, prepared, limits, generation_cap, started, budget);
     let mut candidate: Option<String> = None;
     for (index, batch) in batches.iter().enumerate() {
         let step = u32::try_from(index).unwrap_or(u32::MAX).saturating_add(1);
@@ -2614,7 +2665,7 @@ async fn summarize_continuation<C: SummaryCaller>(
     generation_cap: u32,
     limits: PromptLimits,
     started: Instant,
-    timeout: Duration,
+    budget: SummaryBudget,
 ) -> Result<(String, Option<SummaryUsage>), SummaryFailure> {
     let guidance = SummaryOutputGuidance::new(prepared, generation_cap, caller);
     let initial = continuation_instruction(&guidance, None);
@@ -2624,7 +2675,7 @@ async fn summarize_continuation<C: SummaryCaller>(
     ensure_continuation_fits(prepared, &initial, generation_cap)?;
     ensure_continuation_fits(prepared, &corrected_tool, generation_cap)?;
     ensure_continuation_fits(prepared, &corrected_over_budget, generation_cap)?;
-    let mut run = SummaryRun::new(caller, prepared, limits, generation_cap, started, timeout);
+    let mut run = SummaryRun::new(caller, prepared, limits, generation_cap, started, budget);
     let text = match run.continuation_text(1, &initial).await {
         Ok(text) => text,
         Err(error) => {
@@ -2720,7 +2771,7 @@ struct SummaryRun<'a, C> {
     limits: PromptLimits,
     generation_cap: u32,
     started: Instant,
-    timeout: Duration,
+    budget: SummaryBudget,
     guidance: SummaryOutputGuidance,
     over_budget_corrections: u32,
     usage: Option<SummaryUsage>,
@@ -2733,7 +2784,7 @@ impl<'a, C: SummaryCaller> SummaryRun<'a, C> {
         limits: PromptLimits,
         generation_cap: u32,
         started: Instant,
-        timeout: Duration,
+        budget: SummaryBudget,
     ) -> Self {
         let guidance = SummaryOutputGuidance::new(prepared, generation_cap, caller);
         Self {
@@ -2742,7 +2793,7 @@ impl<'a, C: SummaryCaller> SummaryRun<'a, C> {
             limits,
             generation_cap,
             started,
-            timeout,
+            budget,
             guidance,
             over_budget_corrections: 0,
             usage: None,
@@ -2754,7 +2805,7 @@ impl<'a, C: SummaryCaller> SummaryRun<'a, C> {
             SummaryFailureClass::ToolCallMarkup => Some(SUMMARY_CORRECTION.to_string()),
             SummaryFailureClass::OverBudget => {
                 if self.over_budget_corrections >= MAX_OVER_BUDGET_CORRECTIONS
-                    || self.started.elapsed() >= self.timeout
+                    || self.started.elapsed() >= self.budget.timeout()
                 {
                     return None;
                 }
@@ -2825,7 +2876,7 @@ impl<'a, C: SummaryCaller> SummaryRun<'a, C> {
             prompt,
             self.generation_cap,
             self.started,
-            self.timeout,
+            self.budget,
         )
         .await?;
         for attempt in &turn.attempts {
@@ -2850,12 +2901,13 @@ fn ensure_prompt_fits(
     ))
 }
 
-/// Call one logical summary request, retrying a timed-out attempt once.
+/// Call one logical summary request under the operation's budget.
 ///
-/// The first attempt may use at most half of the operation's remaining budget,
-/// so a stalled provider request still leaves room for the retry. A provider
-/// error returned by the caller is not retried here; the transport already owns
-/// those retries.
+/// A full budget splits each attempt's share of the remaining deadline so a
+/// stalled provider request leaves room for one retry. A best-effort budget
+/// gives the single attempt the whole remaining deadline and never repeats it.
+/// A provider error returned by the caller is not retried here; the transport
+/// already owns those retries.
 async fn summarize_batch<C: SummaryCaller>(
     caller: &mut C,
     prepared: &PreparedCompaction,
@@ -2863,23 +2915,25 @@ async fn summarize_batch<C: SummaryCaller>(
     prompt: SummaryPrompt<'_>,
     generation_cap: u32,
     started: Instant,
-    timeout: Duration,
+    budget: SummaryBudget,
 ) -> Result<SummaryTurn, SummaryFailure> {
+    let deadline = budget.timeout();
+    let attempts = budget.attempts_per_batch();
     let mut attempt = 1_u32;
     loop {
         let elapsed = started.elapsed();
-        if elapsed >= timeout {
+        if elapsed >= deadline {
             return Err(SummaryFailure::new(
                 SummaryFailureClass::Timeout,
                 format!(
                     "summary exceeded the {} second deadline before step {step}",
-                    timeout.as_secs()
+                    deadline.as_secs()
                 ),
             ));
         }
-        let budget = timeout.saturating_sub(elapsed) / (SUMMARY_ATTEMPTS_PER_BATCH + 1 - attempt);
+        let share = deadline.saturating_sub(elapsed) / (attempts + 1 - attempt);
         match tokio::time::timeout(
-            budget,
+            share,
             caller.call(SummaryCallRequest {
                 step,
                 checkpoint_id: &prepared.checkpoint_id,
@@ -2901,12 +2955,12 @@ async fn summarize_batch<C: SummaryCaller>(
                     }
                 });
             },
-            Err(_) if attempt < SUMMARY_ATTEMPTS_PER_BATCH => {
+            Err(_) if attempt < attempts => {
                 tracing::warn!(
                     target: "cake",
                     step,
                     attempt,
-                    budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
+                    budget_ms = u64::try_from(share.as_millis()).unwrap_or(u64::MAX),
                     "Summary attempt exhausted its share of the deadline; retrying"
                 );
                 attempt += 1;
@@ -2915,8 +2969,8 @@ async fn summarize_batch<C: SummaryCaller>(
                 return Err(SummaryFailure::new(
                     SummaryFailureClass::Timeout,
                     format!(
-                        "summary step {step} exceeded the remaining deadline after \
-                         {SUMMARY_ATTEMPTS_PER_BATCH} attempts: {error}"
+                        "summary step {step} exceeded the {} second deadline: {error}",
+                        deadline.as_secs()
                     ),
                 ));
             },

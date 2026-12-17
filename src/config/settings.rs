@@ -1164,7 +1164,8 @@ pub const DEFAULT_RETAINED_TOKENS: u64 = 20_000;
 /// Default summary-text token target.
 pub const DEFAULT_SUMMARY_TOKENS: u64 = 4_096;
 
-/// Default total wall-clock budget for one summary operation.
+/// Default full wall-clock budget for one summary operation; best-effort
+/// mid-task attempts use half.
 pub const DEFAULT_SUMMARY_TIMEOUT_SECS: u64 = 180;
 
 /// A configured compaction policy before window resolution.
@@ -1191,7 +1192,8 @@ pub struct CompactionPolicy {
     pub retained_tokens: u64,
     /// Token target for the generated summary text.
     pub summary_tokens: u64,
-    /// Total wall-clock budget for one summary operation, in seconds.
+    /// Full wall-clock budget for one summary operation, in seconds;
+    /// best-effort mid-task attempts use half.
     pub summary_timeout_secs: u64,
 }
 
@@ -1427,7 +1429,8 @@ pub struct ResolvedCompactionPolicy {
     pub retained_tokens: u64,
     /// Token target for the generated summary text.
     pub summary_tokens: u64,
-    /// Total wall-clock budget for one summary operation, including retries.
+    /// Full wall-clock budget for one summary operation, including retries;
+    /// best-effort mid-task attempts use half without a timeout retry.
     pub summary_timeout: Duration,
     /// Preferred post-compaction input target.
     pub target_tokens: Option<u64>,

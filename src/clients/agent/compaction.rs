@@ -5,11 +5,16 @@
 //! follow-up, before `task_complete`. The mid-task line attempts best-effort
 //! compaction before a provider request while the projection is below the
 //! derived safety limit; a recoverable failure keeps full history and lets
-//! that request continue. At or above the safety limit Cake must commit a
-//! checkpoint before sending and stops safely when no safe fit exists. A
-//! classified provider pressure verdict still gets one bounded `overflow`
-//! checkpoint and retry. Non-committed attempts suppress retries until
-//! meaningful projection growth or task completion without dropping history.
+//! that request continue. Best-effort mid-task summary attempts use a shorter
+//! total budget and never immediately repeat a timed-out request; mandatory
+//! safety and provider-pressure attempts keep the full budget and one bounded
+//! timeout retry. At or above the safety limit Cake must commit a checkpoint
+//! before sending and stops safely when no safe fit exists. A classified
+//! provider pressure verdict still gets one bounded `overflow` checkpoint and
+//! retry. Non-committed attempts suppress retries until meaningful projection
+//! growth or task completion without dropping history.
+
+use std::time::Duration;
 
 use crate::types::Timestamp;
 use uuid::Uuid;
@@ -19,7 +24,7 @@ use crate::clients::backend::ToolChoice;
 use crate::clients::compaction::{
     self, AgentSummaryCaller, CompactionCancellationWatcher, ContinuationBase,
     DEFAULT_SUMMARY_TIMEOUT, FixedRequest, Preparation, PreparationInput, PreparationMeasure,
-    PrepareOutcome, PreparedCompaction, SUMMARY_INSTRUCTION_VERSION, SummaryFailure,
+    PrepareOutcome, PreparedCompaction, SUMMARY_INSTRUCTION_VERSION, SummaryBudget, SummaryFailure,
     SummaryStrategy, summary_request_config,
 };
 use crate::clients::retry::RequestOverrides;
@@ -972,7 +977,7 @@ impl Agent {
     ) -> anyhow::Result<AttemptOutcome> {
         let (started, prepared) = self.start_prepared(run)?;
         let Some(summary_result) = self
-            .summarize_with_cancellation(*prepared, turn_mode, cancel)
+            .summarize_with_cancellation(*prepared, turn_mode, kind, cancel)
             .await
         else {
             tracing::info!(
@@ -1077,15 +1082,16 @@ impl Agent {
         &mut self,
         prepared: PreparedCompaction,
         turn_mode: TurnMode,
+        kind: AttemptKind,
         cancel: Option<&mut CompactionCancellationWatcher>,
     ) -> Option<Result<crate::types::CompactionData, SummaryFailure>> {
         match cancel {
             Some(watcher) => tokio::select! {
                 biased;
                 () = watcher.cancelled() => None,
-                result = self.summarize_prepared(prepared, turn_mode) => Some(result),
+                result = self.summarize_prepared(prepared, turn_mode, kind) => Some(result),
             },
-            None => Some(self.summarize_prepared(prepared, turn_mode).await),
+            None => Some(self.summarize_prepared(prepared, turn_mode, kind).await),
         }
     }
 
@@ -1093,6 +1099,7 @@ impl Agent {
         &mut self,
         prepared: PreparedCompaction,
         turn_mode: TurnMode,
+        kind: AttemptKind,
     ) -> Result<crate::types::CompactionData, SummaryFailure> {
         let strategy = self.resolve_summary_strategy(turn_mode)?;
         let summarizer = self.compaction_summarizer_config.as_deref();
@@ -1138,7 +1145,8 @@ impl Agent {
         let timeout = self
             .resolved_compaction_policy
             .map_or(DEFAULT_SUMMARY_TIMEOUT, |policy| policy.summary_timeout);
-        compaction::summarize(prepared, strategy, &mut caller, timeout).await
+        let budget = summary_budget(kind, timeout);
+        compaction::summarize(prepared, strategy, &mut caller, budget).await
     }
 
     fn resolve_summary_strategy(
@@ -1259,5 +1267,17 @@ impl Agent {
             invocation.task_id, self.session_id
         );
         CutOffError::new(detail).into()
+    }
+}
+
+/// Best-effort mid-task attempts get half the configured summary deadline and
+/// never immediately repeat a timed-out request while history can continue
+/// below the safety limit. Every other attempt keeps the full deadline and its
+/// bounded timeout retry.
+fn summary_budget(kind: AttemptKind, timeout: Duration) -> SummaryBudget {
+    if matches!(kind, AttemptKind::MidTask) {
+        SummaryBudget::best_effort(timeout)
+    } else {
+        SummaryBudget::full(timeout)
     }
 }
