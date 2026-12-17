@@ -202,82 +202,69 @@ fn load_records(path: &Path, session_id: Uuid) -> Result<Vec<SessionRecord>, Rep
             )
         })?;
     let mut records = vec![header.meta];
-    read_body_records(
-        &mut framer,
-        &mut decoder,
-        &mut sequence,
-        &session_id,
-        path,
-        &mut records,
-    )?;
+    while let Some(decoded) =
+        read_next_record(&mut framer, &mut decoder, &mut sequence, &session_id, path)?
+    {
+        records.extend(decoded);
+    }
     Ok(records)
 }
 
-fn read_body_records(
+/// Read and validate one framed session line, treating an interrupted final
+/// line as the end of the transcript.
+fn read_next_record(
     framer: &mut SessionFramer<BufReader<fs::File>>,
     decoder: &mut SessionRecordDecoder,
     sequence: &mut SessionSequence,
     session_id: &Uuid,
     path: &Path,
-    records: &mut Vec<SessionRecord>,
-) -> Result<(), ReplayError> {
-    loop {
-        let Some(line) = framer.next_record().map_err(|error| {
-            ReplayError::Corrupt(
-                session_id.to_string(),
-                format!("failed to read session file: {error}"),
-            )
-        })?
-        else {
-            return Ok(());
-        };
-        let Some(text) = line.text.as_deref() else {
+) -> Result<Option<Vec<SessionRecord>>, ReplayError> {
+    let Some(line) = framer.next_record().map_err(|error| {
+        ReplayError::Corrupt(
+            session_id.to_string(),
+            format!("failed to read session file: {error}"),
+        )
+    })?
+    else {
+        return Ok(None);
+    };
+    let Some(text) = line.text.as_deref() else {
+        tracing::warn!(
+            "Ignoring partial final session record in {}: line {} ends inside a multibyte character",
+            path.display(),
+            line.line_number
+        );
+        return Ok(None);
+    };
+    let parsed = match decoder.decode(text) {
+        Ok(parsed) => parsed,
+        Err(error) if line.partial_tail => {
             tracing::warn!(
-                "Ignoring partial final session record in {}: line {} ends inside a multibyte character",
-                path.display(),
-                line.line_number
+                "Ignoring partial final session record in {}: {error}",
+                path.display()
             );
-            return Ok(());
-        };
-        match decoder.decode(text) {
-            Ok(parsed) => {
-                append_decoded_records(parsed, line.line_number, session_id, sequence, records)?;
-            },
-            Err(error) if line.partial_tail => {
-                tracing::warn!(
-                    "Ignoring partial final session record in {}: {error}",
-                    path.display()
-                );
-                return Ok(());
-            },
-            Err(error) => {
-                return Err(ReplayError::Corrupt(
-                    session_id.to_string(),
-                    format!("invalid session record: {error}"),
-                ));
-            },
-        }
-    }
-}
-
-fn append_decoded_records(
-    decoded: Vec<SessionRecord>,
-    line_number: usize,
-    session_id: &Uuid,
-    sequence: &mut SessionSequence,
-    records: &mut Vec<SessionRecord>,
-) -> Result<(), ReplayError> {
-    for record in decoded {
-        validate_record_envelope(&record, session_id)?;
+            return Ok(None);
+        },
+        Err(error) => {
+            return Err(ReplayError::Corrupt(
+                session_id.to_string(),
+                format!("invalid session record: {error}"),
+            ));
+        },
+    };
+    for record in &parsed {
+        validate_record_envelope(record, session_id)?;
         sequence.observe(record.sequence_event()).map_err(|error| {
             ReplayError::Corrupt(
                 session_id.to_string(),
-                format!("invalid session record sequence on line {line_number}: {error}"),
+                format!(
+                    "invalid session record sequence on line {}: {error}",
+                    line.line_number
+                ),
             )
         })?;
-        records.push(record);
     }
-    Ok(())
+    Ok(Some(parsed))
 }
 
 /// Map a shared header failure onto the replay error vocabulary without

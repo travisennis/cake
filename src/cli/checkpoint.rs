@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::cli::CHECK_SESSIONS_CHECKPOINT;
 use crate::config::session::{Session, SessionWriter};
-use crate::config::{DataDir, LegacySessionWriteError, SessionLockedError};
+use crate::config::{DataDir, SessionLockedError};
 use crate::types::compaction::{
     CHECKPOINT_VERSION, CompactionData, CompactionTrigger, EstimatedInput,
     MAX_CHECKPOINT_RECORD_BYTES, ModelIdentity, RetainedRecord, SummaryUsage,
@@ -323,8 +323,8 @@ fn open_locked_session(
             if let Some(locked) = error.downcast_ref::<SessionLockedError>() {
                 return CheckpointError::Locked(locked.session_id.clone());
             }
-            if let Some(legacy) = error.downcast_ref::<LegacySessionWriteError>() {
-                return CheckpointError::input(legacy.to_string());
+            if crate::exit_code::is_session_input_error(&error) {
+                return CheckpointError::input(format!("{error:#}"));
             }
             if has_not_found(&error) {
                 return CheckpointError::input(format!("session not found: {session_id}"));
