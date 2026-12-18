@@ -7,7 +7,7 @@ keeps the two key sets aligned without a build:
 
 - every table header and key assignment, including dotted keys, in a TOML
   example under `docs/configuration.md` must resolve to a field of the mapped
-  settings struct;
+  settings struct; multiline string bodies are not parsed as keys;
 - prose key references such as `[sandbox].read_only`, `skills.path`,
   `[tools.bash.judge] model`, and `[profiles.<name>.skills]` must resolve the
   same way;
@@ -237,23 +237,53 @@ def parse_struct_fields(text: str, name: str, relative: str) -> list[str]:
     return fields
 
 
-def strip_toml_comment(line: str) -> str:
-    """Remove a TOML comment while respecting basic and literal strings."""
-    quote = None
+def scan_toml_line(
+    line: str, multiline: str | None
+) -> tuple[str, str | None]:
+    """Strip comments and multiline string bodies while carrying delimiters."""
+    output: list[str] = []
+    quote = multiline
     escaped = False
-    for index, char in enumerate(line):
-        if quote:
-            if quote == '"' and escaped:
-                escaped = False
-            elif quote == '"' and char == "\\":
-                escaped = True
-            elif char == quote:
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if quote is None:
+            if char == "#":
+                break
+            if line.startswith('"""', index):
+                quote = '"""'
+                index += 3
+                continue
+            if line.startswith("'''", index):
+                quote = "'''"
+                index += 3
+                continue
+            output.append(char)
+            if char in "\"'":
+                quote = char
+            index += 1
+            continue
+        if quote in ('"""', "'''"):
+            if quote == '"""' and char == "\\":
+                index += 2
+                continue
+            if line.startswith(quote, index):
                 quote = None
-        elif char in "\"'":
-            quote = char
-        elif char == "#":
-            return line[:index]
-    return line
+                index += 3
+                continue
+            index += 1
+            continue
+        output.append(char)
+        if quote == '"' and escaped:
+            escaped = False
+        elif quote == '"' and char == "\\":
+            escaped = True
+        elif char == quote:
+            quote = None
+        index += 1
+    if quote in ('"', "'"):
+        quote = None
+    return "".join(output), quote
 
 
 def split_toml_path(title: str) -> list[str]:
@@ -560,9 +590,11 @@ class Checker:
 
     def check_toml_block(self, block: str, start_line: int) -> None:
         current = ("struct", "Settings")
+        multiline = None
         for offset, raw in enumerate(block.splitlines()):
             line_no = start_line + offset
-            line = strip_toml_comment(raw).strip()
+            line, multiline = scan_toml_line(raw, multiline)
+            line = line.strip()
             if not line:
                 continue
             location = f"{DOC_FILE}:{line_no}"
