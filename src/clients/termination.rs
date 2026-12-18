@@ -16,16 +16,22 @@
 //! actually carried: providers clamp silently or reject explicit caps, so the
 //! value that was sent cannot be the reference.
 //!
-//! Only two evidence forms establish pressure: a provider's typed
-//! input-overflow rejection, and a successful response whose complete,
-//! provider-measured main-request input exceeds the known configured window.
-//! Missing, partial, or unreported usage, estimates, a generic length stop, and
-//! provider-side truncation alone never do.
+//! Only three evidence forms establish pressure: a provider's typed
+//! input-overflow rejection, a Responses `response.failed` event whose code
+//! proves the input did not fit the context length, and a successful response
+//! whose complete, provider-measured main-request input exceeds the known
+//! configured window. Missing, partial, or unreported usage, estimates, a
+//! generic length stop, and provider-side truncation alone never do.
+//!
+//! [`pressure_from_error`] recognizes the terminal-error form of the first two
+//! evidence types; [`classify`] classifies a turn from HTTP failure or response
+//! evidence.
 //!
 //! The agent loop owns the recovery policy that consumes this verdict --- one
 //! compact-and-retry per invocation, shared with an HTTP input overflow. This
 //! module only classifies; it neither retries nor persists anything.
 
+use crate::clients::responses::ResponsesStreamFailed;
 use crate::clients::retry::{self, InputOverflow};
 use crate::session_telemetry::{ProviderTermination, TerminationClassification};
 use crate::types::{ReportedUsage, UsagePresence};
@@ -207,6 +213,35 @@ pub fn classify(limits: IntendedLimits, evidence: TurnEvidence<'_>) -> Terminati
             classify_response(limits, termination, usage)
         },
     }
+}
+
+/// Extract a typed context-pressure verdict from a terminal provider error.
+///
+/// HTTP failures carry the shared parser's verdict in `ApiError`; in-band
+/// Responses failures carry a bounded code that must be recognized before the
+/// error is treated as recoverable pressure. The error code is authoritative
+/// when present, with the error type as a compatibility fallback only when the
+/// code is absent.
+pub fn pressure_from_error(error: &anyhow::Error) -> Option<ContextPressure> {
+    for cause in error.chain() {
+        if let Some(api_error) = cause.downcast_ref::<crate::exit_code::ApiError>()
+            && let Some(overflow) = api_error.input_overflow
+        {
+            return Some(ContextPressure::ProviderInputOverflow {
+                input_tokens: overflow.input_tokens,
+                context_limit: overflow.context_limit,
+            });
+        }
+        if let Some(failed) = cause.downcast_ref::<ResponsesStreamFailed>() {
+            let metadata = failed.metadata();
+            let code = retry::context_failure_code(
+                metadata.error_code.as_deref(),
+                metadata.error_type.as_deref(),
+            )?;
+            return Some(ContextPressure::ProviderContextFailure { code });
+        }
+    }
+    None
 }
 
 /// Classify a provider failure.

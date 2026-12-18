@@ -17,7 +17,7 @@ use crate::clients::compaction::{MeasuredInput, MeasuredSurface};
 use crate::clients::image_budget::{ImagePlanEntry, plan_prompt_images, prune_request_with_plan};
 use crate::clients::provider_edge::TurnRequest;
 use crate::clients::provider_stream::ProviderStreamSink;
-use crate::clients::retry::{RequestOverrides, RetryReason, RetryStatus, context_failure_code};
+use crate::clients::retry::{RequestOverrides, RetryReason, RetryStatus};
 use crate::clients::termination::{
     self, ContextPressure, IntendedLimits, TerminationVerdict, TurnEvidence,
 };
@@ -464,7 +464,7 @@ impl Agent {
             {
                 Ok(turn) => turn,
                 Err(error) => {
-                    let Some(pressure) = pressure_from_error(&error) else {
+                    let Some(pressure) = termination::pressure_from_error(&error) else {
                         return Err(error);
                     };
                     self.recover_from_context_pressure(pressure, state, compaction)
@@ -1792,30 +1792,6 @@ fn context_pressure_error(session_id: uuid::Uuid, pressure: ContextPressure) -> 
         ),
     };
     CutOffError::new(format!("{detail} Session: {session_id}."))
-}
-
-/// Extract a typed context-pressure verdict from a terminal provider error.
-///
-/// HTTP failures carry the shared parser's verdict in `ApiError`; in-band
-/// Responses failures carry a bounded code that must be recognized before the
-/// error is treated as recoverable pressure.
-fn pressure_from_error(error: &anyhow::Error) -> Option<ContextPressure> {
-    if let Some(api_error) = error.downcast_ref::<crate::exit_code::ApiError>()
-        && let Some(overflow) = api_error.input_overflow
-    {
-        return Some(ContextPressure::ProviderInputOverflow {
-            input_tokens: overflow.input_tokens,
-            context_limit: overflow.context_limit,
-        });
-    }
-
-    let failed = error.downcast_ref::<crate::clients::responses::ResponsesStreamFailed>()?;
-    let metadata = failed.metadata();
-    let code = context_failure_code(
-        metadata.error_code.as_deref(),
-        metadata.error_type.as_deref(),
-    )?;
-    Some(ContextPressure::ProviderContextFailure { code })
 }
 
 /// The sentence offering an explicit continuation of the session.

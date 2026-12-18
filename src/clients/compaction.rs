@@ -3003,7 +3003,7 @@ async fn summarize_batch<C: SummaryCaller>(
         {
             Ok(result) => {
                 return result.map_err(|error| {
-                    if is_provider_input_overflow(&error) {
+                    if termination::pressure_from_error(&error).is_some() {
                         SummaryFailure::new(
                             SummaryFailureClass::LimitExceeded,
                             "provider rejected the summary request because the full input does not fit its context window",
@@ -3034,14 +3034,6 @@ async fn summarize_batch<C: SummaryCaller>(
             },
         }
     }
-}
-
-fn is_provider_input_overflow(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause
-            .downcast_ref::<crate::exit_code::ApiError>()
-            .is_some_and(|api_error| api_error.input_overflow.is_some())
-    })
 }
 
 /// Validate that the resolved backend can serve a bounded summary request.
