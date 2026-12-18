@@ -42,7 +42,7 @@ pub const HISTORICAL_SUMMARY_MARKER: &str = "[Historical context summary of earl
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CompactionTrigger {
-    /// An explicit `cake sessions compact` operation.
+    /// A historical checkpoint appended outside automatic scheduling.
     Manual,
     /// Estimated input crossed a configured soft, mid-task, or safety threshold line.
     Threshold,
@@ -168,7 +168,7 @@ pub struct CompactionRecoveryEvidence {
     pub last_mid_task_failed_before_tokens: Option<u64>,
 }
 
-/// Terminal status of one automatic or explicit compaction operation.
+/// Terminal status of one compaction operation.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CompactionStatus {
@@ -583,15 +583,15 @@ impl RetainedRecord {
 
 /// Provider-reported usage for the summarizer that produced a checkpoint.
 ///
-/// The flat shape matches the result document external compaction callers
-/// already report. It is optional on a checkpoint because a file or command
-/// summarizer has no provider usage to record. `cached_tokens` is a subset of
-/// `input_tokens`; `summary_visible_tokens` is `output_tokens - reasoning_tokens`
-/// clamped at zero; `total_tokens` is the provider-reported total.
-/// `cached_tokens_reported` and `reasoning_tokens_reported` are additive
-/// presence markers: `false` distinguishes an unreported provider detail from
-/// a measured zero, and `null` (absent) marks a record written before the
-/// markers existed or one supplied without them.
+/// The flat shape carries the provider's reported token counters. The object
+/// is optional on a checkpoint because a record may not carry summary usage.
+/// `cached_tokens` is a subset of `input_tokens`; `summary_visible_tokens` is
+/// `output_tokens - reasoning_tokens` clamped at zero; `total_tokens` is the
+/// provider-reported total. `cached_tokens_reported` and
+/// `reasoning_tokens_reported` are additive presence markers: `false`
+/// distinguishes an unreported provider detail from a measured zero, and
+/// `null` (absent) marks a record written before the markers existed or one
+/// written without them.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct SummaryUsage {

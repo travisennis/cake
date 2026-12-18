@@ -7,7 +7,7 @@ cake serve --session new --stdio
 cake serve --session 550e8400-e29b-41d4-a716-446655440000 --stdio
 ```
 
-The command requires `--stdio`; no other transport exists in v1. Start a fresh conversation with `--session new`. Resume an existing session by UUID. One process owns one session and its exclusive append lock for its entire lifetime, so `cake --resume <UUID>` and `cake sessions checkpoint <UUID>` fail while the owner runs. `cake replay <UUID>` remains read-only and available.
+The command requires `--stdio`; no other transport exists in v1. Start a fresh conversation with `--session new`. Resume an existing session by UUID. One process owns one session and its exclusive append lock for its entire lifetime, so `cake --resume <UUID>` fails while the owner runs. `cake replay <UUID>` remains read-only and available.
 
 Startup inputs are fixed for the owner's lifetime: the working directory, environment, model, profile, `--output-schema`, directory grants, tool and skill selection, MCP configuration, and hooks. The startup flags shared with one-shot runs are accepted before `serve`; `--session`, `--stdio`, `--no-tools`, `--no-skills`, `--output-schema`, and `--add-dir` are also accepted on the subcommand. Restart the owner to change any fixed input. There is no approval protocol and no in-process session reset.
 

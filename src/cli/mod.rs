@@ -7,7 +7,6 @@
 //! - [`session_factory::RunInputs`] and [`session_factory::RunSession`] for session construction.
 
 mod bash;
-mod checkpoint;
 mod cmd_runner;
 pub mod context_identity;
 mod debug;
@@ -35,8 +34,6 @@ mod usage;
 
 #[doc(inline)]
 pub use bash::BashCommand;
-#[doc(inline)]
-pub use checkpoint::CheckpointError;
 pub use cmd_runner::{CmdRunner, CommandRunOptions};
 pub use debug::{CompactionDiagnosticError, DebugCommand, SessionDiagnosticError};
 pub use diagnostic::{
@@ -52,12 +49,12 @@ pub use diagnostic::{
     CHECK_SESSION_LIVENESS_UNKNOWN, CHECK_SESSION_LOGS_UNREADABLE, CHECK_SESSION_PARTIAL_TAIL,
     CHECK_SESSION_TELEMETRY_CORRUPT, CHECK_SESSION_TELEMETRY_MISSING,
     CHECK_SESSION_TELEMETRY_UNREADABLE, CHECK_SESSION_TRANSCRIPT_CORRUPT,
-    CHECK_SESSION_TRANSCRIPT_UNREADABLE, CHECK_SESSIONS_CHECKPOINT, CHECK_SESSIONS_DIRECTORY,
-    CHECK_SESSIONS_DISCOVERY, CHECK_SETTINGS_GLOBAL, CHECK_SETTINGS_LOAD_FAILED,
-    CHECK_SETTINGS_PROFILE, CHECK_SETTINGS_PROJECT, CHECK_SETTINGS_UNKNOWN_KEY,
-    CHECK_SKILLS_DISCOVERY, CHECK_SKILLS_PROJECT_TRUST, CHECK_TOOLS_SELECTION,
-    CHECK_USAGE_NO_READABLE_SESSIONS, DiagnosticCheck, DiagnosticDocument, DiagnosticFix,
-    DiagnosticStatus, report_failure, settings_warnings,
+    CHECK_SESSION_TRANSCRIPT_UNREADABLE, CHECK_SESSIONS_DIRECTORY, CHECK_SESSIONS_DISCOVERY,
+    CHECK_SETTINGS_GLOBAL, CHECK_SETTINGS_LOAD_FAILED, CHECK_SETTINGS_PROFILE,
+    CHECK_SETTINGS_PROJECT, CHECK_SETTINGS_UNKNOWN_KEY, CHECK_SKILLS_DISCOVERY,
+    CHECK_SKILLS_PROJECT_TRUST, CHECK_TOOLS_SELECTION, CHECK_USAGE_NO_READABLE_SESSIONS,
+    DiagnosticCheck, DiagnosticDocument, DiagnosticFix, DiagnosticStatus, report_failure,
+    settings_warnings,
 };
 pub use doctor::DoctorCommand;
 pub use gates::GatesCommand;

@@ -70,7 +70,7 @@ Stream-json is a current-task event stream, not a resumable session file. Public
 - Filesystem tools validate paths before side effects.
 - Sandboxing is default-on and availability failures fail closed, except for the documented recognized nested-Seatbelt fallback.
 - Session files are append-only and versioned; older records are never silently rewritten.
-- A served session has exactly one owner for its process lifetime. Concurrent resume and checkpoint fail while it runs; replay and other read-only readers do not take the lock.
+- A served session has exactly one owner for its process lifetime. Concurrent resume fails while it runs; replay and other read-only readers do not take the lock.
 - Session payload blobs, including image bytes and tool-output text, are content-addressed per session, verified before use, and never substituted when missing or corrupt; a copied session without its blob directory is incomplete.
 - Machine-readable stdout contains only its declared JSON format.
 - Provider-specific behavior remains at provider/backend boundaries.

@@ -50,8 +50,7 @@ pub use model::{ModelConfig, ReasoningEffort, ResolvedModelConfig};
 pub use output_schema::{OutputSchema, OutputSchemaError};
 #[doc(inline)]
 pub use session::{
-    LegacySessionWriteError, Session, SessionLiveness, SessionLockedError, SessionWriter,
-    probe_session_liveness,
+    LegacySessionWriteError, Session, SessionLiveness, SessionWriter, probe_session_liveness,
 };
 #[doc(inline)]
 pub use settings::{ModelDefinition, SettingsLoader};

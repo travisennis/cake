@@ -614,20 +614,6 @@ fn scheduling_points(
             client_continuation: "a committed checkpoint retries the provider request once under the recovery allowance",
             cancellation: "not cancellable",
         },
-        SchedulingPoint {
-            cause: None,
-            trigger: trigger_label(CompactionTrigger::Manual),
-            when: "explicit `cake sessions checkpoint` append for external or host compaction",
-            condition: "the caller supplies the summary, retained tail, estimates, and optional summary usage; record validation requires after_tokens < before_tokens",
-            threshold_tokens: None,
-            recovery_target_tokens: None,
-            budget: "no model call and no automatic summary budget".to_string(),
-            strategy: "caller-owned; the external payload records no cause or strategy",
-            failure_decision: "input or identity failures exit 3 and write nothing; operational or locked failures exit 1",
-            retry_suppression: "none; retry evidence derives only from automatic threshold lifecycle records",
-            client_continuation: "the next provider request uses the appended checkpoint after resume",
-            cancellation: "not applicable",
-        },
     ]
 }
 

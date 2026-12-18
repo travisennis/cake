@@ -15,9 +15,8 @@
 //!
 //! Adaptive scheduling calls [`measure`], [`prepare`], and [`summarize`] from
 //! the agent loop for task-end soft checks, hard pre-request checks, and
-//! bounded overflow recovery; manual compaction shares the same rule and
-//! bounds. Preparation stays side-effect free so the trigger decision,
-//! selection, and explicit manual call cannot drift.
+//! bounded overflow recovery. Preparation stays side-effect free so the
+//! trigger decision and selection cannot drift.
 
 use std::ops::Range;
 use std::sync::Arc;

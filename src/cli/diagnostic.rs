@@ -98,9 +98,6 @@ pub const CHECK_SESSIONS_DISCOVERY: &str = "sessions.discovery_failed";
 /// unreadable, or whose named session could not be read.
 pub const CHECK_USAGE_NO_READABLE_SESSIONS: &str = "usage.no_readable_sessions";
 
-/// Check id for a checkpoint append that failed.
-pub const CHECK_SESSIONS_CHECKPOINT: &str = "sessions.checkpoint_failed";
-
 /// Check id for a blob directory that is missing, unsafe, or unreadable.
 pub const CHECK_BLOBS_DIRECTORY: &str = "blobs.directory_problem";
 
