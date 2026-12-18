@@ -63,14 +63,14 @@ Keep a change within 800 changed lines unless it is mechanical, and within 500 w
 
 **Definition of done:** run the gate your change class routes to and report, in the handoff (or the pull request for an external contribution), which checks ran and which did not.
 
-  | Change class                 | Command                   | What it covers                                                                                                                                                                |
-  | ---------------------------- | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-  | Rust source or control flow  | `just check`              | Toolchain pin, `cargo fmt --check`, strict Clippy over all targets and features, the per-function complexity ratchet, and the layer, module, glossary, and comment lints      |
-  | Per-function complexity risk | `just cc-check`           | Cyclomatic complexity against `ci/complexity-baseline.json`; unlisted functions use the CC 10 target, listed grandfathers use `max(target, baseline CC)`. Inside `just check` |
-  | Markdown                     | `just docs-check`         | Formatting and lint over the Markdown git tracks                                                                                                                              |
-  | Dependencies                 | `just check-deps`         | `cargo deny` advisories, plus the license allowlist in `deny.toml`                                                                                                            |
-  | Linux-only `cfg` paths       | `just clippy-linux`       | Clippy against `x86_64-unknown-linux-gnu`, when the target and cross compiler are installed                                                                                   |
-  | Rust-version pin             | `just rust-version-check` | The toolchain pin stays synchronized across its files. Also inside `just check`                                                                                               |
+  | Change class                 | Command                   | What it covers                                                                                                                                                                                   |
+  | ---------------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+  | Rust source or control flow  | `just check`              | Toolchain pin, `cargo fmt --check`, strict Clippy over all targets and features, the per-function complexity ratchet, and the layer, module, glossary, settings-documentation, and comment lints |
+  | Per-function complexity risk | `just cc-check`           | Cyclomatic complexity against `ci/complexity-baseline.json`; unlisted functions use the CC 10 target, listed grandfathers use `max(target, baseline CC)`. Inside `just check`                    |
+  | Markdown                     | `just docs-check`         | Formatting and lint over the Markdown git tracks                                                                                                                                                 |
+  | Dependencies                 | `just check-deps`         | `cargo deny` advisories, plus the license allowlist in `deny.toml`                                                                                                                               |
+  | Linux-only `cfg` paths       | `just clippy-linux`       | Clippy against `x86_64-unknown-linux-gnu`, when the target and cross compiler are installed                                                                                                      |
+  | Rust-version pin             | `just rust-version-check` | The toolchain pin stays synchronized across its files. Also inside `just check`                                                                                                                  |
 
 Additional checks:
 

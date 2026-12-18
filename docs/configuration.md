@@ -408,7 +408,7 @@ For a direct literal `bash`, `sh`, `zsh`, `dash`, `ksh`, `ksh93`, `ash`, `mksh`,
 - `timeout_secs` plus `retry_budget_secs` becomes the gate's per-check `timeout_secs`.
 - `rubric_file` becomes `config.rubric_file`; the external gate reads it.
 - `allowlist` becomes the gate's exact-command allowlist.
-- `[tools.bash.judge.typesafe]` becomes `config.typesafe`, and `TYPESAFE_AI_API_KEY` is added to the gate environment. Cake itself makes no TypeSafe request.
+- `[tools.bash.judge.typesafe]` becomes `config.typesafe`, and `TYPESAFE_AI_API_KEY` is added to the gate environment. The legacy `typesafe` table accepts `mode` (`off`, `shadow`, or `cascade`), `model`, and `timeout_ms`. Cake itself makes no TypeSafe request.
 
 `enabled = false` and `CAKE_JUDGE=off` remain explicit bypasses and never enable a gate. When an explicit `gates` list is present, the legacy table is ignored, including its `enabled` flag; use `CAKE_GATE=off` or `--no-gate` for a bypass. An invalid legacy model is ignored only when an explicit gate selection is present or the legacy judge is bypassed. When no explicit `gates` list is present and `cake-safety-judge` is absent from `PATH`, Cake skips the auto-selected safety gate with a warning; Bash and BashSession still run under the OS sandbox, without an external command gate. Add an explicit `[tools.bash].gates` list with a `[gates.safety]` table to make a missing command fail closed and remove Bash.
 

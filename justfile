@@ -137,14 +137,18 @@ lint-module-size:
 lint-domain-glossary:
     python3 scripts/lint-domain-glossary.py
 
+# Check that settings keys in docs/configuration.md match the Rust settings structs
+lint-settings-docs:
+    python3 scripts/lint-settings-docs.py
+
 # Enforce the comment ban and ratchet. Rationale belongs in the commit message; doc
 # comments and `// SAFETY:` blocks are exempt because tooling consumes them.
 lint-comments:
     @python3 scripts/lint-comments.py
 
 # Run the local gate for code changes: formatting, complexity, strict Clippy,
-# the layer, module-size, glossary, and comment lints.
-check: rust-version-check fmt-check cc-check _clippy-strict lint-layers lint-module-size lint-domain-glossary lint-comments
+# the layer, module-size, glossary, settings-docs, and comment lints.
+check: rust-version-check fmt-check cc-check _clippy-strict lint-layers lint-module-size lint-domain-glossary lint-settings-docs lint-comments
     echo "Local checks passed!"
 
 # Run the pre-push gate: the local code gate plus the documentation checks.

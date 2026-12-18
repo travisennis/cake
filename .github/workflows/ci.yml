@@ -176,6 +176,8 @@ jobs:
       - uses: actions/checkout@v7
       - name: Check domain glossary anchors
         run: python3 scripts/lint-domain-glossary.py
+      - name: Check settings documentation keys
+        run: python3 scripts/lint-settings-docs.py
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.99.1
