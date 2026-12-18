@@ -290,11 +290,11 @@ Request fitting changes only the request projection, not session history, checkp
 
 ## Compaction
 
-The optional `[compaction]` section controls adaptive automatic compaction for persisted CLI and serve sessions. It is off by default. Cake keeps three lines: a soft line that prefers compacting after a successful task, a mid-task line that attempts best-effort compaction before a request, and a safety limit derived from the model window that must be satisfied before sending any request. A checkpoint replaces the oldest complete exchanges with a self-contained summary and the recent tail needed to continue.
+The optional `[compaction]` section controls adaptive automatic compaction for persisted CLI and serve sessions. It is enabled by default for supported persisted sessions: a session whose conversation model declares a nonzero `context_window` and whose summary backend validates. Cake keeps three lines: a soft line that prefers compacting after a successful task, a mid-task line that attempts best-effort compaction before a request, and a safety limit derived from the model window that must be satisfied before sending any request. A checkpoint replaces the oldest complete exchanges with a self-contained summary and the recent tail needed to continue.
 
 ```toml
 [compaction]
-enabled = false # opt in to automatic adaptive compaction
+enabled = true # default for supported persisted sessions; false disables creation
 strategy = "auto" # auto, continuation, or transcript
 soft_tokens = 80000 # absolute soft threshold; default is 25% of window capped at 80,000
 soft_percent = 25 # alternative soft threshold as a percent of context_window
@@ -308,7 +308,8 @@ profile = "review" # optional profile whose default_model selects the summary mo
 reasoning_effort = "low" # optional summary-call effort override
 ```
 
-`enabled` defaults to `false`. Enabling it requires the conversation model to declare a nonzero `context_window`; otherwise the run fails before it starts. An existing checkpoint is still restored and used when `enabled = false`, including on a backend that cannot create new checkpoints: the setting controls creation, not restoration. Toggling `enabled` on a resumed session does not trip the session context-identity check; other request-shaping settings keep their existing drift rules. No threshold key enables compaction on its own.
+`enabled` defaults to `true`. Under that default, creation runs only for a persisted CLI or serve session whose conversation model declares a nonzero `context_window`, whose summarizer resolves, and whose summary backend validates; an absent `context_window`, an unresolvable summarizer, an unsupported summary backend, `--no-session`, and a read-only resume stay restoration-only without failing the run, while a zero `context_window` fails policy validation. An explicit `enabled = true` keeps the fail-before-start errors when the conversation model has no nonzero `context_window`, the summarizer does not resolve, or the summary backend does not validate. An explicit `enabled = false` disables creation on every session. An existing checkpoint is still restored and used whenever creation is disabled, including on a backend that cannot create new checkpoints: the setting controls creation, not restoration. Toggling `enabled` on a resumed session does not trip the session context-identity
+check; other request-shaping settings keep their existing drift rules. No threshold key enables compaction on its own.
 
 `strategy` selects the built-in summary strategy. `auto` (the default) uses same-session continuation when the live request prefix is compatible and falls back to bounded transcript summaries when separate summarizer settings are present or the full prefix cannot fit. `continuation` requires the conversation provider and model, a compatible live request prefix, and no separate summarizer settings (`model`, `profile`, or `reasoning_effort`); it also rejects a forced tool choice (`--tool-choice required`) or an attached native output-schema constraint explicitly instead of dropping them. `transcript` always uses bounded standalone transcript requests, including for separate summarizers. Changing the strategy does not trip the resume context-identity check.
 
@@ -352,7 +353,9 @@ tools but executes none and remains hook- and schema-free. Only `max_output_toke
 
 Project `[compaction]` values override global values per key, and a selected profile may define `[profiles.NAME.compaction]`; profile values override the merged top-level values per key, with project profile values taking precedence over global profile values. All keys are optional, so a section overrides only what it sets. The summarizer keys follow the same per-key precedence.
 
-Creating a checkpoint requires the configured reasoning allowance to fit the summary generation cap; a larger `reasoning_max_tokens` fails before the run with a diagnostic instead of silently changing effort. Restoring an existing checkpoint remains supported without that check.
+Adaptive creation defaults to on only in builds that ship this default; older Cake builds default `enabled` to `false`, and builds before adaptive scheduling ignore the newer scheduling keys. Set `enabled` explicitly when one settings file is shared across mixed Cake versions. Never run two compactors in one session: `cake-compact` and older clients that still invoke it write external checkpoints between turns. Stop invoking the wrapper before relying on default-enabled native creation, or set `[compaction] enabled = false` while the wrapper owns the session. Clients released with native-compaction support (cake-repl v0.4.0 and later, cake-bot v0.3.0 and later) leave compaction to Cake and do not start a second compactor. Existing checkpoints created by either path restore normally; disabling creation does not delete or bypass them.
+
+Creating a checkpoint requires the configured reasoning allowance to fit the summary generation cap. Under the default, such a model stays restoration-only; an explicit `enabled = true` fails before the run with a diagnostic instead of silently changing effort. Restoring an existing checkpoint remains supported without that check.
 
 `[compaction]` is low-authority configuration: it can change request size, cost, and which globally configured model summarizes, but cannot add filesystem authority, execute code, or introduce a provider endpoint; `model` and `profile` resolve only to entries and profiles already defined in settings. `cake debug config` reports the configured strategy, enabled flag, soft and mid-task token or percent values before window resolution, the resolved effective soft, mid-task, and safety lines plus targets and clamped budgets, any validation error, and the summarizer selection. The generated `cake init` settings template includes the same keys and defaults. See [Integrations](integrations.md#compaction-lifecycle) for the session and replay records.
 

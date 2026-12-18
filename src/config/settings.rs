@@ -1025,10 +1025,10 @@ impl CompactionSettingsOverlay {
 
     /// Apply the compiled defaults to every absent key.
     ///
-    /// `enabled` becomes [`CompactionPolicy::enabled`], `soft_tokens` and
-    /// `soft_percent` become the absolute and percentage soft lines,
-    /// `mid_task_tokens` and `mid_task_percent` become the mid-task lines,
-    /// `keep_recent_tokens` becomes the retained-tail target,
+    /// `enabled` defaults to `true` and becomes [`CompactionPolicy::enabled`],
+    /// `soft_tokens` and `soft_percent` become the absolute and percentage soft
+    /// lines, `mid_task_tokens` and `mid_task_percent` become the mid-task
+    /// lines, `keep_recent_tokens` becomes the retained-tail target,
     /// `summary_tokens` becomes the summary-text target, and
     /// `summary_timeout_secs` becomes the total summary deadline. The
     /// summarizer keys resolve separately through [`Self::resolve_summarizer`].
@@ -1037,7 +1037,7 @@ impl CompactionSettingsOverlay {
         CompactionPolicy {
             enabled: match self.enabled {
                 Some(enabled) => enabled,
-                None => false,
+                None => true,
             },
             strategy: match self.strategy {
                 Some(strategy) => strategy,
@@ -1200,7 +1200,7 @@ pub struct CompactionPolicy {
 impl Default for CompactionPolicy {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             strategy: CompactionStrategy::Auto,
             soft_tokens: None,
             soft_percent: None,
@@ -1731,6 +1731,9 @@ pub struct LoadedSettings {
     /// Effective automatic compaction policy after all overlays resolve and
     /// before model-window validation.
     pub compaction: CompactionPolicy,
+    /// Whether `[compaction].enabled` was configured explicitly at any
+    /// precedence rather than taking the default.
+    pub compaction_enabled_explicit: bool,
     /// Configured summarizer selection for automatic compaction.
     pub compaction_summarizer: CompactionSummarizerSettings,
     /// Effective `default_model` for every named profile after profile
@@ -2919,6 +2922,7 @@ impl SettingsAccumulator {
                 )
             })
             .collect();
+        let compaction_enabled_explicit = self.compaction.enabled.is_some();
         let compaction_summarizer = self.compaction.resolve_summarizer();
         LoadedSettings {
             gates: self.gates,
@@ -2936,6 +2940,7 @@ impl SettingsAccumulator {
             limits: self.limits.resolve(),
             images: self.images.resolve(),
             compaction: self.compaction.resolve(),
+            compaction_enabled_explicit,
             compaction_summarizer,
             profile_default_models,
             warnings: self.warnings,

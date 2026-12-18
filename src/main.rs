@@ -1396,20 +1396,45 @@ impl CodingAssistant {
 
     /// Apply the automatic compaction policy to an agent.
     ///
-    /// A disabled policy resolves no summarizer credentials, so a configured
-    /// summarizer model stays inert until compaction is enabled. An enabled
-    /// policy resolves the separate summarizer configuration once and validates
-    /// that backend before the run starts.
+    /// Default-enabled creation runs only for persisted sessions whose model
+    /// declares a context window and whose summary backend validates; other
+    /// default cases stay restoration-only. An explicit `enabled = true`
+    /// keeps the fail-before-start errors. A disabled policy resolves no
+    /// summarizer credentials, so a configured summarizer model stays inert
+    /// until compaction is enabled. An enabled policy resolves the separate
+    /// summarizer configuration once and validates that backend before the
+    /// run starts.
     fn apply_compaction_policy(
         agent: Agent,
         loaded: &LoadedSettings,
         conversation: &ResolvedModelConfig,
+        persisted: bool,
     ) -> anyhow::Result<Agent> {
-        if !loaded.compaction.enabled {
-            return agent.with_compaction(loaded.compaction, None);
+        let mut policy = loaded.compaction;
+        if !policy.enabled {
+            return agent.with_compaction(policy, None);
         }
-        let summarizer = loaded.resolve_compaction_summarizer(conversation)?;
-        agent.with_compaction(loaded.compaction, summarizer)
+        let explicit = loaded.compaction_enabled_explicit;
+        if !explicit && (!persisted || conversation.model_config.context_window.is_none()) {
+            policy.enabled = false;
+            return agent.with_compaction(policy, None);
+        }
+        let summarizer = match loaded.resolve_compaction_summarizer(conversation) {
+            Ok(summarizer) => summarizer,
+            Err(_error) if !explicit => {
+                policy.enabled = false;
+                return agent.with_compaction(policy, None);
+            },
+            Err(error) => return Err(error),
+        };
+        if !explicit {
+            let summary_config = summarizer.as_ref().unwrap_or(conversation);
+            if crate::clients::compaction::validate_summary_backend(summary_config).is_err() {
+                policy.enabled = false;
+                return agent.with_compaction(policy, None);
+            }
+        }
+        agent.with_compaction(policy, summarizer)
     }
 
     fn attach_persistence(
@@ -3592,6 +3617,7 @@ impl CodingAssistant {
             run_session.agent,
             &resources.loaded,
             &run_session.resolved,
+            run_session.persistence.is_some(),
         )?;
         run_session
             .agent

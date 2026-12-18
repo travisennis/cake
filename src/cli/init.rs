@@ -270,9 +270,10 @@ api_type = {api_type}
 # <name>-<level> variants. Set reasoning_efforts = [] on a model that should
 # not expose variants, or list a subset such as [\"low\", \"high\"].
 
-# Automatic adaptive compaction is opt-in and stays disabled.
+# Automatic adaptive compaction is enabled by default for supported persisted
+# sessions when the model declares context_window. Set enabled = false to opt
+# out; existing checkpoints still restore when disabled.
 [compaction]
-enabled = false
 
 # External command-safety gates are opt-in. When cake-safety-judge is on PATH,
 # Cake uses it automatically; otherwise Bash runs under the OS sandbox without
@@ -317,9 +318,11 @@ const GLOBAL_TEMPLATE: &str = r#"# Cake global settings, created by `cake init -
 # <name>-<level> variants. Set reasoning_efforts = [] on a model that should
 # not expose variants, or list a subset such as ["low", "high"].
 
-# Automatic adaptive compaction is opt-in and stays disabled.
-[compaction]
-enabled = false
+# Automatic adaptive compaction is enabled by default for supported persisted
+# sessions when the model declares context_window. Set enabled = false to opt
+# out; existing checkpoints still restore when disabled.
+# [compaction]
+# enabled = true           # default; explicit true requires context_window
 
 # External command-safety gates are opt-in. When cake-safety-judge is on PATH,
 # Cake uses it automatically; otherwise Bash runs under the OS sandbox without
@@ -585,10 +588,14 @@ const DEFAULT_SETTINGS: &str = r#"# Cake project settings, created by `cake init
 # max_bytes = 16777216    # encoded image bytes per request (16 MiB)
 # max_pixels = 24000000   # decoded pixels per request (24 MP)
 
-# Automatic adaptive compaction is opt-in. Enabling it requires the selected
-# model to declare context_window. soft_tokens or soft_percent sets the soft
-# line used after a successful task; mid_task_tokens or mid_task_percent sets
-# the best-effort line attempted before a request. A separate safety limit is
+# Automatic adaptive compaction is enabled by default for supported persisted
+# sessions when the selected model declares context_window. Other models and
+# non-persisted runs stay restoration-only by default. Set enabled = false to
+# opt out; existing checkpoints still restore when disabled. Explicitly
+# enabling requires the selected model to declare context_window. soft_tokens
+# or soft_percent sets the soft line used after a successful task;
+# mid_task_tokens or mid_task_percent sets the best-effort line attempted
+# before a request. A separate safety limit is
 # derived from context_window with 10% reserved (900,000 on a 1M window) and
 # cannot be configured directly. Unset, soft defaults to the lower of 25% of
 # context_window and 80,000 tokens, and mid_task defaults to 80% of
@@ -615,7 +622,7 @@ const DEFAULT_SETTINGS: &str = r#"# Cake project settings, created by `cake init
 # effort. Summary calls disable hooks and schema; transcript calls also carry no
 # tools.
 # [compaction]
-# enabled = false          # opt in to automatic adaptive compaction
+# enabled = true           # default; set false to opt out (checkpoints still restore)
 # strategy = "auto"        # auto, continuation, or transcript
 # soft_tokens = 80000      # post-task soft threshold; 25% of window up to 80k by default
 # soft_percent = 25        # alternative soft threshold as a percent of context_window

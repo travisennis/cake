@@ -786,7 +786,7 @@ fn configuration_checks(
     } else if model.context_window.is_none() {
         checks.push(DiagnosticCheck::warning(
             CHECK_COMPACTION_WINDOW,
-            "no context window is configured for the selected model; threshold lines and window-clamped budgets are unavailable",
+            "no context window is configured for the selected model; threshold lines and window-clamped budgets are unavailable, and default adaptive creation stays disabled",
         ));
     }
     checks
