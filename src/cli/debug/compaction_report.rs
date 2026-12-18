@@ -543,28 +543,36 @@ fn scheduling_points(
     recovery: Option<u64>,
     budgets: &BudgetLabels,
 ) -> Vec<SchedulingPoint> {
+    let threshold = |cause: CompactionCause| cause.threshold_tokens(soft, mid_task, safety);
+    let recovery_target = |cause: CompactionCause| {
+        if cause.allows_recovery_target() {
+            recovery
+        } else {
+            None
+        }
+    };
     vec![
         SchedulingPoint {
             cause: Some(CompactionCause::TaskEnd.as_str()),
-            trigger: trigger_label(CompactionTrigger::Threshold),
+            trigger: trigger_label(CompactionCause::TaskEnd.trigger()),
             when: "after a successful task's final answer and any permitted Stop follow-up, before task_complete",
-            condition: "projected input >= soft_tokens and optional suppression is not active; task completion first clears mid-task suppression",
-            threshold_tokens: soft,
-            recovery_target_tokens: None,
+            condition: "projected input >= soft_tokens and optional suppression is not active; successful task completion clears mid-task suppression before the next task",
+            threshold_tokens: threshold(CompactionCause::TaskEnd),
+            recovery_target_tokens: recovery_target(CompactionCause::TaskEnd),
             budget: budgets.full.clone(),
             strategy: "resolved effective strategy (continuation with auto fallback, or transcript)",
-            failure_decision: "failure keeps the task successful; a failed attempt arms the next-task retry and suppresses optional and mid-task retries; no_op/no_fit does not arm retry",
-            retry_suppression: "any non-committed attempt suppresses optional and mid-task attempts until projected input reaches before + max(line/10, 1)",
+            failure_decision: "failure keeps the task successful; a failed attempt arms the next-task retry and suppresses optional retries; no_op/no_fit does not arm retry",
+            retry_suppression: "a non-committed attempt suppresses optional attempts until projected input reaches before + max(soft/10, 1); optional suppression survives task completion, while successful task completion clears the mid-task suppression set by the attempt",
             client_continuation: "a committed checkpoint continues automatically and is used by the next request; cancellation before the checkpoint append drops the attempt",
             cancellation: "optional: cancellation can win until the durable checkpoint append begins",
         },
         SchedulingPoint {
             cause: Some(CompactionCause::PreRequestRetry.as_str()),
-            trigger: trigger_label(CompactionTrigger::Threshold),
+            trigger: trigger_label(CompactionCause::PreRequestRetry.trigger()),
             when: "first logical provider request of the next task when the persisted optional-retry latch is armed",
-            condition: "projected input >= soft_tokens; the latch is cleared when this attempt runs",
-            threshold_tokens: soft,
-            recovery_target_tokens: None,
+            condition: "projected input >= soft_tokens; the latch is consumed when the first request is scheduled",
+            threshold_tokens: threshold(CompactionCause::PreRequestRetry),
+            recovery_target_tokens: recovery_target(CompactionCause::PreRequestRetry),
             budget: budgets.full.clone(),
             strategy: "resolved effective strategy (continuation with auto fallback, or transcript)",
             failure_decision: "a non-committed attempt suppresses optional and mid-task retries until growth; the task proceeds with full history",
@@ -574,11 +582,11 @@ fn scheduling_points(
         },
         SchedulingPoint {
             cause: Some(CompactionCause::MidTask.as_str()),
-            trigger: trigger_label(CompactionTrigger::Threshold),
+            trigger: trigger_label(CompactionCause::MidTask.trigger()),
             when: "before any logical provider request at or above the mid-task line while below the safety limit",
             condition: "projected input >= mid_task_tokens, safety is not crossed, and mid-task suppression has cleared; at most one mid-task attempt per pre-request check",
-            threshold_tokens: mid_task,
-            recovery_target_tokens: recovery,
+            threshold_tokens: threshold(CompactionCause::MidTask),
+            recovery_target_tokens: recovery_target(CompactionCause::MidTask),
             budget: budgets.best_effort.clone(),
             strategy: "resolved effective strategy (continuation with auto fallback, or transcript)",
             failure_decision: "a recoverable failure keeps full history and lets the pending request continue below the safety limit; it suppresses mid-task retries until growth",
@@ -588,11 +596,11 @@ fn scheduling_points(
         },
         SchedulingPoint {
             cause: Some(CompactionCause::Safety.as_str()),
-            trigger: trigger_label(CompactionTrigger::Threshold),
+            trigger: trigger_label(CompactionCause::Safety.trigger()),
             when: "before any provider request at or above the derived safety limit",
             condition: "projected input >= safety_tokens; mandatory",
-            threshold_tokens: safety,
-            recovery_target_tokens: recovery,
+            threshold_tokens: threshold(CompactionCause::Safety),
+            recovery_target_tokens: recovery_target(CompactionCause::Safety),
             budget: budgets.full.clone(),
             strategy: "resolved effective strategy (continuation with auto fallback, or transcript)",
             failure_decision: "a non-committed attempt stops safely with an actionable safety-limit error; no provider request is sent and raw history is preserved",
@@ -602,11 +610,11 @@ fn scheduling_points(
         },
         SchedulingPoint {
             cause: Some(CompactionCause::Overflow.as_str()),
-            trigger: trigger_label(CompactionTrigger::Overflow),
+            trigger: trigger_label(CompactionCause::Overflow.trigger()),
             when: "after a provider request is rejected or terminated under classified context pressure",
             condition: "provider pressure verdict and a configured context window; one bounded overflow checkpoint and retry",
-            threshold_tokens: None,
-            recovery_target_tokens: recovery,
+            threshold_tokens: threshold(CompactionCause::Overflow),
+            recovery_target_tokens: recovery_target(CompactionCause::Overflow),
             budget: budgets.full.clone(),
             strategy: "resolved effective strategy (continuation with auto fallback, or transcript)",
             failure_decision: "a non-committed attempt ends the invocation with the neutral context-pressure error; the provider request is not retried",
@@ -1571,11 +1579,12 @@ fn projection_unavailable(error: Option<String>) -> ProjectionReport {
 }
 
 fn decision_report(decision: SchedulingDecisionDiagnostic) -> DecisionReport {
+    let cause = decision.cause;
     DecisionReport {
-        cause: decision.cause.as_str(),
-        trigger: trigger_label(decision.trigger),
+        cause: cause.as_str(),
+        trigger: trigger_label(cause.trigger()),
         threshold_tokens: decision.threshold_tokens,
-        recovery: decision.recovery,
+        recovery: cause.allows_recovery_target(),
         applicable: decision.applicable,
         applicability_note: decision.applicability_note,
         trigger_reached: decision.trigger_reached,

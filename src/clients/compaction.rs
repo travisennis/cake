@@ -44,12 +44,12 @@ pub use crate::config::settings::{CompactionPolicy, ResolvedCompactionPolicy};
 use crate::session_telemetry::{AgentRunnerTelemetryEvent, ProviderTermination};
 use crate::text::{utf8_index_ceil, utf8_index_floor};
 use crate::types::compaction::{
-    CompactionCause, CompactionData, CompactionTrigger, ContextProvenance, ContextSeed,
-    ESTIMATE_MARGIN_DENOMINATOR, ESTIMATE_MARGIN_NUMERATOR, EffectiveCompactionStrategy,
-    EstimateBasis, EstimatedInput, HISTORICAL_SUMMARY_MARKER, MAX_CHECKPOINT_RECORD_BYTES,
-    MessageOrigin, ModelIdentity, PinReason, RetainedConversationRecord, RetainedRecord, SkillRead,
-    SummaryFailureClass, SummaryUsage, estimate_item_tokens, estimate_items_tokens,
-    estimate_text_tokens, historical_summary_record, project_context, prompt_context_prefix_len,
+    CompactionCause, CompactionData, ContextProvenance, ContextSeed, ESTIMATE_MARGIN_DENOMINATOR,
+    ESTIMATE_MARGIN_NUMERATOR, EffectiveCompactionStrategy, EstimateBasis, EstimatedInput,
+    HISTORICAL_SUMMARY_MARKER, MAX_CHECKPOINT_RECORD_BYTES, MessageOrigin, ModelIdentity,
+    PinReason, RetainedConversationRecord, RetainedRecord, SkillRead, SummaryFailureClass,
+    SummaryUsage, estimate_item_tokens, estimate_items_tokens, estimate_text_tokens,
+    historical_summary_record, project_context, prompt_context_prefix_len,
 };
 use crate::types::session::{FunctionCallData, FunctionCallOutputData, MessageData, ReasoningData};
 use crate::types::{ConversationItem, ImagePart, ReportedUsage, Role, Usage, UsagePresence};
@@ -275,15 +275,8 @@ pub struct PreparationInput<'a> {
     pub session_id: Uuid,
     pub task_id: Uuid,
     pub model: ModelIdentity,
-    pub trigger: CompactionTrigger,
-    /// The threshold line gating a `threshold` trigger. Manual and overflow
-    /// triggers ignore it.
-    pub threshold_tokens: Option<u64>,
-    /// Whether mid-task, safety-line, or provider-pressure recovery may
-    /// accept the mid-task-derived fallback target when the preferred target
-    /// cannot be reached. Optional task-end and retry attempts keep only the
-    /// preferred target.
-    pub recovery: bool,
+    /// The typed attempt kind that gates preparation and selection.
+    pub cause: CompactionCause,
     pub policy: CompactionPolicy,
 }
 
@@ -340,7 +333,7 @@ pub struct PreparedCompaction {
     pub session_id: Uuid,
     pub task_id: Uuid,
     pub model: ModelIdentity,
-    pub trigger: CompactionTrigger,
+    pub cause: CompactionCause,
 }
 
 /// The prompt carried by one logical summary request.
@@ -1168,7 +1161,7 @@ fn candidate_checkpoint(
         session_id: input.session_id.to_string(),
         task_id: input.task_id.to_string(),
         timestamp: Timestamp::now(),
-        trigger: input.trigger,
+        trigger: input.cause.trigger(),
         cause: None,
         strategy: None,
         strategy_fallback: false,
@@ -1217,6 +1210,11 @@ fn measure_with_policy(
     .map_err(projection_failure)?;
     let fixed_tokens = fixed_request_tokens(&input.fixed);
     let (before_tokens, basis) = estimate_before(input, &planned.items, fixed_tokens);
+    let threshold_tokens = input.cause.threshold_tokens(
+        resolved.soft_tokens,
+        resolved.mid_task_tokens,
+        resolved.safety_tokens,
+    );
     Ok((
         PreparationMeasure {
             before_tokens,
@@ -1224,29 +1222,11 @@ fn measure_with_policy(
             soft_tokens: resolved.soft_tokens,
             mid_task_tokens: resolved.mid_task_tokens,
             safety_tokens: resolved.safety_tokens,
-            trigger_tokens: input.threshold_tokens,
-            trigger_reached: trigger_is_reached(
-                input.trigger,
-                input.threshold_tokens,
-                before_tokens,
-            ),
+            trigger_tokens: threshold_tokens,
+            trigger_reached: input.cause.trigger_reached(before_tokens, threshold_tokens),
         },
         resolved,
     ))
-}
-
-const fn trigger_is_reached(
-    trigger: CompactionTrigger,
-    trigger_tokens: Option<u64>,
-    before_tokens: u64,
-) -> bool {
-    match trigger {
-        CompactionTrigger::Manual | CompactionTrigger::Overflow => true,
-        CompactionTrigger::Threshold => match trigger_tokens {
-            Some(trigger) => before_tokens >= trigger,
-            None => false,
-        },
-    }
 }
 
 fn projection_failure(failure: RetainedImageFailure) -> anyhow::Error {
@@ -1271,8 +1251,7 @@ fn below_trigger_reason(measure: PreparationMeasure) -> String {
 /// Prepare a bounded compaction candidate without making a provider call.
 ///
 /// The trigger gate runs before pin application, exchange segmentation, or
-/// selection. Manual and overflow triggers skip the threshold gate; a
-/// threshold trigger compares against [`PreparationInput::threshold_tokens`].
+/// selection. The trigger and threshold come from [`PreparationInput::cause`].
 ///
 /// # Errors
 ///
@@ -1333,7 +1312,7 @@ pub fn prepare(input: PreparationInput<'_>) -> anyhow::Result<Preparation> {
         .before_tokens
         .saturating_add(MIN_REDUCTION_DIVISOR - 1)
         / MIN_REDUCTION_DIVISOR;
-    let bounds = SelectionBounds::new(resolved, input.recovery);
+    let bounds = SelectionBounds::new(resolved, input.cause);
     let selection = select_exchanges(
         &input,
         &source,
@@ -1569,10 +1548,10 @@ struct SelectionBounds {
 }
 
 impl SelectionBounds {
-    const fn new(resolved: ResolvedCompactionPolicy, recovery: bool) -> Self {
+    const fn new(resolved: ResolvedCompactionPolicy, cause: CompactionCause) -> Self {
         Self {
             preferred_target: resolved.target_tokens,
-            recovery_target: if recovery {
+            recovery_target: if cause.allows_recovery_target() {
                 resolved.recovery_target_tokens
             } else {
                 None
@@ -1965,7 +1944,7 @@ fn finalize_prepared(
         session_id: input.session_id,
         task_id: input.task_id,
         model: input.model.clone(),
-        trigger: input.trigger,
+        cause: input.cause,
     }))
 }
 
@@ -2791,8 +2770,8 @@ fn build_checkpoint(
         session_id: prepared.session_id.to_string(),
         task_id: prepared.task_id.to_string(),
         timestamp: Timestamp::now(),
-        trigger: prepared.trigger,
-        cause: None,
+        trigger: prepared.cause.trigger(),
+        cause: Some(prepared.cause),
         strategy: Some(trace.strategy),
         strategy_fallback: trace.fallback,
         summary_target_tokens: Some(prepared.summary_tokens),
@@ -3273,9 +3252,7 @@ pub struct ProjectionDiagnostic {
 #[derive(Debug)]
 pub struct SchedulingDecisionDiagnostic {
     pub cause: CompactionCause,
-    pub trigger: CompactionTrigger,
     pub threshold_tokens: Option<u64>,
-    pub recovery: bool,
     pub applicable: bool,
     pub applicability_note: Option<&'static str>,
     pub trigger_reached: bool,
@@ -3321,13 +3298,13 @@ pub fn projection_diagnostic(
         input,
     };
     let resolved = input.policy.validate(input.context_window)?;
-    let base = context.preparation_input(CompactionTrigger::Threshold, None, false);
+    let base = context.preparation_input(CompactionCause::TaskEnd);
     let measure = measure(&base)?;
     let normalized = apply_pins(&base)?;
     let counts = count_exchanges(&normalized, prompt_prefix_len)?;
-    let decisions = diagnostic_lines(resolved)
+    let decisions = diagnostic_causes()
         .into_iter()
-        .map(|line| decision_for_line(&context, input.context_window, line))
+        .map(|cause| decision_for_line(&context, input.context_window, resolved, cause))
         .collect();
     Ok(ProjectionDiagnostic {
         projected_item_count,
@@ -3353,12 +3330,7 @@ struct DiagnosticContext<'a, 'i> {
 }
 
 impl DiagnosticContext<'_, '_> {
-    fn preparation_input(
-        &self,
-        trigger: CompactionTrigger,
-        threshold_tokens: Option<u64>,
-        recovery: bool,
-    ) -> PreparationInput<'_> {
+    fn preparation_input(&self, cause: CompactionCause) -> PreparationInput<'_> {
         PreparationInput {
             source: self.source,
             prompt_prefix_len: self.prompt_prefix_len,
@@ -3385,9 +3357,7 @@ impl DiagnosticContext<'_, '_> {
             session_id: self.input.session_id,
             task_id: self.input.task_id,
             model: self.input.model.clone(),
-            trigger,
-            threshold_tokens,
-            recovery,
+            cause,
             policy: self.input.policy,
         }
     }
@@ -3578,40 +3548,13 @@ fn count_exchanges(
     Ok(counts)
 }
 
-const fn diagnostic_lines(
-    resolved: ResolvedCompactionPolicy,
-) -> [(CompactionCause, CompactionTrigger, Option<u64>, bool); 5] {
+const fn diagnostic_causes() -> [CompactionCause; 5] {
     [
-        (
-            CompactionCause::TaskEnd,
-            CompactionTrigger::Threshold,
-            resolved.soft_tokens,
-            false,
-        ),
-        (
-            CompactionCause::PreRequestRetry,
-            CompactionTrigger::Threshold,
-            resolved.soft_tokens,
-            false,
-        ),
-        (
-            CompactionCause::MidTask,
-            CompactionTrigger::Threshold,
-            resolved.mid_task_tokens,
-            true,
-        ),
-        (
-            CompactionCause::Safety,
-            CompactionTrigger::Threshold,
-            resolved.safety_tokens,
-            true,
-        ),
-        (
-            CompactionCause::Overflow,
-            CompactionTrigger::Overflow,
-            None,
-            true,
-        ),
+        CompactionCause::TaskEnd,
+        CompactionCause::PreRequestRetry,
+        CompactionCause::MidTask,
+        CompactionCause::Safety,
+        CompactionCause::Overflow,
     ]
 }
 
@@ -3639,27 +3582,23 @@ const fn decision_applicability(
 fn decision_for_line(
     context: &DiagnosticContext<'_, '_>,
     context_window: Option<u32>,
-    line: (CompactionCause, CompactionTrigger, Option<u64>, bool),
+    resolved: ResolvedCompactionPolicy,
+    cause: CompactionCause,
 ) -> SchedulingDecisionDiagnostic {
-    let (cause, trigger, threshold_tokens, recovery) = line;
     let (applicable, applicability_note) = decision_applicability(cause, context_window);
-    let input = context.preparation_input(trigger, threshold_tokens, recovery);
+    let threshold_tokens = cause.threshold_tokens(
+        resolved.soft_tokens,
+        resolved.mid_task_tokens,
+        resolved.safety_tokens,
+    );
+    let input = context.preparation_input(cause);
     match prepare(input) {
-        Ok(Preparation { outcome, measure }) => decision_from_preparation(
-            cause,
-            trigger,
-            threshold_tokens,
-            recovery,
-            applicable,
-            applicability_note,
-            outcome,
-            measure,
-        ),
+        Ok(Preparation { outcome, measure }) => {
+            decision_from_preparation(cause, applicable, applicability_note, outcome, measure)
+        },
         Err(error) => SchedulingDecisionDiagnostic {
             cause,
-            trigger,
             threshold_tokens,
-            recovery,
             applicable,
             applicability_note,
             trigger_reached: false,
@@ -3676,15 +3615,8 @@ fn decision_for_line(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one decision carries its scheduling line, applicability, and preparation result"
-)]
 fn decision_from_preparation(
     cause: CompactionCause,
-    trigger: CompactionTrigger,
-    threshold_tokens: Option<u64>,
-    recovery: bool,
     applicable: bool,
     applicability_note: Option<&'static str>,
     outcome: PrepareOutcome,
@@ -3692,9 +3624,7 @@ fn decision_from_preparation(
 ) -> SchedulingDecisionDiagnostic {
     let base = SchedulingDecisionDiagnostic {
         cause,
-        trigger,
-        threshold_tokens,
-        recovery,
+        threshold_tokens: measure.trigger_tokens,
         applicable,
         applicability_note,
         trigger_reached: measure.trigger_reached,

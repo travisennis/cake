@@ -1965,11 +1965,17 @@ impl Agent {
     }
 
     /// Emit the task completion record with success/error and usage stats.
+    ///
+    /// A successful completion clears mid-task retry suppression while
+    /// preserving optional suppression and any pending optional retry.
     pub fn emit_task_complete_record(
         &mut self,
         outcome: TaskOutcome,
         duration_ms: u64,
     ) -> anyhow::Result<()> {
+        if matches!(&outcome, TaskOutcome::Success { .. }) {
+            self.compaction_retry.clear_mid_task_on_completion();
+        }
         let permission_denials = if self.permission_denials.is_empty() {
             None
         } else {

@@ -50,7 +50,8 @@ pub enum CompactionTrigger {
     Overflow,
 }
 
-/// The scheduling point that produced one automatic compaction attempt.
+/// The typed attempt kind and scheduling point that produced one automatic
+/// compaction attempt.
 ///
 /// The trigger says why compaction was considered; the cause says where in
 /// the task lifecycle the scheduler considered it. Historical records written
@@ -80,6 +81,73 @@ impl CompactionCause {
             Self::Safety => "safety",
             Self::Overflow => "overflow",
         }
+    }
+
+    /// The broader trigger recorded in lifecycle and checkpoint records.
+    pub const fn trigger(self) -> CompactionTrigger {
+        if matches!(self, Self::Overflow) {
+            CompactionTrigger::Overflow
+        } else {
+            CompactionTrigger::Threshold
+        }
+    }
+
+    /// The resolved threshold line that gates this attempt kind.
+    pub const fn threshold_tokens(
+        self,
+        soft_tokens: Option<u64>,
+        mid_task_tokens: Option<u64>,
+        safety_tokens: Option<u64>,
+    ) -> Option<u64> {
+        match self {
+            Self::TaskEnd | Self::PreRequestRetry => soft_tokens,
+            Self::MidTask => mid_task_tokens,
+            Self::Safety => safety_tokens,
+            Self::Overflow => None,
+        }
+    }
+
+    /// Whether the projection has reached this attempt kind's trigger.
+    pub const fn trigger_reached(self, before_tokens: u64, threshold_tokens: Option<u64>) -> bool {
+        match self {
+            Self::Overflow => true,
+            Self::TaskEnd | Self::PreRequestRetry | Self::MidTask | Self::Safety => {
+                match threshold_tokens {
+                    Some(threshold) => before_tokens >= threshold,
+                    None => false,
+                }
+            },
+        }
+    }
+
+    /// Whether selection may fall back to the recovery target for this kind.
+    pub const fn allows_recovery_target(self) -> bool {
+        matches!(self, Self::MidTask | Self::Safety | Self::Overflow)
+    }
+
+    /// Whether a non-committed attempt of this kind blocks sending the request.
+    pub const fn failure_blocks_sending(self) -> bool {
+        matches!(self, Self::Safety | Self::Overflow)
+    }
+
+    /// Whether a non-committed attempt of this kind suppresses optional retries.
+    pub const fn suppresses_optional_retry(self) -> bool {
+        matches!(self, Self::TaskEnd | Self::PreRequestRetry)
+    }
+
+    /// Whether a non-committed attempt of this kind suppresses mid-task retries.
+    pub const fn suppresses_mid_task_retry(self) -> bool {
+        matches!(self, Self::TaskEnd | Self::PreRequestRetry | Self::MidTask)
+    }
+
+    /// Whether a failed non-committed attempt arms the next-task optional retry.
+    pub const fn arms_next_task_retry(self) -> bool {
+        matches!(self, Self::TaskEnd)
+    }
+
+    /// Whether a non-committed attempt consumes the next-task optional retry.
+    pub const fn clears_next_task_retry(self) -> bool {
+        matches!(self, Self::PreRequestRetry)
     }
 }
 

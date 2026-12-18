@@ -411,14 +411,17 @@ impl Session {
             return;
         }
         match data.cause {
-            Some(CompactionCause::TaskEnd | CompactionCause::PreRequestRetry) => {
-                *latest_optional = data.estimated_before_tokens;
-                *latest_mid_task = data.estimated_before_tokens;
+            Some(cause) => {
+                if cause.failure_blocks_sending() {
+                    return;
+                }
+                if cause.suppresses_optional_retry() {
+                    *latest_optional = data.estimated_before_tokens;
+                }
+                if cause.suppresses_mid_task_retry() {
+                    *latest_mid_task = data.estimated_before_tokens;
+                }
             },
-            Some(CompactionCause::MidTask) => {
-                *latest_mid_task = data.estimated_before_tokens;
-            },
-            Some(CompactionCause::Safety | CompactionCause::Overflow) => {},
             None => {
                 if self.is_task_end_threshold_end(index, data) {
                     *latest_optional = data.estimated_before_tokens;
@@ -468,9 +471,7 @@ impl Session {
             return false;
         };
         if !matches!(complete.outcome, TaskOutcome::Success { .. })
-            || self.records[complete_index + 1..]
-                .iter()
-                .any(|record| matches!(record, SessionRecord::TaskStart(_)))
+            || self.records_after_completion_reset_pending(complete_index + 1)
         {
             return false;
         }
@@ -487,29 +488,33 @@ impl Session {
             !record.is_undelivered_prompt() && record.to_conversation_item().is_some()
         });
         let tail_start = last_conversation.map_or(0, |index| index.saturating_add(1));
-        for record in task[tail_start..].iter().rev() {
+        Self::task_tail_arms_optional_retry(&task[tail_start..], &complete.task_id)
+    }
+
+    fn task_tail_arms_optional_retry(tail: &[SessionRecord], task_id: &str) -> bool {
+        for record in tail.iter().rev() {
             match record {
                 SessionRecord::Compaction(_) => return false,
                 SessionRecord::CompactionEnd(data)
-                    if data.task_id == complete.task_id
-                        && data.trigger == CompactionTrigger::Threshold =>
+                    if data.task_id == task_id
+                        && data.trigger == CompactionTrigger::Threshold
+                        && data.cause.is_none_or(CompactionCause::arms_next_task_retry) =>
                 {
-                    match data.cause {
-                        Some(CompactionCause::TaskEnd) | None => {
-                            return data.status == CompactionStatus::Failed;
-                        },
-                        Some(
-                            CompactionCause::PreRequestRetry
-                            | CompactionCause::MidTask
-                            | CompactionCause::Safety
-                            | CompactionCause::Overflow,
-                        ) => {},
-                    }
+                    return data.status == CompactionStatus::Failed;
                 },
                 _ => {},
             }
         }
         false
+    }
+
+    fn records_after_completion_reset_pending(&self, start: usize) -> bool {
+        self.records[start..].iter().any(|record| {
+            matches!(
+                record,
+                SessionRecord::TaskStart(_) | SessionRecord::Compaction(_)
+            )
+        })
     }
 
     /// Returns the record index of the latest `compaction` checkpoint.
