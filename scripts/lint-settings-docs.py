@@ -5,9 +5,9 @@
 the TOML-facing structs under `src/config/` are the code authority. This gate
 keeps the two key sets aligned without a build:
 
-- every table header and key assignment in a TOML example under
-  `docs/configuration.md` must resolve to a field of the mapped settings
-  struct;
+- every table header and key assignment, including dotted keys, in a TOML
+  example under `docs/configuration.md` must resolve to a field of the mapped
+  settings struct;
 - prose key references such as `[sandbox].read_only`, `skills.path`,
   `[tools.bash.judge] model`, and `[profiles.<name>.skills]` must resolve the
   same way;
@@ -100,7 +100,7 @@ TOML_BLOCK = re.compile(r"^```toml[ \t]*\n(.*?)^```[ \t]*$", re.M | re.S)
 FENCED_BLOCK = re.compile(r"^```[^\n]*\n.*?^```[ \t]*$", re.M | re.S)
 INLINE_CODE = re.compile(r"`([^`\n]+)`")
 IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-TOML_KEY = re.compile(r"^(?:([A-Za-z_][A-Za-z0-9_-]*)|'([^']*)'|\"([^\"]*)\")\s*=")
+TOML_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
 
 INVALID = ("invalid", None)
 ANY = (None, None)
@@ -287,6 +287,54 @@ def split_toml_path(title: str) -> list[str]:
     return segments
 
 
+def parse_toml_key_path(line: str) -> list[str] | None:
+    """Parse the dotted key path on the left of a TOML assignment."""
+    segments: list[str] = []
+    index = 0
+    length = len(line)
+    while True:
+        while index < length and line[index] in " \t":
+            index += 1
+        if index >= length:
+            return None
+        if line[index] in "\"'":
+            quote = line[index]
+            index += 1
+            chars: list[str] = []
+            while index < length:
+                char = line[index]
+                if quote == '"' and char == "\\":
+                    if index + 1 >= length:
+                        return None
+                    chars.append(line[index + 1])
+                    index += 2
+                    continue
+                if char == quote:
+                    break
+                chars.append(char)
+                index += 1
+            if index >= length:
+                return None
+            segments.append("".join(chars))
+            index += 1
+        else:
+            match = TOML_BARE_KEY.match(line, index)
+            if match is None:
+                return None
+            segments.append(match.group(0))
+            index = match.end()
+        while index < length and line[index] in " \t":
+            index += 1
+        if index >= length:
+            return None
+        if line[index] == ".":
+            index += 1
+            continue
+        if line[index] == "=":
+            return segments
+        return None
+
+
 def prose_segments(span: str, root_fields: list[str]) -> tuple[list[str], str | None, bool] | None:
     """Parse a prose key reference into path segments and a trailing key.
 
@@ -446,6 +494,61 @@ class Checker:
             return INVALID, visited
         return ("struct", current), visited
 
+    def resolve_assignment(
+        self,
+        current: tuple[str | None, str | None],
+        segments: list[str],
+        location: str,
+    ) -> list[str]:
+        """Resolve a key assignment relative to the current table context."""
+        kind, target = current
+        if not segments or kind in (None, "invalid") or target is None:
+            return []
+        if kind == "map":
+            if len(segments) == 1:
+                return []
+            segments = segments[1:]
+        elif kind != "struct":
+            return []
+        struct = target
+        visited: list[str] = []
+        index = 0
+        while index < len(segments):
+            segment = segments[index]
+            if segment not in self.schema.fields[struct]:
+                self.findings.append(
+                    f"{location}: unknown settings key '{segment}' "
+                    f"(not a field of {struct})"
+                )
+                return visited
+            visited.append(segment)
+            if index == len(segments) - 1:
+                return visited
+            child_kind, child = self.schema.children.get(
+                (struct, segment), ("scalar", None)
+            )
+            if child_kind == "scalar":
+                self.findings.append(
+                    f"{location}: '{segment}' is not a table; cannot nest "
+                    f"'{segments[index + 1]}'"
+                )
+                return visited
+            if child_kind == "any":
+                return visited
+            if child_kind == "map":
+                index += 2
+                if index == len(segments):
+                    return visited
+                struct = child
+                continue
+            if child_kind in ("struct", "list"):
+                struct = child
+                index += 1
+                continue
+            self.findings.append(f"{location}: unsupported schema kind {child_kind!r}")
+            return visited
+        return visited
+
     def check_toml_blocks(self, text: str) -> int:
         blocks = 0
         for match in TOML_BLOCK.finditer(text):
@@ -483,24 +586,11 @@ class Checker:
                 )
                 self.mentioned.update(visited)
                 continue
-            match = TOML_KEY.match(line)
-            if match is None:
+            segments = parse_toml_key_path(line)
+            if segments is None:
                 continue
-            key = match.group(1) or match.group(2) or match.group(3)
-            kind, target = current
-            if kind is None:
-                continue
-            if kind == "invalid" or target is None:
-                continue
-            if kind == "map":
-                continue
-            if key not in self.schema.fields[target]:
-                self.findings.append(
-                    f"{location}: unknown settings key '{key}' "
-                    f"(not a field of {target})"
-                )
-                continue
-            self.mentioned.add(key)
+            visited = self.resolve_assignment(current, segments, location)
+            self.mentioned.update(visited)
 
     def check_prose(self, text: str) -> None:
         masked = list(text)
