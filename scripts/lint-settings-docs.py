@@ -41,6 +41,7 @@ STRUCT_SOURCES = {
     "GateSettings": "src/config/gates.rs",
     "ImagesSettingsOverlay": "src/config/settings.rs",
     "LimitsSettingsOverlay": "src/config/settings.rs",
+    "ModelConfig": "src/config/model.rs",
     "ModelDefinition": "src/config/settings.rs",
     "ProfileBashSettings": "src/config/settings.rs",
     "ProfileJudgeSettings": "src/config/settings.rs",
@@ -63,6 +64,7 @@ CHILDREN = {
     ("BashJudgeSettings", "typesafe"): ("struct", "TypeSafeSettingsOverlay"),
     ("BashToolSettings", "judge"): ("struct", "BashJudgeSettings"),
     ("GateSettings", "config"): ("any", None),
+    ("ModelConfig", "provider_headers"): ("struct", "ProviderHeaders"),
     ("ModelDefinition", "provider_headers"): ("struct", "ProviderHeaders"),
     ("ProfileBashSettings", "judge"): ("struct", "ProfileJudgeSettings"),
     ("ProfileJudgeSettings", "typesafe"): ("struct", "TypeSafeSettingsOverlay"),
@@ -407,30 +409,35 @@ class Checker:
                     return ("struct", current), visited
                 continue
             if kind == "list":
-                if array_header and last:
+                if last:
+                    if not array_header:
+                        self.findings.append(
+                            f"{location}: '{segment}' is an array of tables; "
+                            f"use [[{segment}]]"
+                        )
+                        return INVALID, visited
                     return ("struct", target), visited
-                if not array_header and last:
-                    self.findings.append(
-                        f"{location}: '{segment}' is an array of tables; "
-                        f"use [[{segment}]]"
-                    )
-                    return INVALID, visited
-                self.findings.append(
-                    f"{location}: '{segment}' is an array of tables; "
-                    f"use [[{segment}]]"
-                )
-                return INVALID, visited
+                current = target
+                index += 1
+                continue
             if kind == "map":
                 if last:
                     if array_header:
                         self.findings.append(
-                            f"{location}: '{segment}' is not an array of tables"
+                            f"{location}: '{segment}' is a map of tables, "
+                            f"not an array of tables"
                         )
                         return INVALID, visited
                     return ("map", target), visited
                 index += 2
                 current = target
                 if index == len(segments):
+                    if array_header:
+                        self.findings.append(
+                            f"{location}: '{segment}' is a map of tables, "
+                            f"not an array of tables"
+                        )
+                        return INVALID, visited
                     return ("struct", current), visited
                 continue
             if kind == "any":
