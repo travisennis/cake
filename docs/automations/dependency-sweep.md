@@ -128,7 +128,7 @@ A failed scheduled job follows the tracked issue path in [#236](https://github.c
 For a report-only change, run:
 
 ```
-just dependency-sweep-check
+just dependency-sweep
 ```
 
 After saving the official channel, verify the live demonstration:
