@@ -48,8 +48,10 @@ use crate::types::compaction::{
     ESTIMATE_MARGIN_NUMERATOR, EffectiveCompactionStrategy, EstimateBasis, EstimatedInput,
     HISTORICAL_SUMMARY_MARKER, MAX_CHECKPOINT_RECORD_BYTES, MessageOrigin, ModelIdentity,
     PinReason, RetainedConversationRecord, RetainedRecord, SkillRead, SummaryFailureClass,
-    SummaryUsage, estimate_item_tokens, estimate_items_tokens, estimate_text_tokens,
-    historical_summary_record, project_context, prompt_context_prefix_len,
+    SummaryUsage, estimate_item_tokens, estimate_item_tokens_without_margin, estimate_items_tokens,
+    estimate_items_tokens_without_margin, estimate_text_tokens,
+    estimate_text_tokens_without_margin, historical_summary_record, project_context,
+    prompt_context_prefix_len,
 };
 use crate::types::session::{FunctionCallData, FunctionCallOutputData, MessageData, ReasoningData};
 use crate::types::{ConversationItem, ImagePart, ReportedUsage, Role, Usage, UsagePresence};
@@ -331,6 +333,9 @@ pub struct PreparedCompaction {
     /// Retired whole exchanges, oldest first, for the summary caller.
     pub retired_exchanges: Vec<Vec<RetainedRecord>>,
     pub estimated_input: EstimatedInput,
+    /// Post-checkpoint prompt prefix, retained projection, and fixed request
+    /// surface tokens without the planning safety margin.
+    pub reported_after_base_tokens: u64,
     pub summary_tokens: u64,
     pub context_window: Option<u32>,
     pub session_id: Uuid,
@@ -526,18 +531,35 @@ pub trait SummaryCaller {
 
 /// Measure the fixed request surface (tool schemas and native output schema).
 pub(super) fn fixed_request_tokens(fixed: &FixedRequest<'_>) -> u64 {
-    let tools = fixed
-        .tool_schemas
-        .iter()
-        .map(|tool| serde_json::to_string(tool).unwrap_or_default())
-        .fold(0_u64, |total, json| {
-            total.saturating_add(estimate_text_tokens(&json))
-        });
-    let schema = fixed.output_schema.map_or(0, |schema| {
+    fixed_request_token_parts(fixed).planning
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct FixedRequestTokens {
+    planning: u64,
+    reported: u64,
+}
+
+impl FixedRequestTokens {
+    fn add_text(&mut self, text: &str) {
+        self.planning = self.planning.saturating_add(estimate_text_tokens(text));
+        self.reported = self
+            .reported
+            .saturating_add(estimate_text_tokens_without_margin(text));
+    }
+}
+
+fn fixed_request_token_parts(fixed: &FixedRequest<'_>) -> FixedRequestTokens {
+    let mut tokens = FixedRequestTokens::default();
+    for tool in fixed.tool_schemas {
+        let json = serde_json::to_string(tool).unwrap_or_default();
+        tokens.add_text(&json);
+    }
+    if let Some(schema) = fixed.output_schema {
         let json = serde_json::to_string(schema).unwrap_or_default();
-        estimate_text_tokens(&json)
-    });
-    tools.saturating_add(schema)
+        tokens.add_text(&json);
+    }
+    tokens
 }
 
 /// Build the provider-neutral view of the source for estimation.
@@ -609,9 +631,9 @@ const fn record_image_count(record: &RetainedRecord) -> usize {
     }
 }
 
-/// Estimate the post-checkpoint request: fresh prompts, summary allowance,
-/// retained tail, and fixed request surface.
-fn estimate_after(
+/// Estimate the planned post-checkpoint request: fresh prompts, summary
+/// allowance, retained tail, and fixed request surface.
+fn estimate_planned_after(
     prefix: &[ConversationItem],
     retained_items: &[ConversationItem],
     summary_tokens: u64,
@@ -624,6 +646,31 @@ fn estimate_after(
         .saturating_add(summary_tokens)
         .saturating_add(retained_tokens)
         .saturating_add(fixed_tokens)
+}
+
+/// Estimate the non-summary part of the reported post-compaction request from
+/// the planned prompt prefix, retained projection, and fixed request surface.
+fn reported_after_base_tokens(
+    prefix: &[ConversationItem],
+    retained_items: &[ConversationItem],
+    fixed: FixedRequestTokens,
+) -> u64 {
+    estimate_items_tokens_without_margin(prefix)
+        .saturating_add(estimate_items_tokens_without_margin(retained_items))
+        .saturating_add(fixed.reported)
+}
+
+/// Estimate the reported post-checkpoint request from the final visible summary.
+fn estimate_reported_after(base_tokens: u64, summary: &str) -> u64 {
+    let summary_item = ConversationItem::Message {
+        role: Role::User,
+        content: format!("{HISTORICAL_SUMMARY_MARKER}\n\n{summary}"),
+        id: None,
+        status: None,
+        timestamp: None,
+        images: Vec::new(),
+    };
+    base_tokens.saturating_add(estimate_item_tokens_without_margin(&summary_item))
 }
 
 /// The synthetic record the projector puts immediately after the prompt.
@@ -1318,7 +1365,7 @@ pub fn prepare(input: PreparationInput<'_>) -> anyhow::Result<Preparation> {
         });
     }
 
-    let fixed_tokens = fixed_request_tokens(&input.fixed);
+    let fixed_tokens = fixed_request_token_parts(&input.fixed);
     let minimum_reduction = measure
         .before_tokens
         .saturating_add(MIN_REDUCTION_DIVISOR - 1)
@@ -1367,12 +1414,14 @@ fn outcome_from_selection(
         Selection::Fits {
             retired_ranges,
             after_tokens,
+            reported_after_base_tokens,
         } => finalize_prepared(
             input,
             source,
             &retired_ranges,
             before_tokens,
             after_tokens,
+            reported_after_base_tokens,
             basis,
             bounds,
         ),
@@ -1617,14 +1666,16 @@ enum Selection {
     Fits {
         retired_ranges: Vec<Range<usize>>,
         after_tokens: u64,
+        reported_after_base_tokens: u64,
     },
     PinnedNoFit(String),
     None,
 }
 
 struct EvaluatedCandidate {
-    after_tokens: u64,
-    retained_tokens: u64,
+    after: u64,
+    retained: u64,
+    reported_base: u64,
 }
 
 enum CandidateEvaluation {
@@ -1647,7 +1698,7 @@ fn evaluate_candidate(
     before_tokens: u64,
     minimum_reduction: u64,
     bounds: SelectionBounds,
-    fixed_tokens: u64,
+    fixed_tokens: FixedRequestTokens,
 ) -> anyhow::Result<CandidateEvaluation> {
     let retained_indices =
         retained_source_indices(source.len(), input.prompt_prefix_len, retired_ranges);
@@ -1666,11 +1717,11 @@ fn evaluate_candidate(
     if let Some(reason) = planned.pinned_omission {
         return Ok(CandidateEvaluation::PinnedOmission(reason));
     }
-    let after_tokens = estimate_after(
+    let after_tokens = estimate_planned_after(
         &planned.prefix_items,
         &planned.retained_items,
         bounds.summary_tokens,
-        fixed_tokens,
+        fixed_tokens.planning,
     );
     let retained_tokens = estimate_items_tokens(&planned.retained_items)
         .saturating_add(source_metadata_tokens(&retained));
@@ -1692,8 +1743,13 @@ fn evaluate_candidate(
         return Ok(CandidateEvaluation::Rejected);
     }
     Ok(CandidateEvaluation::Evaluated(EvaluatedCandidate {
-        after_tokens,
-        retained_tokens,
+        after: after_tokens,
+        retained: retained_tokens,
+        reported_base: reported_after_base_tokens(
+            &planned.prefix_items,
+            &planned.retained_items,
+            fixed_tokens,
+        ),
     }))
 }
 
@@ -1768,14 +1824,15 @@ impl SourceTokenCosts {
         before_tokens: u64,
         minimum_reduction: u64,
         bounds: SelectionBounds,
-        fixed_tokens: u64,
+        fixed_tokens: FixedRequestTokens,
         eligible_seen: usize,
         eligible_total: usize,
     ) -> bool {
         if !self.can_estimate_without_image_plan() {
             return false;
         }
-        let after_tokens = self.after_tokens_without_images(bounds.summary_tokens, fixed_tokens);
+        let after_tokens =
+            self.after_tokens_without_images(bounds.summary_tokens, fixed_tokens.planning);
         !bounds.meets_bounds(before_tokens, after_tokens, minimum_reduction)
             || !bounds.selection_ready(self.retained_item_tokens, eligible_seen, eligible_total)
     }
@@ -1793,7 +1850,7 @@ fn select_exchanges(
     before_tokens: u64,
     minimum_reduction: u64,
     bounds: SelectionBounds,
-    fixed_tokens: u64,
+    fixed_tokens: FixedRequestTokens,
 ) -> anyhow::Result<Selection> {
     let first_target = bounds.preferred_target.or(bounds.recovery_target);
     let first = select_with_target(
@@ -1837,7 +1894,7 @@ fn select_with_target(
     before_tokens: u64,
     minimum_reduction: u64,
     bounds: SelectionBounds,
-    fixed_tokens: u64,
+    fixed_tokens: FixedRequestTokens,
 ) -> anyhow::Result<Selection> {
     let pinned_source = pinned_source_records(source, body_exchanges);
     let eligible_total = body_exchanges
@@ -1880,11 +1937,11 @@ fn select_with_target(
         )? {
             CandidateEvaluation::Evaluated(candidate) => {
                 pinned_failure = None;
-                if bounds.selection_ready(candidate.retained_tokens, eligible_seen, eligible_total)
-                {
+                if bounds.selection_ready(candidate.retained, eligible_seen, eligible_total) {
                     return Ok(Selection::Fits {
                         retired_ranges,
-                        after_tokens: candidate.after_tokens,
+                        after_tokens: candidate.after,
+                        reported_after_base_tokens: candidate.reported_base,
                     });
                 }
             },
@@ -1922,12 +1979,17 @@ fn no_fit_outcome(
     PrepareOutcome::NoFit { reason }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "finishing a selected candidate threads the same source, bounds, and request surface as selection"
+)]
 fn finalize_prepared(
     input: &PreparationInput<'_>,
     source: &[RetainedRecord],
     retired_ranges: &[Range<usize>],
     before_tokens: u64,
     after_tokens: u64,
+    reported_after_base_tokens: u64,
     basis: EstimateBasis,
     bounds: SelectionBounds,
 ) -> PrepareOutcome {
@@ -1950,6 +2012,7 @@ fn finalize_prepared(
             after_tokens,
             basis,
         },
+        reported_after_base_tokens,
         summary_tokens: bounds.summary_tokens,
         context_window: input.context_window,
         session_id: input.session_id,
@@ -2872,6 +2935,11 @@ fn build_checkpoint(
             "summary is empty",
         ));
     }
+    let estimated_summary_tokens = estimate_text_tokens(&summary);
+    let estimated_input = EstimatedInput {
+        after_tokens: estimate_reported_after(prepared.reported_after_base_tokens, &summary),
+        ..prepared.estimated_input
+    };
     let checkpoint = CompactionData {
         checkpoint_version: crate::types::compaction::CHECKPOINT_VERSION,
         checkpoint_id: prepared.checkpoint_id.clone(),
@@ -2883,12 +2951,12 @@ fn build_checkpoint(
         strategy: Some(trace.strategy),
         strategy_fallback: trace.fallback,
         summary_target_tokens: Some(prepared.summary_tokens),
-        estimated_summary_tokens: Some(estimate_text_tokens(&summary)),
+        estimated_summary_tokens: Some(estimated_summary_tokens),
         summary,
         retained: prepared.retained,
         model: prepared.model,
         summary_instruction_version: SUMMARY_INSTRUCTION_VERSION,
-        estimated_input: prepared.estimated_input,
+        estimated_input,
         summary_usage: usage,
         summary_time_ms: Some(summary_time_ms),
     };

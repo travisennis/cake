@@ -1081,12 +1081,14 @@ pub fn estimate_text_tokens(text: &str) -> u64 {
     with_estimate_margin(raw_text_tokens(text, classify_text(text)))
 }
 
-/// Estimate the token cost of one conversation item.
-///
-/// Inline image bytes are replaced by a flat per-image cost; encrypted
-/// reasoning and opaque replay bytes use the opaque ratio.
-pub fn estimate_item_tokens(item: &ConversationItem) -> u64 {
-    let content = match item {
+/// Estimate the token cost of text from its content class without the planning
+/// safety margin.
+pub fn estimate_text_tokens_without_margin(text: &str) -> u64 {
+    raw_text_tokens(text, classify_text(text))
+}
+
+fn item_content_tokens(item: &ConversationItem) -> u64 {
+    match item {
         ConversationItem::Message {
             content, images, ..
         } => raw_text_tokens(content, classify_text(content))
@@ -1123,14 +1125,35 @@ pub fn estimate_item_tokens(item: &ConversationItem) -> u64 {
                 .saturating_add(content_tokens)
                 .saturating_add(encrypted_tokens)
         },
-    };
-    with_estimate_margin(content.saturating_add(ITEM_STRUCTURE_TOKENS))
+    }
+}
+
+/// Estimate the token cost of one conversation item.
+///
+/// Inline image bytes are replaced by a flat per-image cost; encrypted
+/// reasoning and opaque replay bytes use the opaque ratio.
+pub fn estimate_item_tokens(item: &ConversationItem) -> u64 {
+    with_estimate_margin(item_content_tokens(item).saturating_add(ITEM_STRUCTURE_TOKENS))
+}
+
+/// Estimate the token cost of one conversation item without the planning
+/// safety margin.
+pub fn estimate_item_tokens_without_margin(item: &ConversationItem) -> u64 {
+    item_content_tokens(item).saturating_add(ITEM_STRUCTURE_TOKENS)
 }
 
 /// Estimate the token cost of a list of conversation items.
 pub fn estimate_items_tokens(items: &[ConversationItem]) -> u64 {
     items.iter().fold(0_u64, |total, item| {
         total.saturating_add(estimate_item_tokens(item))
+    })
+}
+
+/// Estimate the token cost of a list of conversation items without the
+/// planning safety margin.
+pub fn estimate_items_tokens_without_margin(items: &[ConversationItem]) -> u64 {
+    items.iter().fold(0_u64, |total, item| {
+        total.saturating_add(estimate_item_tokens_without_margin(item))
     })
 }
 

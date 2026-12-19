@@ -992,6 +992,7 @@ impl Agent {
         if let Err(error) = checkpoint.validate_structure() {
             return self.validation_failure_outcome(&started, cause, &error);
         }
+        started.metadata.after_tokens = Some(checkpoint.estimated_input.after_tokens);
         started.metadata.estimated_summary_tokens = checkpoint.estimated_summary_tokens;
 
         let (recorded, stream_result) = self
