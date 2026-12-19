@@ -82,6 +82,9 @@ pub const DEFAULT_SUMMARY_TIMEOUT: Duration =
 /// Hard upper bound on the summary generation cap.
 pub const MAX_SUMMARY_OUTPUT_TOKENS: u32 = 16_384;
 
+/// Context-window headroom reserved alongside the summary output allowance.
+const SUMMARY_CONTEXT_MARGIN_TOKENS: u64 = 1024;
+
 /// One extra over-budget corrective request per compaction operation.
 pub const MAX_OVER_BUDGET_CORRECTIONS: u32 = 1;
 
@@ -485,6 +488,14 @@ impl SummaryFailure {
 pub trait SummaryCaller {
     /// The configured output maximum, if any.
     fn configured_output_max(&self) -> Option<u32>;
+
+    /// The resolved summary model's configured context window, if any.
+    ///
+    /// When present, transcript packing bounds each request against this
+    /// window instead of the conversation model's window.
+    fn configured_context_window(&self) -> Option<u32> {
+        None
+    }
 
     /// The configured reasoning-token allowance, if any.
     fn configured_reasoning_max(&self) -> Option<u32> {
@@ -2247,15 +2258,40 @@ struct PromptLimits {
 }
 
 impl PromptLimits {
-    fn from_prepared(prepared: &PreparedCompaction) -> Self {
-        let tokens = prepared
-            .context_window
-            .map(|window| u64::from(window).saturating_mul(7) / 10)
-            .filter(|limit| *limit > 0);
-        Self {
+    fn from_caller<C: SummaryCaller>(
+        prepared: &PreparedCompaction,
+        caller: &C,
+        generation_cap: u32,
+    ) -> Result<Self, SummaryFailure> {
+        let configured_window = caller.configured_context_window();
+        let tokens = match configured_window.or(prepared.context_window) {
+            Some(window) => {
+                let reserve =
+                    u64::from(generation_cap).saturating_add(SUMMARY_CONTEXT_MARGIN_TOKENS);
+                let budget = u64::from(window).saturating_sub(reserve);
+                if budget == 0 {
+                    let scope = if configured_window.is_some() {
+                        "resolved summarizer"
+                    } else {
+                        "conversation"
+                    };
+                    return Err(SummaryFailure::new(
+                        SummaryFailureClass::LimitExceeded,
+                        format!(
+                            "the {scope} context window ({window} tokens) cannot fit the \
+                             {generation_cap}-token summary output allowance and the \
+                             {SUMMARY_CONTEXT_MARGIN_TOKENS}-token context margin"
+                        ),
+                    ));
+                }
+                Some(budget)
+            },
+            None => None,
+        };
+        Ok(Self {
             bytes: MAX_SUMMARY_PROMPT_BYTES,
             tokens,
-        }
+        })
     }
 
     fn allows(self, prompt: &[ConversationItem]) -> bool {
@@ -2264,6 +2300,13 @@ impl PromptLimits {
         }
         self.tokens
             .is_none_or(|limit| estimate_items_tokens(prompt) <= limit)
+    }
+
+    fn description(self) -> String {
+        self.tokens.map_or_else(
+            || format!("{} bytes", self.bytes),
+            |tokens| format!("{} bytes and {tokens} estimated tokens", self.bytes),
+        )
     }
 }
 
@@ -2277,48 +2320,97 @@ fn prompt_content_bytes(prompt: &[ConversationItem]) -> usize {
         .sum()
 }
 
-/// Pack retired exchanges into at most [`MAX_SUMMARY_REQUESTS`] batches.
-fn pack_batches(
-    prepared: &PreparedCompaction,
+/// Whether the transcript prompt fits with its worst-case corrective retry.
+fn summary_prompt_fits(
     limits: PromptLimits,
+    batch: &str,
+    candidate: Option<&str>,
     guidance: &SummaryOutputGuidance,
-) -> anyhow::Result<Vec<String>> {
-    let worst_over_budget = guidance.over_budget_correction(u64::MAX);
-    let instruction_and_overhead = [
-        summary_prompt("", None, guidance, Some(SUMMARY_CORRECTION)),
-        summary_prompt("", None, guidance, Some(&worst_over_budget)),
-    ]
-    .into_iter()
-    .map(|prompt| prompt_content_bytes(&prompt))
-    .max()
-    .unwrap_or(0);
+    worst_over_budget: &str,
+) -> bool {
+    [None, Some(SUMMARY_CORRECTION), Some(worst_over_budget)]
+        .into_iter()
+        .all(|correction| limits.allows(&summary_prompt(batch, candidate, guidance, correction)))
+}
 
-    let mut batches = Vec::new();
-    let mut current = String::new();
+/// Pack retired exchanges into at most [`MAX_SUMMARY_REQUESTS`] batches,
+/// repacking the remainder against the actual prior summary after each response.
+struct TranscriptPacker<'a> {
+    prepared: &'a PreparedCompaction,
+    limits: PromptLimits,
+    guidance: &'a SummaryOutputGuidance,
+    worst_over_budget: String,
+    next_exchange: usize,
+}
 
-    for exchange in &prepared.retired_exchanges {
-        if !current.is_empty() {
-            let remaining = limits
-                .bytes
-                .saturating_sub(instruction_and_overhead.saturating_add(current.len()));
-            let formatted = format_exchange(exchange, remaining.max(4096));
-            let candidate = format!("{current}\n\n{formatted}");
-            if limits.allows(&summary_prompt(&candidate, None, guidance, None)) {
-                current = candidate;
-                continue;
-            }
-            batches.push(std::mem::take(&mut current));
+impl<'a> TranscriptPacker<'a> {
+    fn new(
+        prepared: &'a PreparedCompaction,
+        limits: PromptLimits,
+        guidance: &'a SummaryOutputGuidance,
+    ) -> Self {
+        Self {
+            prepared,
+            limits,
+            guidance,
+            worst_over_budget: guidance.over_budget_correction(u64::MAX),
+            next_exchange: 0,
         }
+    }
 
-        let mut budget = limits
-            .bytes
-            .saturating_sub(instruction_and_overhead)
-            .max(4096);
-        loop {
-            let formatted = format_exchange(exchange, budget);
-            if limits.allows(&summary_prompt(&formatted, None, guidance, None)) {
-                current = formatted;
+    const fn has_remaining(&self) -> bool {
+        self.next_exchange < self.prepared.retired_exchanges.len()
+    }
+
+    fn next_batch(&mut self, candidate: Option<&str>) -> anyhow::Result<String> {
+        anyhow::ensure!(
+            self.has_remaining(),
+            "prepared compaction has no retired content to summarize"
+        );
+        let overhead = self.empty_prompt_bytes(candidate);
+        anyhow::ensure!(
+            self.fits(candidate, ""),
+            "the summary prompt cannot fit the resolved summarizer limits with the prior summary and corrective overhead"
+        );
+        let mut current = self.take_first_exchange(candidate, overhead)?;
+        while self.next_exchange < self.prepared.retired_exchanges.len() {
+            let Some(combined) = self.append_exchange(
+                candidate,
+                overhead,
+                &current,
+                &self.prepared.retired_exchanges[self.next_exchange],
+            ) else {
                 break;
+            };
+            current = combined;
+            self.next_exchange += 1;
+        }
+        Ok(current)
+    }
+
+    fn empty_prompt_bytes(&self, candidate: Option<&str>) -> usize {
+        [
+            summary_prompt("", candidate, self.guidance, Some(SUMMARY_CORRECTION)),
+            summary_prompt("", candidate, self.guidance, Some(&self.worst_over_budget)),
+        ]
+        .into_iter()
+        .map(|prompt| prompt_content_bytes(&prompt))
+        .max()
+        .unwrap_or(0)
+    }
+
+    fn take_first_exchange(
+        &mut self,
+        candidate: Option<&str>,
+        overhead: usize,
+    ) -> anyhow::Result<String> {
+        let index = self.next_exchange;
+        let mut budget = self.limits.bytes.saturating_sub(overhead).max(4096);
+        loop {
+            let formatted = format_exchange(&self.prepared.retired_exchanges[index], budget);
+            if self.fits(candidate, &formatted) {
+                self.next_exchange += 1;
+                return Ok(formatted);
             }
             anyhow::ensure!(
                 budget > 512,
@@ -2326,24 +2418,33 @@ fn pack_batches(
             );
             budget = budget.saturating_mul(3) / 4;
         }
+    }
 
-        anyhow::ensure!(
-            batches.len() < MAX_SUMMARY_REQUESTS as usize,
-            "summary requires more than {MAX_SUMMARY_REQUESTS} logical requests"
-        );
+    fn append_exchange(
+        &self,
+        candidate: Option<&str>,
+        overhead: usize,
+        current: &str,
+        exchange: &[RetainedRecord],
+    ) -> Option<String> {
+        let remaining = self
+            .limits
+            .bytes
+            .saturating_sub(overhead.saturating_add(current.len()));
+        let formatted = format_exchange(exchange, remaining.max(4096));
+        let combined = format!("{current}\n\n{formatted}");
+        self.fits(candidate, &combined).then_some(combined)
     }
-    if !current.is_empty() {
-        batches.push(current);
+
+    fn fits(&self, candidate: Option<&str>, batch: &str) -> bool {
+        summary_prompt_fits(
+            self.limits,
+            batch,
+            candidate,
+            self.guidance,
+            &self.worst_over_budget,
+        )
     }
-    anyhow::ensure!(
-        !batches.is_empty(),
-        "prepared compaction has no retired content to summarize"
-    );
-    anyhow::ensure!(
-        batches.len() <= MAX_SUMMARY_REQUESTS as usize,
-        "summary requires more than {MAX_SUMMARY_REQUESTS} logical requests"
-    );
-    Ok(batches)
 }
 
 /// Tool-call markers that must not appear in model-authored summary prose.
@@ -2605,13 +2706,11 @@ pub async fn summarize<C: SummaryCaller>(
         .map_err(|error| SummaryFailure::new(SummaryFailureClass::Unsupported, error))?;
 
     let started = Instant::now();
-    let limits = PromptLimits::from_prepared(&prepared);
     let (summary, usage) = summarize_with_strategy(
         &prepared,
         strategy,
         caller,
         generation_cap,
-        limits,
         started,
         budget,
         trace,
@@ -2626,16 +2725,11 @@ pub async fn summarize<C: SummaryCaller>(
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one summary stage threads its prepared input, strategy, limits, budget, and trace"
-)]
 async fn summarize_with_strategy<C: SummaryCaller>(
     prepared: &PreparedCompaction,
     strategy: SummaryStrategy,
     caller: &mut C,
     generation_cap: u32,
-    limits: PromptLimits,
     started: Instant,
     budget: SummaryBudget,
     trace: &mut SummaryStrategyTrace,
@@ -2643,15 +2737,14 @@ async fn summarize_with_strategy<C: SummaryCaller>(
     match strategy {
         SummaryStrategy::Transcript => {
             trace.strategy = EffectiveCompactionStrategy::Transcript;
+            let limits = PromptLimits::from_caller(prepared, caller, generation_cap)?;
             summarize_transcript(prepared, caller, generation_cap, limits, started, budget).await
         },
         SummaryStrategy::Continuation {
             fallback_to_transcript,
         } => {
             trace.strategy = EffectiveCompactionStrategy::Continuation;
-            match summarize_continuation(prepared, caller, generation_cap, limits, started, budget)
-                .await
-            {
+            match summarize_continuation(prepared, caller, generation_cap, started, budget).await {
                 Ok(result) => Ok(result),
                 Err(error)
                     if fallback_to_transcript
@@ -2659,6 +2752,7 @@ async fn summarize_with_strategy<C: SummaryCaller>(
                 {
                     trace.strategy = EffectiveCompactionStrategy::Transcript;
                     trace.fallback = true;
+                    let limits = PromptLimits::from_caller(prepared, caller, generation_cap)?;
                     summarize_transcript(prepared, caller, generation_cap, limits, started, budget)
                         .await
                 },
@@ -2677,13 +2771,30 @@ async fn summarize_transcript<C: SummaryCaller>(
     budget: SummaryBudget,
 ) -> Result<(String, Option<SummaryUsage>), SummaryFailure> {
     let guidance = SummaryOutputGuidance::new(prepared, generation_cap, caller);
-    let batches = pack_batches(prepared, limits, &guidance)
-        .map_err(|error| SummaryFailure::new(SummaryFailureClass::LimitExceeded, error))?;
-    let mut run = SummaryRun::new(caller, prepared, limits, generation_cap, started, budget);
+    let mut packer = TranscriptPacker::new(prepared, limits, &guidance);
+    if !packer.has_remaining() {
+        return Err(SummaryFailure::new(
+            SummaryFailureClass::LimitExceeded,
+            "prepared compaction has no retired content to summarize",
+        ));
+    }
+    let mut run = SummaryRun::new(caller, prepared, generation_cap, started, budget);
     let mut candidate: Option<String> = None;
-    for (index, batch) in batches.iter().enumerate() {
-        let step = u32::try_from(index).unwrap_or(u32::MAX).saturating_add(1);
-        let next = run.batch(step, batch, candidate.as_deref()).await?;
+    let mut step = 0_u32;
+    while packer.has_remaining() {
+        if step >= MAX_SUMMARY_REQUESTS {
+            return Err(SummaryFailure::new(
+                SummaryFailureClass::LimitExceeded,
+                format!("summary requires more than {MAX_SUMMARY_REQUESTS} logical requests"),
+            ));
+        }
+        step = step.saturating_add(1);
+        let batch = packer
+            .next_batch(candidate.as_deref())
+            .map_err(|error| SummaryFailure::new(SummaryFailureClass::LimitExceeded, error))?;
+        let next = run
+            .batch(step, &batch, candidate.as_deref(), limits)
+            .await?;
         candidate = Some(next);
     }
     Ok((candidate.unwrap_or_default(), run.usage))
@@ -2693,7 +2804,6 @@ async fn summarize_continuation<C: SummaryCaller>(
     prepared: &PreparedCompaction,
     caller: &mut C,
     generation_cap: u32,
-    limits: PromptLimits,
     started: Instant,
     budget: SummaryBudget,
 ) -> Result<(String, Option<SummaryUsage>), SummaryFailure> {
@@ -2705,7 +2815,7 @@ async fn summarize_continuation<C: SummaryCaller>(
     ensure_continuation_fits(prepared, &initial, generation_cap)?;
     ensure_continuation_fits(prepared, &corrected_tool, generation_cap)?;
     ensure_continuation_fits(prepared, &corrected_over_budget, generation_cap)?;
-    let mut run = SummaryRun::new(caller, prepared, limits, generation_cap, started, budget);
+    let mut run = SummaryRun::new(caller, prepared, generation_cap, started, budget);
     let text = match run.continuation_text(1, &initial).await {
         Ok(text) => text,
         Err(error) => {
@@ -2718,8 +2828,6 @@ async fn summarize_continuation<C: SummaryCaller>(
     };
     Ok((text, run.usage))
 }
-
-const CONTINUATION_OUTPUT_MARGIN_TOKENS: u64 = 1024;
 
 fn ensure_continuation_fits(
     prepared: &PreparedCompaction,
@@ -2738,7 +2846,7 @@ fn ensure_continuation_fits(
         .saturating_add(estimate_text_tokens(instruction));
     let needed = input
         .saturating_add(u64::from(generation_cap))
-        .saturating_add(CONTINUATION_OUTPUT_MARGIN_TOKENS);
+        .saturating_add(SUMMARY_CONTEXT_MARGIN_TOKENS);
     if needed <= u64::from(window) {
         return Ok(());
     }
@@ -2804,7 +2912,6 @@ fn build_checkpoint(
 struct SummaryRun<'a, C> {
     caller: &'a mut C,
     prepared: &'a PreparedCompaction,
-    limits: PromptLimits,
     generation_cap: u32,
     started: Instant,
     budget: SummaryBudget,
@@ -2817,7 +2924,6 @@ impl<'a, C: SummaryCaller> SummaryRun<'a, C> {
     fn new(
         caller: &'a mut C,
         prepared: &'a PreparedCompaction,
-        limits: PromptLimits,
         generation_cap: u32,
         started: Instant,
         budget: SummaryBudget,
@@ -2826,7 +2932,6 @@ impl<'a, C: SummaryCaller> SummaryRun<'a, C> {
         Self {
             caller,
             prepared,
-            limits,
             generation_cap,
             started,
             budget,
@@ -2866,9 +2971,10 @@ impl<'a, C: SummaryCaller> SummaryRun<'a, C> {
         step: u32,
         batch: &str,
         candidate: Option<&str>,
+        limits: PromptLimits,
     ) -> Result<String, SummaryFailure> {
         let prompt = summary_prompt(batch, candidate, &self.guidance, None);
-        ensure_prompt_fits(self.limits, &prompt, step)?;
+        ensure_prompt_fits(limits, &prompt, step)?;
         match self.text(step, &prompt).await {
             Ok(text) => Ok(text),
             Err(error) => {
@@ -2876,7 +2982,7 @@ impl<'a, C: SummaryCaller> SummaryRun<'a, C> {
                     return Err(error);
                 };
                 let prompt = summary_prompt(batch, candidate, &self.guidance, Some(&correction));
-                ensure_prompt_fits(self.limits, &prompt, step)?;
+                ensure_prompt_fits(limits, &prompt, step)?;
                 self.text(step, &prompt).await
             },
         }
@@ -2933,7 +3039,10 @@ fn ensure_prompt_fits(
     }
     Err(SummaryFailure::new(
         SummaryFailureClass::LimitExceeded,
-        format!("summary step {step} exceeds the prompt limits"),
+        format!(
+            "summary step {step} exceeds the prompt limits of {}",
+            limits.description()
+        ),
     ))
 }
 
@@ -3094,6 +3203,10 @@ impl<'a> AgentSummaryCaller<'a> {
 impl SummaryCaller for AgentSummaryCaller<'_> {
     fn configured_output_max(&self) -> Option<u32> {
         self.config.model_config.max_output_tokens
+    }
+
+    fn configured_context_window(&self) -> Option<u32> {
+        self.config.model_config.context_window
     }
 
     fn configured_reasoning_max(&self) -> Option<u32> {
