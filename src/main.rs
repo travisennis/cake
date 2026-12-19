@@ -32,7 +32,7 @@ use crate::cli::context_identity::{
     self, ContextDrift, ContextIdentityCheck, ContextIdentityInputs, ContextPreflightInputs,
 };
 use crate::cli::{
-    CliOutputSink, CmdRunner, CommandRunOptions, Commands, RunInputs, RunMode,
+    CliOutputSink, CmdRunner, CommandRunOptions, Commands, FinalText, RunInputs, RunMode,
     SessionPersistencePlan, TurnResult, execute_persistence_plan, prepare_user_skills_dir,
 };
 use crate::clients::compaction::CompactionCancellation;
@@ -1772,17 +1772,20 @@ impl CodingAssistant {
             result,
             duration_ms,
             intermediate: follow_ups.into_intermediate(),
+            final_text: FinalText::Pending,
         })
     }
 
     /// Race one turn and its finalization against the first interrupt.
     ///
     /// Preparation, provider turns, and `Stop` follow-ups stay inside the
-    /// first interrupt select. A successful final answer then runs optional
-    /// task-end compaction, which a single interrupt cancels before commit
-    /// without discarding the answer. Finalization stays inside a second
-    /// select so an interrupt during a hook dispatch resumes the same
-    /// lifecycle with an `Interrupted` outcome.
+    /// first interrupt select. A successful final answer is then written and
+    /// flushed in text mode, before optional task-end compaction, which a
+    /// single interrupt cancels before commit without discarding the answer.
+    /// A failed text write skips optional compaction and is reported at
+    /// rendering. Finalization stays inside a second select so an interrupt
+    /// during a hook dispatch resumes the same lifecycle with an `Interrupted`
+    /// outcome.
     #[expect(
         clippy::too_many_arguments,
         reason = "the turn entry threads session, lifecycle, output, prompt, and compaction policy"
@@ -1840,17 +1843,22 @@ impl CodingAssistant {
         };
 
         let outcome = match outcome {
-            InvocationOutcome::Turn(turn)
+            InvocationOutcome::Turn(mut turn) => {
+                let text_delivered = output.deliver_final_text(&mut turn);
                 if optional_compaction_allowed
+                    && text_delivered
                     && turn.result.is_ok()
-                    && lifecycle.task_started() =>
-            {
-                match Self::run_optional_task_end_compaction(client, &mut interrupts).await {
-                    Ok(()) => InvocationOutcome::Turn(turn),
-                    Err(error) => InvocationOutcome::SetupFailure {
-                        error,
-                        duration_ms: elapsed_ms(turn_start),
-                    },
+                    && lifecycle.task_started()
+                {
+                    match Self::run_optional_task_end_compaction(client, &mut interrupts).await {
+                        Ok(()) => InvocationOutcome::Turn(turn),
+                        Err(error) => InvocationOutcome::SetupFailure {
+                            error,
+                            duration_ms: elapsed_ms(turn_start),
+                        },
+                    }
+                } else {
+                    InvocationOutcome::Turn(turn)
                 }
             },
             other => other,
@@ -3511,6 +3519,7 @@ impl CodingAssistant {
             result,
             duration_ms,
             intermediate: Vec::new(),
+            final_text: FinalText::Pending,
         };
         Self::report_turn_outcome(&turn.result);
         let session = Session::new(plan.session_id, plan.settings_dir.clone());

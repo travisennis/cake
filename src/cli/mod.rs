@@ -61,7 +61,7 @@ pub use gates::GatesCommand;
 pub use init::{InitCommand, InitError};
 #[doc(inline)]
 pub use mcp::McpCommand;
-pub use output::{CliOutputSink, TurnResult};
+pub use output::{CliOutputSink, FinalText, TurnResult};
 pub use persistence::execute_persistence_plan;
 pub use replay::{ReplayCommand, ReplayError};
 pub use serve::ServeCommand;

@@ -23,6 +23,18 @@ pub struct TurnResult {
     /// Assistant responses that preceded a `Stop`-hook follow-up turn. Text
     /// already printed them when they completed; JSON reports them.
     pub(crate) intermediate: Vec<String>,
+    pub(crate) final_text: FinalText,
+}
+
+/// Text-mode delivery state of a turn's final answer.
+pub enum FinalText {
+    /// The final answer has not been written; `render_turn` writes it.
+    Pending,
+    /// The final answer was written and flushed before optional post-answer
+    /// work.
+    Delivered,
+    /// The early write failed; `render_turn` reports this error.
+    Failed(anyhow::Error),
 }
 
 /// Pure-rendering sink for CLI output.
@@ -72,10 +84,15 @@ impl CliOutputSink {
             result,
             duration_ms,
             intermediate,
+            final_text,
         } = turn;
 
         match self.format {
-            OutputFormat::Text => Self::render_text_result(result),
+            OutputFormat::Text => match final_text {
+                FinalText::Pending => Self::render_text_result(result),
+                FinalText::Delivered => result.map(|_| ()),
+                FinalText::Failed(error) => Err(error),
+            },
             OutputFormat::Json => {
                 let json = Self::turn_result_json(
                     &result,
@@ -91,6 +108,31 @@ impl CliOutputSink {
                 result.map(|_| ())
             },
             OutputFormat::StreamJson => Self::stream_json_exit_result(result, self.fail_on_error),
+        }
+    }
+
+    /// Write and flush a successful final answer in text mode before optional
+    /// post-answer work.
+    ///
+    /// Returns whether optional work may continue. JSON and stream-json keep
+    /// their end-of-run rendering untouched. A failed write records the error
+    /// on the turn so `render_turn` reports it once instead of writing again.
+    pub(crate) fn deliver_final_text(self, turn: &mut TurnResult) -> bool {
+        if self.format != OutputFormat::Text {
+            return true;
+        }
+        let Ok(response_text) = &turn.result else {
+            return true;
+        };
+        match Self::write_text_response(response_text) {
+            Ok(()) => {
+                turn.final_text = FinalText::Delivered;
+                true
+            },
+            Err(error) => {
+                turn.final_text = FinalText::Failed(error);
+                false
+            },
         }
     }
 
@@ -243,7 +285,8 @@ impl CliOutputSink {
     }
 
     fn write_text_response_to<W: Write>(writer: &mut W, content: &str) -> anyhow::Result<()> {
-        Self::write_line(writer, content)
+        Self::write_line(writer, content)?;
+        writer.flush().map_err(Self::map_output_error)
     }
 
     fn write_progress(message: &str) {
