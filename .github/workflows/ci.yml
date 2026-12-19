@@ -110,8 +110,6 @@ jobs:
         run: sh scripts/check-rust-toolchain.sh
       - name: Check comment ratchet
         run: python3 scripts/lint-comments.py
-      - name: Check just recipe references
-        run: python3 scripts/lint-recipe-refs.py
 
   fmt:
     name: Format

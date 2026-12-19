@@ -63,14 +63,14 @@ Keep a change within 800 changed lines unless it is mechanical, and within 500 w
 
 **Definition of done:** run the gate your change class routes to and report, in the handoff (or the pull request for an external contribution), which checks ran and which did not.
 
-  | Change class                 | Command                   | What it covers                                                                                                                                                                                                     |
-  | ---------------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-  | Rust source or control flow  | `just check`              | Toolchain pin, `cargo fmt --check`, strict Clippy over all targets and features, the per-function complexity ratchet, and the layer, module, glossary, settings-documentation, recipe-reference, and comment lints |
-  | Per-function complexity risk | `just cc-check`           | Cyclomatic complexity against `ci/complexity-baseline.json`; unlisted functions use the CC 10 target, listed grandfathers use `max(target, baseline CC)`. Inside `just check`                                      |
-  | Markdown                     | `just docs-check`         | Formatting and lint over the Markdown git tracks                                                                                                                                                                   |
-  | Dependencies                 | `just check-deps`         | `cargo deny` advisories, plus the license allowlist in `deny.toml`                                                                                                                                                 |
-  | Linux-only `cfg` paths       | `just clippy-linux`       | Clippy against `x86_64-unknown-linux-gnu`, when the target and cross compiler are installed                                                                                                                        |
-  | Rust-version pin             | `just rust-version-check` | The toolchain pin stays synchronized across its files. Also inside `just check`                                                                                                                                    |
+  | Change class                 | Command                   | What it covers                                                                                                                                                                                   |
+  | ---------------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+  | Rust source or control flow  | `just check`              | Toolchain pin, `cargo fmt --check`, strict Clippy over all targets and features, the per-function complexity ratchet, and the layer, module, glossary, settings-documentation, and comment lints |
+  | Per-function complexity risk | `just cc-check`           | Cyclomatic complexity against `ci/complexity-baseline.json`; unlisted functions use the CC 10 target, listed grandfathers use `max(target, baseline CC)`. Inside `just check`                    |
+  | Markdown                     | `just docs-check`         | Formatting and lint over the Markdown git tracks                                                                                                                                                 |
+  | Dependencies                 | `just check-deps`         | `cargo deny` advisories, plus the license allowlist in `deny.toml`                                                                                                                               |
+  | Linux-only `cfg` paths       | `just clippy-linux`       | Clippy against `x86_64-unknown-linux-gnu`, when the target and cross compiler are installed                                                                                                      |
+  | Rust-version pin             | `just rust-version-check` | The toolchain pin stays synchronized across its files. Also inside `just check`                                                                                                                  |
 
 Additional checks:
 
@@ -79,13 +79,6 @@ Additional checks:
 - Documentation-only changes: `just docs-check`, plus `git diff --check`.
 - Label changes: `just labels-check-file` (file validation), `just labels-check` (repo drift vs `.github/labels.yml`), `just labels` (apply), `just labels-prune` (delete unlisted labels).
 - Instruction changes (AGENTS.md, `.agents/skills/`, guardrails, runbooks): no size cap applies; [Agent-facing instructions](docs/guardrails/agent-instructions.md) is the authority for what an added instruction must justify.
-
-Local helpers:
-
-- `just branch-rm <name>` deletes a local branch, asking for confirmation before force-deleting a branch that is not merged into `HEAD`.
-- `just dependabot-triage` lists open Dependabot pull requests with a local merge-conflict probe against `origin/<base>`; pass `--json` for machine-readable output, `--pr <number>` to select one pull request, or `--rerun` to rerun failed workflow runs.
-- `just ci-rerun [run-id]` reruns the failed jobs of the latest failed `CI` run for `HEAD` (or the given run ID or URL) and watches the attempt to completion.
-- `just recipe-refs` checks that backticked `just <recipe>` references in tracked files name recipes in the justfile.
 
 If an applicable check cannot run, report the exact reason and the narrower checks that did run.
 

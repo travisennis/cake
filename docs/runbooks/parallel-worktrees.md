@@ -16,7 +16,7 @@ just branch feat/turn-limits
 
 The recipe fetches `origin` and creates the branch from `origin/master`, not from whatever the local `master` happens to point at. Prefix the branch with its Conventional Commit type, so `feat/`, `fix/`, `docs/`, `refactor/`, `perf/`, `test/`, `build/`, `ci/`, or `chore/`.
 
-`just branch`, `just branch-rm`, `just worktree`, and `just worktree-rm` reject a name outside that shape. `just` interpolates a recipe argument into shell source, so a name Git would accept, such as `feat/x$(...)`, would otherwise run as a command before Git saw it. Names are restricted to letters, digits, dot, underscore, hyphen, and `/`, and every interpolation is shell-quoted.
+`just branch`, `just worktree`, and `just worktree-rm` reject a name outside that shape. `just` interpolates a recipe argument into shell source, so a name Git would accept, such as `feat/x$(...)`, would otherwise run as a command before Git saw it. Names are restricted to letters, digits, dot, underscore, hyphen, and `/`, and every interpolation is shell-quoted.
 
 ### 2. Work and verify
 
@@ -40,10 +40,8 @@ Do not open a GitHub pull request unless the user explicitly asks for one. Exter
 
 ```bash
 git switch master && git pull
-just branch-rm feat/turn-limits
+git branch --delete feat/turn-limits
 ```
-
-`just branch-rm` deletes a merged branch and asks for confirmation before force-deleting a branch that is not merged into `HEAD`; it refuses a branch checked out in a worktree.
 
 ## Several changes at once in worktrees
 

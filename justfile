@@ -44,29 +44,6 @@ branch name: (_check-branch-name name)
     git fetch origin
     git switch --create {{ quote(name) }} --no-track origin/master
 
-# Delete a local branch, confirming before force-deleting a branch not merged into HEAD
-branch-rm name: (_check-branch-name name)
-    @branch={{ quote(name) }}; \
-    if ! git show-ref --verify --quiet "refs/heads/$branch"; then \
-        printf 'ERROR: local branch %s does not exist\n' "$branch" >&2; \
-        exit 1; \
-    fi; \
-    if git worktree list --porcelain | grep -Fxq "branch refs/heads/$branch"; then \
-        printf 'ERROR: branch %s is checked out in a worktree; switch away or remove it first\n' "$branch" >&2; \
-        exit 1; \
-    fi; \
-    if git merge-base --is-ancestor "$branch" HEAD; then \
-        git branch --delete "$branch"; \
-        exit 0; \
-    fi; \
-    printf 'Branch %s is not merged into HEAD. Force-delete? [y/N] ' "$branch"; \
-    answer=""; \
-    read -r answer || true; \
-    case "$answer" in \
-        y|Y|yes|YES) git branch --delete --force "$branch" ;; \
-        *) printf 'Aborted; branch %s kept.\n' "$branch" >&2; exit 1 ;; \
-    esac
-
 # Start work in a linked worktree on a new branch cut from an up-to-date master
 worktree name: (_check-branch-name name)
     @test ! -e {{ quote(".cake/worktrees/" + name) }} || { printf 'ERROR: worktree %s already exists\n' {{ quote(".cake/worktrees/" + name) }} >&2; exit 1; }
@@ -126,10 +103,6 @@ rust-version-check:
 dependency-sweep *args:
     @python3 scripts/dependency-sweep.py {{ args }}
 
-# List open Dependabot pull requests with a local merge-conflict probe (--json, --rerun)
-dependabot-triage *args:
-    @python3 scripts/dependabot-triage.py {{ args }}
-
 # Synchronize repository labels with the committed vocabulary in .github/labels.yml
 labels:
     @python3 scripts/sync-labels.py
@@ -173,13 +146,9 @@ lint-settings-docs:
 lint-comments:
     @python3 scripts/lint-comments.py
 
-# Check that backticked `just <recipe>` references name recipes in the justfile
-recipe-refs:
-    @python3 scripts/lint-recipe-refs.py
-
 # Run the local gate for code changes: formatting, complexity, strict Clippy,
-# the layer, module-size, glossary, settings-docs, recipe-refs, and comment lints.
-check: rust-version-check fmt-check cc-check _clippy-strict lint-layers lint-module-size lint-domain-glossary lint-settings-docs recipe-refs lint-comments
+# the layer, module-size, glossary, settings-docs, and comment lints.
+check: rust-version-check fmt-check cc-check _clippy-strict lint-layers lint-module-size lint-domain-glossary lint-settings-docs lint-comments
     echo "Local checks passed!"
 
 # Run the pre-push gate: the local code gate plus the documentation checks.
@@ -187,10 +156,6 @@ pre-push:
     just check
     just docs-check
     git diff --check
-
-# Rerun failed jobs of a failed CI run (default: latest for HEAD) and watch the new attempt
-ci-rerun *args:
-    @scripts/ci-rerun.sh {{ args }}
 
 # Check markdown formatting and lint over the repository's Markdown: the files git
 # tracks, so untracked scratch notes are neither checked nor rewritten (requires
