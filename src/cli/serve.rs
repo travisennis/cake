@@ -5,14 +5,12 @@
 //! share stdout; diagnostics stay on stderr.
 
 use std::collections::{HashSet, VecDeque};
-use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
 use serde::Serialize;
 use serde_json::Value;
-use tokio::sync::mpsc;
 
 use crate::ActiveTaskControl;
 use crate::InterruptListeners;
@@ -21,8 +19,11 @@ use crate::ServeTaskOutcome;
 use crate::SessionRuntime;
 use crate::TaskRunState;
 use crate::cli::CliOutputSink;
+use crate::cli::serve::ingress::{Inbound, InputReceiver};
 use crate::clients::{PromptImageSource, PromptImageValidator};
 use crate::types::ImagePart;
+
+mod ingress;
 
 const PROTOCOL: &str = "cake-serve";
 const VERSION: u32 = 1;
@@ -33,7 +34,6 @@ const MAX_IMAGE_PATH_BYTES: usize = 4096;
 const MAX_MEDIA_TYPE_BYTES: usize = 64;
 const MAX_QUEUED_PROMPTS: usize = 32;
 const MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
-const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 /// Own one session and accept prompts over a newline-delimited JSON control
 /// channel on stdio.
@@ -177,12 +177,6 @@ impl PromptQueue {
     }
 }
 
-enum Inbound {
-    Line(String),
-    Eof,
-    ReadError(String),
-}
-
 enum ActiveWait {
     Task(TaskRunState),
     TaskWithPending {
@@ -204,7 +198,7 @@ enum IdleWait {
 }
 
 struct ServeLoop {
-    inbound: mpsc::Receiver<Inbound>,
+    inbound: InputReceiver,
     signals: InterruptListeners,
     queue: PromptQueue,
     outstanding: HashSet<String>,
@@ -215,7 +209,7 @@ struct ServeLoop {
 
 impl ServeLoop {
     fn new(images: Arc<PromptImageValidator>) -> Self {
-        let inbound = spawn_input();
+        let inbound = InputReceiver::spawn();
         Self {
             inbound,
             signals: InterruptListeners::install(),
@@ -251,7 +245,7 @@ impl ServeLoop {
             prompt.images,
             &base_images,
             ActiveInputs {
-                inbound: &mut self.inbound,
+                inbound: &self.inbound,
                 signals: &mut self.signals,
                 queue: &mut self.queue,
                 outstanding: &mut self.outstanding,
@@ -291,9 +285,9 @@ impl ServeLoop {
     }
 
     async fn run_idle(&mut self, runtime: &mut SessionRuntime) -> anyhow::Result<bool> {
-        match wait_idle(&mut self.inbound, &mut self.signals).await {
+        match wait_idle(&self.inbound, &mut self.signals).await {
             IdleWait::Frame(Inbound::Line(line)) => {
-                let keep_going = self.handle_idle_line(runtime, &line).await?;
+                let keep_going = self.handle_idle_line(runtime, line.as_str()).await?;
                 if !keep_going {
                     runtime.shutdown_success().await;
                 }
@@ -751,84 +745,8 @@ pub fn emit_startup_error(error: &anyhow::Error) -> anyhow::Result<()> {
     })
 }
 
-/// Read control frames on a detached OS thread. A pending `spawn_blocking`
-/// stdin read would keep the Tokio runtime from finishing shutdown after a
-/// signal, so serve uses a plain thread that the process exit can abandon.
-fn spawn_input() -> mpsc::Receiver<Inbound> {
-    let (sender, receiver) = mpsc::channel(64);
-    let error_sender = sender.clone();
-    let spawned = std::thread::Builder::new()
-        .name("cake-serve-stdin".to_string())
-        .spawn(move || {
-            let mut reader = std::io::stdin().lock();
-            let mut buffer = Vec::new();
-            loop {
-                match read_line_bounded(&mut reader, &mut buffer) {
-                    Ok(Some(_)) => {
-                        let Ok(line) = std::str::from_utf8(&buffer) else {
-                            drop(sender.blocking_send(Inbound::ReadError(
-                                "control frame is not valid UTF-8".to_string(),
-                            )));
-                            break;
-                        };
-                        if sender
-                            .blocking_send(Inbound::Line(line.to_owned()))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    },
-                    Ok(None) => {
-                        drop(sender.blocking_send(Inbound::Eof));
-                        break;
-                    },
-                    Err(error) => {
-                        drop(sender.blocking_send(Inbound::ReadError(error.to_string())));
-                        break;
-                    },
-                }
-            }
-        });
-    if let Err(error) = spawned {
-        drop(error_sender.try_send(Inbound::ReadError(format!(
-            "failed to start the stdin reader: {error}"
-        ))));
-    }
-    receiver
-}
-
-fn read_line_bounded(reader: &mut impl BufRead, buffer: &mut Vec<u8>) -> io::Result<Option<usize>> {
-    buffer.clear();
-    let mut total = 0usize;
-    loop {
-        let available = reader.fill_buf()?;
-        if available.is_empty() {
-            return Ok((total > 0).then_some(total));
-        }
-        let newline = available.iter().position(|byte| *byte == b'\n');
-        let take = newline.unwrap_or(available.len());
-        if total.saturating_add(take) > MAX_FRAME_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("control frame exceeds {MAX_FRAME_BYTES} bytes"),
-            ));
-        }
-        buffer.extend_from_slice(&available[..take]);
-        total += take;
-        reader.consume(take);
-        if newline.is_some() {
-            reader.consume(1);
-            if buffer.last() == Some(&b'\r') {
-                buffer.pop();
-                total = total.saturating_sub(1);
-            }
-            return Ok(Some(total));
-        }
-    }
-}
-
 struct ActiveInputs<'a> {
-    inbound: &'a mut mpsc::Receiver<Inbound>,
+    inbound: &'a InputReceiver,
     signals: &'a mut InterruptListeners,
     queue: &'a mut PromptQueue,
     outstanding: &'a mut HashSet<String>,
@@ -867,10 +785,10 @@ async fn wait_active(
                 });
             }
             frame = inbound.recv(), if pending.is_none() => {
-                let event = match frame.unwrap_or(Inbound::Eof) {
+                let event = match frame {
                     Inbound::Line(line) => {
                         match active_line(
-                            &line,
+                            line.as_str(),
                             queue,
                             outstanding,
                             image_validator,
@@ -903,13 +821,10 @@ async fn wait_active(
     }
 }
 
-async fn wait_idle(
-    inbound: &mut mpsc::Receiver<Inbound>,
-    signals: &mut InterruptListeners,
-) -> IdleWait {
+async fn wait_idle(inbound: &InputReceiver, signals: &mut InterruptListeners) -> IdleWait {
     tokio::select! {
         biased;
-        frame = inbound.recv() => IdleWait::Frame(frame.unwrap_or(Inbound::Eof)),
+        frame = inbound.recv() => IdleWait::Frame(frame),
         () = signals.wait() => IdleWait::Signal,
     }
 }
