@@ -98,7 +98,7 @@
     },
     "prompt_prefix": {
       "type": "object",
-      "description": "Selection metadata for the stable leading prompt prefix used by one task. Prompt text lives in session_meta.system_prompt and the task's prompt_context records.",
+      "description": "Selection metadata for the stable leading prompt prefix used by one task. Prompt text lives in session_meta.system_prompt and the stable prompt_context records persisted on the first task of an owner.",
       "required": ["stable_developer_count", "runtime_context", "stable_prompt_hash", "context_fingerprint", "decision"],
       "properties": {
         "stable_developer_count": {

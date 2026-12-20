@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, BufWriter, Seek, Write},
     path::{Path, PathBuf},
@@ -30,7 +30,8 @@ use crate::types::compaction::{
 use crate::types::session::{SessionRecordEvent, SessionSequence};
 use crate::types::{
     CompactionData, ContextIdentity, ContextProvenance, ContextSeed, GitState, Role, SessionRecord,
-    SessionRunConfig, StoredPromptPrefix, TaskOutcome, TurnUsageData, Usage, prompt_prefix_hash,
+    SessionRunConfig, StoredPromptPrefix, TaskOutcome, TaskStartData, TurnUsageData, Usage,
+    prompt_prefix_hash,
 };
 
 /// Shared writer that holds the locked append handle for a session JSONL file.
@@ -562,54 +563,39 @@ impl Session {
             })
     }
 
-    /// Reconstruct the latest stored stable prompt prefix, if it is complete.
+    /// Reconstruct stored stable prompt-prefix candidates, newest first.
     ///
-    /// The prompt text stays in `session_meta.system_prompt` and the stable
-    /// `PromptContext` records for the latest task. Missing prefix metadata, a
+    /// The prompt text stays in `session_meta.system_prompt` and the first task
+    /// of each owner's stable `PromptContext` records. Later hook and
+    /// output-schema context stays audit-only. Missing prefix metadata, a
     /// missing system prompt, an incomplete stable group, or a hash mismatch
-    /// returns `None` so the caller can fall back to a normal rebuild.
-    pub fn stored_prompt_prefix(&self) -> Option<StoredPromptPrefix> {
-        let task = self.records.iter().rev().find_map(|record| match record {
-            SessionRecord::TaskStart(task) => Some(task),
-            _ => None,
-        })?;
-        let prefix_task_id = task.task_id.as_str();
-        let data = task.prompt_prefix.as_deref()?;
-        let system_prompt = self.system_prompt.clone()?;
-        let developer_messages: Vec<String> = self
-            .records
-            .iter()
-            .filter_map(|record| match record {
+    /// skips that candidate so older complete candidates remain available.
+    pub fn stored_prompt_prefixes(&self) -> Vec<StoredPromptPrefix> {
+        let Some(system_prompt) = self.system_prompt.as_deref() else {
+            return Vec::new();
+        };
+        let mut developer_by_task: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut task_starts = Vec::new();
+        for record in &self.records {
+            match record {
                 SessionRecord::PromptContext {
                     task_id,
                     role: Role::Developer,
                     content,
                     ..
-                } if task_id == prefix_task_id => Some(content.clone()),
-                _ => None,
-            })
-            .take(data.stable_developer_count)
-            .collect();
-        if developer_messages.len() != data.stable_developer_count {
-            return None;
+                } => developer_by_task
+                    .entry(task_id.as_str())
+                    .or_default()
+                    .push(content.as_str()),
+                SessionRecord::TaskStart(task) => task_starts.push(task),
+                _ => {},
+            }
         }
-        let stable_len = if data.runtime_context {
-            developer_messages.len().checked_sub(1)?
-        } else {
-            developer_messages.len()
-        };
-        if prompt_prefix_hash(&system_prompt, &developer_messages[..stable_len])
-            != data.stable_prompt_hash
-        {
-            return None;
-        }
-        Some(StoredPromptPrefix {
-            system_prompt,
-            developer_messages,
-            runtime_context: data.runtime_context,
-            stable_prompt_hash: data.stable_prompt_hash.clone(),
-            context_fingerprint: data.context_fingerprint.clone(),
-        })
+        task_starts
+            .iter()
+            .rev()
+            .filter_map(|task| prompt_prefix_candidate(task, system_prompt, &developer_by_task))
+            .collect()
     }
 
     /// Returns the names of skills activated during this session.
@@ -808,6 +794,44 @@ impl Session {
             Self::append_record(file, record)?;
         }
         Ok(())
+    }
+}
+
+fn prompt_prefix_candidate(
+    task: &TaskStartData,
+    system_prompt: &str,
+    developer_by_task: &HashMap<&str, Vec<&str>>,
+) -> Option<StoredPromptPrefix> {
+    let data = task.prompt_prefix.as_deref()?;
+    let empty: &[&str] = &[];
+    let contents = developer_by_task
+        .get(task.task_id.as_str())
+        .map_or(empty, Vec::as_slice);
+    let developer_messages = contents
+        .get(..data.stable_developer_count)?
+        .iter()
+        .map(|content| String::from(*content))
+        .collect::<Vec<_>>();
+    let stable_len = prompt_prefix_stable_len(data.runtime_context, data.stable_developer_count)?;
+    if prompt_prefix_hash(system_prompt, &developer_messages[..stable_len])
+        != data.stable_prompt_hash
+    {
+        return None;
+    }
+    Some(StoredPromptPrefix {
+        system_prompt: system_prompt.to_owned(),
+        developer_messages,
+        runtime_context: data.runtime_context,
+        stable_prompt_hash: data.stable_prompt_hash.clone(),
+        context_fingerprint: data.context_fingerprint.clone(),
+    })
+}
+
+const fn prompt_prefix_stable_len(runtime_context: bool, count: usize) -> Option<usize> {
+    if runtime_context {
+        count.checked_sub(1)
+    } else {
+        Some(count)
     }
 }
 

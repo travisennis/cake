@@ -110,9 +110,9 @@ impl PromptPrefixDecision {
 /// Selection metadata for the stable leading prompt prefix used by one task.
 ///
 /// The prompt text lives in `SessionMeta.system_prompt` and the stable
-/// `PromptContext` records for the same task, so this record does not duplicate
-/// it. The context identity gates reuse; the hash proves the stable bytes match
-/// the current rebuild.
+/// `PromptContext` records persisted by the first task of the owner, so this
+/// record does not duplicate it. The context identity gates reuse; the hash
+/// proves the stable bytes match the current rebuild.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct PromptPrefixData {
     /// Number of leading Developer messages that belong to the stable prompt.
@@ -447,8 +447,9 @@ pub struct TaskStartData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_config: Option<String>,
     /// Additive prefix metadata for this task. The prompt text stays in
-    /// `session_meta.system_prompt` and this task's stable `PromptContext`
-    /// records; absent on records written before prefix reuse existed.
+    /// `session_meta.system_prompt` and the first task of the owner's stable
+    /// `PromptContext` records; absent on records written before prefix reuse
+    /// existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_prefix: Option<Box<PromptPrefixData>>,
 }

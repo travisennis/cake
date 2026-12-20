@@ -3296,7 +3296,7 @@ impl CodingAssistant {
         refresh_context: bool,
         reused: bool,
     ) {
-        if reused || refresh_context || run_session.stored_prompt_prefix.is_some() {
+        if reused || refresh_context || !run_session.stored_prompt_prefixes.is_empty() {
             return;
         }
         let source = match run_mode {

@@ -40,8 +40,8 @@ pub struct RunSession {
     /// Whether a resume or fork accepted a changed provider identity for this
     /// invocation only.
     pub(crate) session_model_change_override: bool,
-    /// The latest complete prefix stored in the restored session, if any.
-    pub(crate) stored_prompt_prefix: Option<StoredPromptPrefix>,
+    /// Complete stored prefix candidates from the restored session, newest first.
+    pub(crate) stored_prompt_prefixes: Vec<StoredPromptPrefix>,
     /// Whether the current prompt includes the runtime-context message.
     pub(crate) include_runtime_context: bool,
     /// Whether this run created, reused, or rebuilt the leading prefix.
@@ -117,28 +117,24 @@ impl RunSession {
         if refresh_context || !provider_identity_unchanged {
             return Ok(false);
         }
-        let Some(stored) = self.stored_prompt_prefix.as_ref() else {
+        let Some((system_prompt, developer, runtime_context)) = self.current_prompt_parts() else {
             return Ok(false);
         };
-        if stored.context_fingerprint != context_identity::fingerprint(current_identity) {
-            return Ok(false);
+        let fingerprint = context_identity::fingerprint(current_identity);
+        for stored in &self.stored_prompt_prefixes {
+            if stored.context_fingerprint != fingerprint
+                || !prefix_matches(stored, &system_prompt, &developer, runtime_context)
+            {
+                continue;
+            }
+            let prefix = build_reused_prefix(stored, &developer, runtime_context);
+            let reused_system_prompt = stored.system_prompt.clone();
+            self.agent.replace_leading_prompt(&prefix)?;
+            self.session.system_prompt = Some(reused_system_prompt);
+            self.prompt_prefix_decision = PromptPrefixDecision::Reused;
+            return Ok(true);
         }
-        let Some(prefix) = self.reusable_prompt_prefix(stored) else {
-            return Ok(false);
-        };
-        let system_prompt = stored.system_prompt.clone();
-        self.agent.replace_leading_prompt(&prefix)?;
-        self.session.system_prompt = Some(system_prompt);
-        self.prompt_prefix_decision = PromptPrefixDecision::Reused;
-        Ok(true)
-    }
-
-    fn reusable_prompt_prefix(&self, stored: &StoredPromptPrefix) -> Option<Vec<(Role, String)>> {
-        let (system_prompt, developer, runtime_context) = self.current_prompt_parts()?;
-        if !prefix_matches(stored, &system_prompt, &developer, runtime_context) {
-            return None;
-        }
-        Some(build_reused_prefix(stored, &developer, runtime_context))
+        Ok(false)
     }
 
     fn current_prompt_parts(&self) -> Option<(String, Vec<String>, bool)> {
@@ -538,7 +534,7 @@ struct SessionSeed {
     working_dir: PathBuf,
     provider_identity: Option<ProviderIdentity>,
     context_identity: Option<ContextIdentity>,
-    stored_prompt_prefix: Option<StoredPromptPrefix>,
+    stored_prompt_prefixes: Vec<StoredPromptPrefix>,
     prompt_prefix_decision: PromptPrefixDecision,
     persistence: Option<SessionPersistencePlan>,
     session_model_change_override: bool,
@@ -589,7 +585,7 @@ impl SessionAssembly<'_> {
                     working_dir: self.inputs.current_dir.clone(),
                     provider_identity: Some(self.effective_provider_identity.clone()),
                     context_identity: None,
-                    stored_prompt_prefix: None,
+                    stored_prompt_prefixes: Vec::new(),
                     prompt_prefix_decision: PromptPrefixDecision::Initial,
                     persistence,
                     session_model_change_override: false,
@@ -600,7 +596,7 @@ impl SessionAssembly<'_> {
                 persistence,
             } => {
                 let restored = *restored;
-                let stored_prompt_prefix = restored.stored_prompt_prefix();
+                let stored_prompt_prefixes = restored.stored_prompt_prefixes();
                 let id = restored.id;
                 agent = agent
                     .with_active_mcp_tools(restored.activated_mcp_tools())
@@ -614,14 +610,14 @@ impl SessionAssembly<'_> {
                     working_dir: restored.working_dir,
                     provider_identity: restored.provider_identity,
                     context_identity: restored.context_identity,
-                    stored_prompt_prefix,
+                    stored_prompt_prefixes,
                     prompt_prefix_decision: PromptPrefixDecision::Rebuilt,
                     persistence,
                     session_model_change_override: self.session_model_change_override,
                 }
             },
             RunOrigin::Forked { restored } => {
-                let stored_prompt_prefix = restored.stored_prompt_prefix();
+                let stored_prompt_prefixes = restored.stored_prompt_prefixes();
                 let id = agent.session_id();
                 agent = agent
                     .with_active_mcp_tools(restored.activated_mcp_tools())
@@ -638,7 +634,7 @@ impl SessionAssembly<'_> {
                     working_dir: self.inputs.current_dir.clone(),
                     provider_identity: restored.provider_identity.clone(),
                     context_identity: None,
-                    stored_prompt_prefix,
+                    stored_prompt_prefixes,
                     prompt_prefix_decision: PromptPrefixDecision::Rebuilt,
                     persistence: Some(SessionPersistencePlan::Create {
                         seed_records: fork_seed_records(restored, id),
@@ -664,7 +660,7 @@ impl SessionAssembly<'_> {
             persistence: seed.persistence,
             effective_provider_identity: Some(self.effective_provider_identity),
             session_model_change_override: seed.session_model_change_override,
-            stored_prompt_prefix: seed.stored_prompt_prefix,
+            stored_prompt_prefixes: seed.stored_prompt_prefixes,
             include_runtime_context: self.inputs.include_runtime_context,
             prompt_prefix_decision: seed.prompt_prefix_decision,
             resolved: Box::new(self.resolved),
