@@ -13,9 +13,11 @@ Startup inputs are fixed for the owner's lifetime: the working directory, enviro
 
 ## Transport
 
-stdout carries exactly one JSON object per line: serve control frames and the same task-scoped stream-json records a one-shot run emits. stderr carries diagnostics. Control frames are wire-only and are never written to the session file. Consumers must process records by `type`, preserve order, tolerate unknown optional fields and unknown frame types, and use prompt and task IDs for correlation. A single control frame is limited to 64 MiB.
+stdout carries exactly one JSON object per line: serve control frames and the same task-scoped stream-json records a one-shot run emits. stderr carries diagnostics. Control frames are wire-only and are never written to the session file. Consumers must process records by `type`, preserve order, tolerate unknown optional fields and unknown frame types, and use prompt and task IDs for correlation.
 
-The [cake-serve/1 schema](schemas/cake-serve-1.schema.json) validates every control frame in both directions. Task records emitted between `task_start` and `task_complete` follow the [stream-json contract](integrations.md#stream-json) and its [schema](schemas/stream-json-1.schema.json); they are versioned there, not by this schema. The empty-prompt rejection below is intentionally invalid and is not a valid client frame.
+A single control frame is limited to 64 MiB (excluding its newline); a line that exceeds that ceiling is a fatal input error (`input_failed`). The owner also bounds raw stdin buffering. The frame being read, raw frames waiting to be parsed, and the raw frame currently being admitted share a 64 MiB raw-input budget and a limit of 64 live raw frames, plus the stdin reader's fixed-size read buffer. The budget is at least one maximum-size frame, so any valid frame can be read. When the byte budget or live-frame limit is full, the owner stops reading stdin and applies backpressure to the client's writes until it drains buffered input. Buffered raw frames are discarded when the owner shuts down or the transport closes.
+
+The [cake-serve/1 schema](schemas/cake-serve-1.schema.json) defines the known control frames in both directions. Dispatch on `type` first and validate a known frame against its definition; ignore unknown frame types and optional fields so additive frames stay forward-compatible. Task records emitted between `task_start` and `task_complete` follow the [stream-json contract](integrations.md#stream-json) and its [schema](schemas/stream-json-1.schema.json); they are versioned there, not by this schema. The empty-prompt rejection below is intentionally invalid and is not a valid client frame.
 
 ## Startup
 
@@ -28,7 +30,8 @@ The owner emits one `ready` frame after it has resolved configuration, loaded to
 - `session_id` is the session the owner will write.
 - `resumed` is true for `--session <UUID>` and false for `--session new`.
 - `cwd` is the session's working directory, not necessarily the process's original directory.
-- `features` lists additive capabilities. A client must ignore features it does not know and must not send a frame that needs a feature the owner omits. Known features are `prompt_queue`, `keep_queue`, `prompt_cancelled`, and `image_attachments`. `image_attachments` is present only when the selected model accepts image input.
+- `features` lists additive capabilities. A client must ignore features it does not know and must not send a frame that needs a feature the owner omits. Known features are `prompt_queue` (the owner accepts a prompt while another is outstanding and reports it with `queued`), `keep_queue` (`interrupt.keep_queue: true` preserves accepted queued prompts), `prompt_cancelled` (the owner reports `prompt_cancelled` for an accepted prompt that never starts, including `setup_failed`), and `image_attachments` (present only when the selected model accepts image input; required to send `prompt.images`). The baseline `cake-serve/1` single-turn lifecycle --- `ready`, `prompt_accepted`, `task_start`, `task_complete`, `idle`, `serve_error`, `interrupt`, and `shutdown` --- does not require `prompt_queue`, `keep_queue`, or `prompt_cancelled` to connect; a client that does not queue prompts must not require those features to be present, but must still handle `prompt_cancelled` when the owner advertises
+  it.
 
 After `ready`, the owner is idle. It does not emit an initial `idle` frame.
 
@@ -40,7 +43,7 @@ After `ready`, the owner is idle. It does not emit an initial `idle` frame.
 {"type":"prompt","id":"p1","content":"Explain the failing test."}
 ```
 
-`id` is required, unique among outstanding prompts, and at most 128 bytes. `content` is required, non-empty, and at most 10 MiB. Each valid prompt receives `prompt_accepted` with the same `id`, followed by `queued` when it cannot start immediately. An invalid prompt is rejected with a nonfatal `serve_error`; it is not accepted and has no outcome.
+`id` is required, unique among outstanding prompts, and at most 128 bytes. `content` is required, non-empty, and at most 10 MiB. A valid prompt receives `prompt_accepted` with the same `id`, followed by `queued` when it cannot start immediately. An invalid prompt is rejected with a nonfatal `serve_error`; it is not accepted and has no outcome. [Prompt admission](#prompt-admission) defines the reserved, accepted, queued, and terminal states, including cancellation before acceptance.
 
 #### Image attachments
 
@@ -70,7 +73,7 @@ An invalid image is rejected before `prompt_accepted` with a nonfatal `serve_err
 {"type":"interrupt","keep_queue":false}
 ```
 
-`interrupt` cancels the active task and returns the owner to idle. It clears queued prompts unless `keep_queue` is true. The owner remains usable.
+`interrupt` cancels the active task and returns the owner to idle. It clears queued prompts unless `keep_queue` is true. Reserved admissions that were never accepted are always cancelled at the interrupt boundary; `keep_queue` applies only to already accepted queued prompts. The owner remains usable.
 
 ### `shutdown`
 
@@ -78,7 +81,7 @@ An invalid image is rejected before `prompt_accepted` with a nonfatal `serve_err
 {"type":"shutdown"}
 ```
 
-`shutdown` cancels active work and exits cleanly. End of stdin is equivalent to `shutdown`; in a terminal, Ctrl-D sends EOF. Ctrl-C sends SIGINT: active work is interrupted with an interrupted `task_complete`, and the process exits `130`.
+`shutdown` cancels active work, reserved admissions, and queued prompts, and exits cleanly. End of stdin is equivalent to `shutdown`; in a terminal, Ctrl-D sends EOF. Ctrl-C sends SIGINT: active work is interrupted with an interrupted `task_complete`, and the process exits `130`.
 
 Unknown or malformed frames are nonfatal. The owner reports `serve_error` with `fatal: false` and keeps the connection open.
 
@@ -95,7 +98,7 @@ Every accepted prompt gets exactly one outcome on a healthy connection:
 - `task_start` followed by one `task_complete` when the task starts, or
 - one `prompt_cancelled` when the prompt is discarded before `task_start`.
 
-A broken transport leaves any outstanding outcome unknown. The owner never silently replays a prompt.
+A reserved admission cancelled before acceptance receives `prompt_cancelled` without a preceding `prompt_accepted`; that frame is terminal for the ID. A broken transport leaves any outstanding outcome unknown. The owner never silently replays a prompt.
 
 ### `queued`
 
@@ -103,7 +106,7 @@ A broken transport leaves any outstanding outcome unknown. The owner never silen
 {"type":"queued","id":"p2","position":1,"queue_depth":1}
 ```
 
-`position` is 1-based. The queue is FIFO and bounded to 32 prompts and 64 MiB of prompt text plus encoded image bytes. A prompt that would exceed either bound is rejected with a nonfatal `serve_error` whose `code` is `queue_full`; it is not accepted. A duplicate outstanding ID is rejected with `duplicate_prompt_id`.
+`position` is 1-based. The queue is FIFO and bounded to 32 prompts and 64 MiB of prompt text plus encoded image bytes. Pending admissions and accepted queued prompts share that 32-prompt and 64 MiB payload bound; a prompt that would exceed either bound is rejected with a nonfatal `serve_error` whose `code` is `queue_full` before acceptance, and capacity is committed in FIFO admission order. The owner may reject an admission with `queue_full` as soon as the failure is certain, before expensive image work. A duplicate outstanding ID (reserved, accepted, queued, or active) is rejected with `duplicate_prompt_id`.
 
 ### `idle`
 
@@ -119,7 +122,7 @@ A broken transport leaves any outstanding outcome unknown. The owner never silen
 {"type":"prompt_cancelled","id":"p2","reason":"interrupted"}
 ```
 
-The reason is a human-readable string. The current set is `interrupted`, `shutdown`, `eof`, and `setup_failed`; clients should tolerate additions.
+This is the terminal outcome for an accepted prompt that never starts, or for a reserved admission cancelled before acceptance. The reason is a human-readable string. The current set is `interrupted`, `shutdown`, `eof`, and `setup_failed`; clients should tolerate additions.
 
 ### `serve_error`
 
@@ -127,7 +130,22 @@ The reason is a human-readable string. The current set is `interrupted`, `shutdo
 {"type":"serve_error","code":"queue_full","message":"the prompt queue is full","fatal":false,"prompt_id":"p3"}
 ```
 
-`code` is a stable machine-readable string. Current codes are `invalid_json`, `invalid_frame`, `invalid_prompt`, `invalid_image`, `unsupported_frame`, `duplicate_prompt_id`, `queue_full`, `task_setup_failed`, `input_failed`, and `fatal`. `prompt_id` and `request_type` are optional. A nonfatal error never ends the owner. A fatal error is followed by process exit; startup failures are reported this way when stdout is still writable.
+`code` is a stable machine-readable string. Current codes are `invalid_json`, `invalid_frame`, `invalid_prompt`, `invalid_image`, `unsupported_frame`, `duplicate_prompt_id`, `queue_full`, `task_setup_failed`, `input_failed`, `startup_failed`, and `fatal`. `prompt_id` and `request_type` are optional. `prompt_id` is present on a rejection whenever the frame carried a syntactically valid prompt ID, including content and image validation errors; it is never echoed for an invalid ID and is absent for malformed JSON, non-object frames, or a missing or non-string `type`. `request_type` is present when a string `type` was parsed. A nonfatal error never ends the owner. A fatal error is followed by process exit; startup failures are reported this way when stdout is still writable.
+
+## Prompt admission
+
+A prompt frame moves through four observable states under one prompt ID:
+
+1. **Reserved**: the owner has accepted the frame for admission with a valid ID and reserved that ID and its FIFO admission position. The prompt is not yet accepted and has no promised task; image preparation and budget validation may still be running. A duplicate ID (reserved, accepted, queued, or active) is rejected with `duplicate_prompt_id`. A reservation that cannot fit the queue may be rejected early with `queue_full` before expensive image work. A reserved prompt is charged against the queue's 32-prompt and 64 MiB payload bound until it is rejected, cancelled, started, or queued; reservations and accepted queued prompts share that bound.
+2. **Accepted**: the owner emits `prompt_accepted` with the same `id`. Acceptance commits the prompt on a healthy connection to exactly one terminal outcome: either `task_start` followed by one `task_complete`, or one `prompt_cancelled`. If the prompt cannot start immediately it is enqueued (`queued`) behind the active task in FIFO order; otherwise it starts.
+3. **Queued**: accepted and waiting behind the active task, with a FIFO `position`. The queue holds at most 32 prompts and 64 MiB of prompt text plus encoded image bytes. Capacity is committed in FIFO admission order; a prompt that would exceed either bound is rejected with `queue_full` before acceptance and has no outcome.
+4. **Terminal**: one `task_complete` for a started task, or one `prompt_cancelled` for a prompt discarded before `task_start`. After a terminal outcome the ID is no longer outstanding and may be reused.
+
+Every reserved admission gets a definite result. A prompt rejected before acceptance receives a nonfatal `serve_error`; it is not accepted and has no outcome, and its ID is immediately reusable. A reserved prompt cancelled before acceptance receives `prompt_cancelled` with the boundary's reason without a preceding `prompt_accepted`; that frame is terminal for the ID, which becomes reusable. A client must tolerate `prompt_cancelled` without a preceding `prompt_accepted`.
+
+An `interrupt`, `shutdown`, EOF, signal, or read failure advances a cancellation epoch and cancels every reserved admission that has not been accepted, regardless of `keep_queue`. Each cancelled reservation emits `prompt_cancelled` with the boundary's reason before that boundary's `idle` frame when one is emitted. `keep_queue` applies only to already accepted queued prompts. Admission and image-preparation results from an earlier epoch are discarded and can never emit `prompt_accepted`, start a task, or revive a cancelled prompt. Concurrent preparation may finish out of order, but acceptance and queue commits follow FIFO admission order: a later prompt cannot be accepted before an earlier reservation has a definite result.
+
+Admission memory is bounded too. A prompt's raw frame remains charged to the raw-input budget while it is parsed and admitted, and its parsed and validated payload is bounded by the prompt limits above: 10 MiB content, 256 image entries, 32 MiB of decoded image-source bytes across the prompt, and the 64 MiB frame ceiling. Pending admissions share the 32-prompt and 64 MiB queue payload bound, so pending payloads do not multiply without bound.
 
 ## Task records
 
@@ -154,7 +172,9 @@ A normal task emits `task_complete` then `idle`.
 
 An `interrupt` emits the active task's interrupted `task_complete`, then a `prompt_cancelled` for every queued prompt it clears, then `idle`. With `keep_queue: true` it emits no queue cancellations and starts the next queued prompt after `idle`.
 
-A `shutdown` frame or EOF with active work emits an interrupted `task_complete`, then `prompt_cancelled` for queued prompts, then `idle`, then any `SessionEnd` hook records, then exits `0`. A signal takes the same path with `SessionEnd(interrupted)` and exits `130`. A fatal failure emits a fatal `serve_error`, attempts `SessionEnd(error)`, and exits nonzero.
+A `shutdown` frame or EOF with active work emits an interrupted `task_complete`, then `prompt_cancelled` for queued prompts and cancelled reservations, then `idle`, then any `SessionEnd` hook records, then exits `0`. A signal takes the same path with `SessionEnd(interrupted)` and exits `130`. A fatal failure emits a fatal `serve_error`, attempts `SessionEnd(error)`, and exits nonzero.
+
+Reserved admissions that were never accepted are cancelled with the boundary's reason on every interrupt, shutdown, EOF, signal, or read failure, regardless of `keep_queue`; only already accepted queued prompts observe `keep_queue: true`. Late admission results from an earlier cancellation epoch are discarded (see [Prompt admission](#prompt-admission)).
 
 An `interrupt`, `shutdown`, EOF, or signal that arrives while optional task-end compaction is running cancels that compaction before commit instead of discarding the task. A mid-task or safety compaction is part of the active task, so those events interrupt the task itself; a recoverable mid-task failure below the safety limit never interrupts the task and continues the pending request. The task still closes successfully for a canceled optional task-end operation: a pending interrupt applies its `keep_queue` queue cancellation before the successful `idle`, shutdown or EOF cancels queued prompts with the shutdown reason before the successful `idle` and exits `0`, and a signal exits `130` after the task closes. A compaction start that was already written remains an interrupted lifecycle record with no checkpoint; once a checkpoint append begins, activation and its committed end complete before the task closes.
 
@@ -214,7 +234,7 @@ Rejection:
 
 ```json
 {"type":"prompt","id":"p4","content":""}
-{"type":"serve_error","code":"invalid_prompt","message":"prompt content must not be empty","fatal":false}
+{"type":"serve_error","code":"invalid_prompt","message":"prompt content must not be empty","fatal":false,"prompt_id":"p4"}
 ```
 
 Image rejection:
@@ -249,6 +269,17 @@ Fatal failure:
 
 To start a new conversation, retire the current owner and launch a new `cake serve --session new --stdio`. Use `ready.session_id` as the new ID. The old session remains resumable by its UUID; the old owner's queued prompts and conversation never carry over. There is no in-process reset, attach, or event subscription in v1.
 
+## Client backpressure contract
+
+The owner's raw-input budget is finite: once it is full, `cake serve` stops reading stdin and further client writes block. Clients must therefore follow these rules:
+
+- **One writer, off the UI path.** Serialize every stdin write through one writer that never runs on a UI, event, or dispatch loop. A blocked write is backpressure: do not buffer an unbounded backlog of prompts behind it or start additional writers. Keep reading stdout while writing stdin, because the owner can block on a full stdout pipe while task records are streaming.
+- **One outstanding prompt unless queueing.** Send the next prompt only after the current one reaches a terminal outcome (`task_complete` followed by `idle`, `prompt_cancelled`, or a rejection `serve_error`). Only a client using `prompt_queue` may send a prompt while another is outstanding; it must track every ID through `prompt_accepted`, `queued`, and its terminal outcome, and bound its own pending prompts to the owner's advertised 32 prompts and 64 MiB queue budget. Stop accepting new user input when the write queue is blocked.
+- **Cancellation while a write is blocked.** Because frames share one ordered stdin pipe, an `interrupt` or `shutdown` frame behind a blocked prompt write cannot reach the owner until the write completes. To cancel while a large write is blocked, close stdin and terminate or wait for the owner process: closing the transport leaves any accepted prompt's outcome unknown, so do not automatically replay it. Otherwise let the write complete (or let the owner drain input) and then send the control frame.
+- **Bounded reads and forward compatibility.** Dispatch every stdout line by `type` first, preserve order, and tolerate unknown frame types and optional fields. Read lines with a bounded buffer large enough for the largest legal owner frame: at least the 64 MiB control-frame ceiling plus framing overhead, because an accepted image prompt can echo its base64 images in a `message` record. On an oversized line, report a transport error rather than growing memory without bound or silently truncating.
+- **Feature use.** Do not send `prompt.images` without `image_attachments`, `interrupt.keep_queue: true` without `keep_queue`, or a pipelined prompt without `prompt_queue`. A single-turn client needs only the baseline lifecycle and must still handle `prompt_cancelled` when the owner advertises it.
+- **Orderly retirement.** Close stdin (EOF) or send `shutdown` and wait for the owner to exit before starting another owner or `cake --resume` on the same session, so the exclusive session lock is released. A broken transport leaves outstanding outcomes unknown; never silently replay them.
+
 ## Exit codes
 
 - `0`: `shutdown`, EOF, or a closed stdout consumer.
@@ -257,7 +288,7 @@ To start a new conversation, retire the current owner and launch a new `cake ser
 
 ## Compatibility
 
-One-shot invocations keep their text, JSON, and stream-json behavior. Serve forces NDJSON regardless of `--output-format`; control frames never enter the session file. `task_start.prompt_id` is additive and absent in one-shot runs. A text-only prompt frame is byte-identical to the earlier protocol, and a client that never sends `images` sees no change. Image support is additive: `image_attachments` advertises it, `prompt.images` is optional, and an accepted image joins the existing `message.images` record. The stream-json record vocabulary is versioned independently from this control protocol; see [Integrations](integrations.md#stream-json) and issue #197 for the public stream schema.
+One-shot invocations keep their text, JSON, and stream-json behavior. Serve forces NDJSON regardless of `--output-format`; control frames never enter the session file. `task_start.prompt_id` is additive and absent in one-shot runs. A text-only prompt frame is byte-identical to the earlier protocol, and a client that never sends `images` sees no change. Image support is additive: `image_attachments` advertises it, `prompt.images` is optional, and an accepted image joins the existing `message.images` record. The stream-json record vocabulary is versioned independently from this control protocol; see [Integrations](integrations.md#stream-json) and issue #197 for the public stream schema. Admission state rules, memory budgets, and the client backpressure contract are clarifications within `cake-serve/1`; no frame shapes change.
 
 ## See also
 
