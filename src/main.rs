@@ -4129,25 +4129,17 @@ fn tls_prompt_enabled(output_format: OutputFormat) -> bool {
         && std::io::stderr().is_terminal()
 }
 
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
-    let args = match CodingAssistant::try_parse() {
-        Ok(a) => a,
-        Err(e) => {
-            #[expect(
-                clippy::unused_result_ok,
-                reason = "best-effort error printing; we already exit non-zero"
-            )]
-            e.print().ok();
-            let exit = if e.exit_code() == 0 {
-                std::process::ExitCode::from(exit_code::code::SUCCESS)
-            } else {
-                std::process::ExitCode::from(exit_code::code::INPUT_ERROR)
-            };
-            return exit;
-        },
+fn schema_command_exit(args: &CodingAssistant) -> Option<std::process::ExitCode> {
+    let Commands::Schema(command) = args.command.as_ref()? else {
+        return None;
     };
+    let result = args
+        .validate_subcommand_options()
+        .and_then(|()| command.run_embedded());
+    Some(finish_run(result))
+}
 
+async fn run_cli(args: CodingAssistant) -> std::process::ExitCode {
     crate::clients::set_interactive_trust(
         tls_prompt_enabled(args.output_format)
             && !matches!(args.command.as_ref(), Some(Commands::Serve(_))),
@@ -4181,4 +4173,29 @@ async fn main() -> std::process::ExitCode {
         },
     };
     finish_run(args.run(&data_dir, &options).await)
+}
+
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    let args = match CodingAssistant::try_parse() {
+        Ok(a) => a,
+        Err(e) => {
+            #[expect(
+                clippy::unused_result_ok,
+                reason = "best-effort error printing; we already exit non-zero"
+            )]
+            e.print().ok();
+            let exit = if e.exit_code() == 0 {
+                std::process::ExitCode::from(exit_code::code::SUCCESS)
+            } else {
+                std::process::ExitCode::from(exit_code::code::INPUT_ERROR)
+            };
+            return exit;
+        },
+    };
+
+    if let Some(exit) = schema_command_exit(&args) {
+        return exit;
+    }
+    Box::pin(run_cli(args)).await
 }

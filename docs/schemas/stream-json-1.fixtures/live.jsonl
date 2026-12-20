@@ -1,0 +1,2 @@
+{"type":"message_delta","task_id":"22222222-2222-4222-8222-222222222222","id":"msg-stream-1","delta":"Fixture streamed ","timestamp":"2026-12-20T12:00:15Z"}
+{"type":"message_aborted","task_id":"22222222-2222-4222-8222-222222222222","id":"msg-stream-1","timestamp":"2026-12-20T12:00:16Z"}

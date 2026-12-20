@@ -194,8 +194,18 @@ binary-size-baseline: build
 changelog range="":
     @cog changelog {{ range }} 2>/dev/null
 
+# Validate the stream-json schema and conformance fixtures with the release binary.
+schema-check: build
+    ./target/release/cake schema stream-json | cmp - docs/schemas/stream-json-1.schema.json
+    ./target/release/cake schema stream-json --validate docs/schemas/stream-json-1.fixtures/replay.jsonl --defs replay_record
+    ./target/release/cake schema stream-json --validate docs/schemas/stream-json-1.fixtures/replay-error.jsonl --defs replay_record
+    ./target/release/cake schema stream-json --validate docs/schemas/stream-json-1.fixtures/live.jsonl --defs live_record
+    ./target/release/cake schema stream-json --validate docs/schemas/stream-json-1.fixtures/replay.jsonl --defs record
+    ./target/release/cake schema stream-json --validate docs/schemas/stream-json-1.fixtures/live.jsonl --defs record
+    ./target/release/cake schema stream-json --validate docs/schemas/stream-json-1.fixtures/synthetic-session.jsonl --defs record
+
 # Verify release archive packaging and checksums with the local release binary.
-release-check: build
+release-check: schema-check
     rm -rf target/release-check
     mkdir -p target/release-check/artifacts/cake-linux-x86_64 target/release-check/artifacts/cake-macos-x86_64 target/release-check/artifacts/cake-macos-aarch64
     cp target/release/cake target/release-check/artifacts/cake-linux-x86_64/cake-linux-x86_64

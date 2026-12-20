@@ -30,6 +30,19 @@ package cake-linux-x86_64 linux amd64
 package cake-macos-x86_64 darwin amd64
 package cake-macos-aarch64 darwin arm64
 
+schema_src=docs/schemas/stream-json-1.schema.json
+fixtures_src=docs/schemas/stream-json-1.fixtures
+if [ ! -f "$schema_src" ]; then
+    echo "missing stream-json schema: $schema_src" >&2
+    exit 1
+fi
+if [ ! -d "$fixtures_src" ]; then
+    echo "missing stream-json fixtures: $fixtures_src" >&2
+    exit 1
+fi
+cp "$schema_src" "$out/stream-json-1.schema.json"
+tar -C docs/schemas -czf "$out/stream-json-1.fixtures.tar.gz" stream-json-1.fixtures
+
 if command -v sha256sum >/dev/null 2>&1; then
     hash_cmd="sha256sum"
 else
@@ -38,7 +51,7 @@ fi
 
 (
     cd "$out"
-    for archive in *.tar.gz; do
-        $hash_cmd "$archive"
+    for artifact in *.tar.gz stream-json-1.schema.json; do
+        $hash_cmd "$artifact"
     done > checksums.txt
 )

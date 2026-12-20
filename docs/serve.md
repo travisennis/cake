@@ -15,7 +15,7 @@ Startup inputs are fixed for the owner's lifetime: the working directory, enviro
 
 stdout carries exactly one JSON object per line: serve control frames and the same task-scoped stream-json records a one-shot run emits. stderr carries diagnostics. Control frames are wire-only and are never written to the session file. Consumers must process records by `type`, preserve order, tolerate unknown optional fields and unknown frame types, and use prompt and task IDs for correlation. A single control frame is limited to 64 MiB.
 
-The [cake-serve/1 schema](schemas/cake-serve-1.schema.json) validates every control frame in both directions. Task records emitted between `task_start` and `task_complete` follow the stream-json contract and are versioned there, not by this schema. The empty-prompt rejection below is intentionally invalid and is not a valid client frame.
+The [cake-serve/1 schema](schemas/cake-serve-1.schema.json) validates every control frame in both directions. Task records emitted between `task_start` and `task_complete` follow the [stream-json contract](integrations.md#stream-json) and its [schema](schemas/stream-json-1.schema.json); they are versioned there, not by this schema. The empty-prompt rejection below is intentionally invalid and is not a valid client frame.
 
 ## Startup
 

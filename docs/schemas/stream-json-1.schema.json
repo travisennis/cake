@@ -1,0 +1,1840 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/travisennis/cake/docs/schemas/stream-json-1.schema.json",
+  "title": "cake stream-json/1 protocol",
+  "description": "Wire schema for one newline-delimited JSON StreamRecord line emitted by one-shot --output-format stream-json, cake replay, and the stream portion of cake serve --stdio. Validate one decoded line at a time against #/$defs/record; a live-stream consumer uses #/$defs/live_record and a replay consumer uses #/$defs/replay_record. This schema is not the cake-serve/1 control envelope: serve interleaves these stream records with wire-only ready, prompt_accepted, queued, idle, prompt_cancelled, and serve_error frames; clients must dispatch on type first and never validate a control frame against this schema. Record ordering, task boundaries, required first and terminal records, exit-code semantics, and the serve control protocol stay in docs/integrations.md; a set of valid lines is not by itself a valid run. Every object tolerates unknown fields and every record set accepts an unknown record type with a required string type, because additive fields and new record types stay in v1. Removing or renaming a field, changing its meaning, or making a new field required requires stream-json-2.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/record"
+    }
+  ],
+  "$defs": {
+    "timestamp": {
+      "type": "string",
+      "description": "RFC 3339 timestamp with an offset."
+    },
+    "role": {
+      "type": "string",
+      "enum": ["system", "developer", "assistant", "user", "tool"]
+    },
+    "prompt_prefix_decision": {
+      "type": "string",
+      "enum": ["initial", "reused", "rebuilt"]
+    },
+    "replay_safety": {
+      "type": "string",
+      "enum": ["safe", "never"],
+      "description": "Declared replay safety of an interrupted tool call. Histories without the field are treated as never."
+    },
+    "image_part": {
+      "type": "object",
+      "description": "One image attached to a message or function-call output. Stream output carries inline data_base64 and no content_id; a persisted record may carry either form.",
+      "required": ["media_type"],
+      "properties": {
+        "media_type": {
+          "type": "string"
+        },
+        "data_base64": {
+          "type": "string",
+          "description": "Standard base64 image bytes without a data: URL prefix."
+        },
+        "content_id": {
+          "type": "string",
+          "description": "Lowercase SHA-256 blob reference in persisted records; never emitted in stream-json."
+        }
+      },
+      "additionalProperties": true
+    },
+    "usage": {
+      "type": "object",
+      "required": ["input_tokens", "output_tokens", "total_tokens"],
+      "properties": {
+        "input_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "input_tokens_details": {
+          "$ref": "#/$defs/input_tokens_details"
+        },
+        "output_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "output_tokens_details": {
+          "$ref": "#/$defs/output_tokens_details"
+        },
+        "total_tokens": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": true
+    },
+    "input_tokens_details": {
+      "type": "object",
+      "description": "Provider-reported input token details. Absent counters are unreported rather than zero.",
+      "properties": {
+        "cached_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cache_write_tokens": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": true
+    },
+    "output_tokens_details": {
+      "type": "object",
+      "description": "Provider-reported output token details. Absent counters are unreported rather than zero.",
+      "properties": {
+        "reasoning_tokens": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": true
+    },
+    "prompt_prefix": {
+      "type": "object",
+      "description": "Selection metadata for the stable leading prompt prefix used by one task. Prompt text lives in session_meta.system_prompt and the task's prompt_context records.",
+      "required": ["stable_developer_count", "runtime_context", "stable_prompt_hash", "context_fingerprint", "decision"],
+      "properties": {
+        "stable_developer_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "runtime_context": {
+          "type": "boolean"
+        },
+        "stable_prompt_hash": {
+          "type": "string",
+          "description": "SHA-256 of the stable System and Developer prompt bytes, excluding the runtime message."
+        },
+        "context_fingerprint": {
+          "type": "string",
+          "description": "One-way fingerprint of the full context snapshot used for the reuse decision."
+        },
+        "decision": {
+          "$ref": "#/$defs/prompt_prefix_decision"
+        }
+      },
+      "additionalProperties": true
+    },
+    "git_state": {
+      "type": "object",
+      "required": ["repository_url", "branch", "commit_hash"],
+      "properties": {
+        "repository_url": {
+          "type": ["string", "null"]
+        },
+        "branch": {
+          "type": ["string", "null"]
+        },
+        "commit_hash": {
+          "type": ["string", "null"]
+        }
+      },
+      "additionalProperties": true
+    },
+    "session_run_config": {
+      "type": "object",
+      "description": "Run choices stored with a session and reapplied on resume. Every field is optional and omitted when unset or false.",
+      "properties": {
+        "profile": {
+          "type": "string"
+        },
+        "sandbox": {
+          "type": "string"
+        },
+        "add_dirs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "toolbox_dirs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "mcp_config": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tools": {
+          "type": "string"
+        },
+        "no_tools": {
+          "type": "boolean"
+        },
+        "skills": {
+          "type": "string"
+        },
+        "no_skills": {
+          "type": "boolean"
+        },
+        "system_prompt": {
+          "type": "string"
+        },
+        "no_runtime_context": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": true
+    },
+    "provider_credential_source": {
+      "type": "object",
+      "description": "Where the provider credential comes from without storing its value.",
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["env", "codex_file"]
+        },
+        "name": {
+          "type": "string",
+          "description": "Environment variable name when kind is env."
+        },
+        "account": {
+          "type": "string",
+          "description": "One-way digest of the legacy Codex account when kind is codex_file."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "env"
+              }
+            },
+            "required": ["kind"],
+            "additionalProperties": true
+          },
+          "then": {
+            "required": ["name"],
+            "additionalProperties": true
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "codex_file"
+              }
+            },
+            "required": ["kind"],
+            "additionalProperties": true
+          },
+          "then": {
+            "required": ["account"],
+            "additionalProperties": true
+          }
+        }
+      ],
+      "additionalProperties": true
+    },
+    "provider_request_shape": {
+      "type": "object",
+      "description": "Non-secret request-shape controls that affect cache and wire behavior. Every field is optional and omitted when unset.",
+      "properties": {
+        "temperature": {
+          "type": "number"
+        },
+        "top_p": {
+          "type": "number"
+        },
+        "top_k": {
+          "type": "integer"
+        },
+        "max_output_tokens": {
+          "type": "integer"
+        },
+        "reasoning_effort": {
+          "type": "string"
+        },
+        "reasoning_summary": {
+          "type": "string"
+        },
+        "reasoning_max_tokens": {
+          "type": "integer"
+        },
+        "provider_headers_digest": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "provider_identity": {
+      "type": "object",
+      "description": "Sanitized identity of the provider destination a session was created for. Credential values and raw query strings never appear.",
+      "required": ["model_config", "model", "base_url", "api_type", "credential"],
+      "properties": {
+        "model_config": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "base_url": {
+          "type": "string"
+        },
+        "base_url_query_digest": {
+          "type": "string"
+        },
+        "api_type": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "routing": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "credential": {
+          "$ref": "#/$defs/provider_credential_source"
+        },
+        "request_shape": {
+          "$ref": "#/$defs/provider_request_shape"
+        }
+      },
+      "additionalProperties": true
+    },
+    "context_system_prompt_identity": {
+      "type": "object",
+      "required": ["source", "digest"],
+      "properties": {
+        "source": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "digest": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "context_file_identity": {
+      "type": "object",
+      "required": ["path", "digest"],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "digest": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "context_skill_identity": {
+      "type": "object",
+      "required": ["name", "scope", "location", "digest"],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "location": {
+          "type": "string"
+        },
+        "digest": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "context_mcp_server_identity": {
+      "type": "object",
+      "required": ["name", "tools"],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "context_mcp_identity": {
+      "type": "object",
+      "required": ["config_paths", "servers"],
+      "properties": {
+        "config_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "servers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/context_mcp_server_identity"
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "context_profile_identity": {
+      "type": "object",
+      "required": ["request_settings_digest"],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "request_settings_digest": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "context_identity": {
+      "type": "object",
+      "required": ["working_directory", "project_root", "system_prompt", "agents_files", "tool_catalog_digest", "skills", "mcp", "sandbox", "profile"],
+      "properties": {
+        "working_directory": {
+          "type": "string"
+        },
+        "project_root": {
+          "type": "string"
+        },
+        "system_prompt": {
+          "$ref": "#/$defs/context_system_prompt_identity"
+        },
+        "agents_files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/context_file_identity"
+          }
+        },
+        "tool_catalog_digest": {
+          "type": "string"
+        },
+        "skills": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/context_skill_identity"
+          }
+        },
+        "mcp": {
+          "$ref": "#/$defs/context_mcp_identity"
+        },
+        "sandbox": {
+          "type": "string"
+        },
+        "profile": {
+          "$ref": "#/$defs/context_profile_identity"
+        }
+      },
+      "additionalProperties": true
+    },
+    "reasoning_summary": {
+      "type": "object",
+      "required": ["type", "text"],
+      "properties": {
+        "type": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "reasoning_content": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "description": "Known values include reasoning_text and summary_text; tolerate additions."
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "skill_read": {
+      "type": "object",
+      "required": ["name", "path"],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "pin_reason": {
+      "type": "object",
+      "description": "Why checkpoint selection may not retire a retained record or its exchange.",
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["user_input", "synthetic_input", "developer_context", "skill_instructions", "unconsumed_image"]
+        },
+        "name": {
+          "type": "string",
+          "description": "Skill name when kind is skill_instructions."
+        },
+        "path": {
+          "type": "string",
+          "description": "Skill location when kind is skill_instructions."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "skill_instructions"
+              }
+            },
+            "required": ["kind"],
+            "additionalProperties": true
+          },
+          "then": {
+            "required": ["name", "path"],
+            "additionalProperties": true
+          }
+        }
+      ],
+      "additionalProperties": true
+    },
+    "model_identity": {
+      "type": "object",
+      "required": ["model"],
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "model_config": {
+          "type": "string"
+        },
+        "reasoning_effort": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "estimate_basis": {
+      "type": "string",
+      "enum": ["measured_usage", "content_class"]
+    },
+    "estimated_input": {
+      "type": "object",
+      "required": ["before_tokens", "after_tokens", "basis"],
+      "properties": {
+        "before_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "after_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "basis": {
+          "$ref": "#/$defs/estimate_basis"
+        }
+      },
+      "additionalProperties": true
+    },
+    "summary_usage": {
+      "type": "object",
+      "description": "Provider-reported usage for the summarizer that produced a checkpoint.",
+      "required": ["input_tokens", "cached_tokens", "output_tokens", "reasoning_tokens", "summary_visible_tokens", "total_tokens"],
+      "properties": {
+        "input_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cached_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "output_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reasoning_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "summary_visible_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cached_tokens_reported": {
+          "type": "boolean"
+        },
+        "reasoning_tokens_reported": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": true
+    },
+    "compaction_trigger": {
+      "type": "string",
+      "enum": ["manual", "threshold", "overflow"]
+    },
+    "compaction_cause": {
+      "type": "string",
+      "enum": ["task_end", "pre_request_retry", "mid_task", "safety", "overflow"]
+    },
+    "effective_compaction_strategy": {
+      "type": "string",
+      "enum": ["continuation", "transcript"]
+    },
+    "compaction_status": {
+      "type": "string",
+      "enum": ["committed", "no_op", "no_fit", "failed"]
+    },
+    "summary_failure_class": {
+      "type": "string",
+      "enum": ["timeout", "provider_error", "tool_call_markup", "over_budget", "incomplete", "unsupported", "limit_exceeded", "other"]
+    },
+    "usage_presence": {
+      "type": "string",
+      "enum": ["unreported", "partial", "complete"]
+    },
+    "api_attempt_terminal_class": {
+      "type": "string",
+      "enum": ["completed", "timeout", "cancelled", "transport", "http", "body_parse", "response_failed"]
+    },
+    "turn_usage_purpose": {
+      "type": "string",
+      "enum": ["main", "compaction"]
+    },
+    "replay_error_kind": {
+      "type": "string",
+      "enum": ["output_format", "invalid_uuid", "session_not_found", "corrupt", "unsupported_format", "permission"]
+    },
+    "retained_record": {
+      "type": "object",
+      "description": "One retained checkpoint payload flattened alongside checkpoint-local provenance. Stream and replay output carry inline payload text and images with no blob content ids.",
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["message", "reasoning", "function_call", "function_call_output"]
+        },
+        "pin": {
+          "$ref": "#/$defs/pin_reason"
+        },
+        "unconsumed_images": {
+          "type": "boolean"
+        },
+        "source_task": {
+          "type": "string"
+        },
+        "origin": {
+          "type": "string",
+          "enum": ["user", "synthetic"]
+        },
+        "skill_read": {
+          "$ref": "#/$defs/skill_read"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "message"
+              }
+            },
+            "required": ["type"],
+            "additionalProperties": true
+          },
+          "then": {
+            "required": ["role", "content"],
+            "properties": {
+              "role": {
+                "$ref": "#/$defs/role"
+              },
+              "content": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "timestamp": {
+                "$ref": "#/$defs/timestamp"
+              },
+              "images": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/image_part"
+                }
+              },
+              "undelivered": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "reasoning"
+              }
+            },
+            "required": ["type"],
+            "additionalProperties": true
+          },
+          "then": {
+            "required": ["id"],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "summary": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/reasoning_summary"
+                }
+              },
+              "encrypted_content": {
+                "type": "string"
+              },
+              "content": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/reasoning_content"
+                }
+              },
+              "timestamp": {
+                "$ref": "#/$defs/timestamp"
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "function_call"
+              }
+            },
+            "required": ["type"],
+            "additionalProperties": true
+          },
+          "then": {
+            "required": ["id", "call_id", "name", "arguments"],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "call_id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "arguments": {
+                "type": "string"
+              },
+              "arguments_parse_error": {
+                "type": "string"
+              },
+              "replay": {
+                "$ref": "#/$defs/replay_safety"
+              },
+              "timestamp": {
+                "$ref": "#/$defs/timestamp"
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "function_call_output"
+              }
+            },
+            "required": ["type"],
+            "additionalProperties": true
+          },
+          "then": {
+            "required": ["call_id", "output"],
+            "properties": {
+              "call_id": {
+                "type": "string"
+              },
+              "output": {
+                "type": "string"
+              },
+              "content_id": {
+                "type": "string"
+              },
+              "replay": {
+                "$ref": "#/$defs/replay_safety"
+              },
+              "timestamp": {
+                "$ref": "#/$defs/timestamp"
+              },
+              "images": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/image_part"
+                }
+              }
+            },
+            "additionalProperties": true
+          }
+        }
+      ],
+      "additionalProperties": true
+    },
+    "session_meta": {
+      "type": "object",
+      "required": ["type", "format_version", "session_id", "timestamp", "working_directory", "tools", "git"],
+      "properties": {
+        "type": {
+          "const": "session_meta"
+        },
+        "format_version": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Session format version; current is 4. Replay normalizes legacy formats to the current header shape."
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "timestamp": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "working_directory": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "model_config": {
+          "type": "string"
+        },
+        "provider_identity": {
+          "$ref": "#/$defs/provider_identity"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cake_version": {
+          "type": "string"
+        },
+        "build_commit": {
+          "type": "string"
+        },
+        "build_dirty": {
+          "type": "boolean"
+        },
+        "system_prompt": {
+          "type": "string"
+        },
+        "run_config": {
+          "$ref": "#/$defs/session_run_config"
+        },
+        "context_identity": {
+          "$ref": "#/$defs/context_identity"
+        },
+        "git": {
+          "$ref": "#/$defs/git_state"
+        }
+      },
+      "additionalProperties": true
+    },
+    "task_start": {
+      "type": "object",
+      "required": ["type", "session_id", "task_id", "timestamp"],
+      "properties": {
+        "type": {
+          "const": "task_start"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "prompt_id": {
+          "type": "string",
+          "description": "Serve prompt that started this task. Absent in one-shot runs and on records written before serve existed."
+        },
+        "timestamp": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "model": {
+          "type": "string",
+          "description": "Resolved provider model ID, absent when unknown."
+        },
+        "model_config": {
+          "type": "string",
+          "description": "Resolved [[models]] entry name, absent when unknown."
+        },
+        "prompt_prefix": {
+          "$ref": "#/$defs/prompt_prefix"
+        }
+      },
+      "additionalProperties": true
+    },
+    "prompt_context": {
+      "type": "object",
+      "required": ["type", "session_id", "task_id", "role", "content", "timestamp"],
+      "properties": {
+        "type": {
+          "const": "prompt_context"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/$defs/role"
+        },
+        "content": {
+          "type": "string"
+        },
+        "timestamp": {
+          "$ref": "#/$defs/timestamp"
+        }
+      },
+      "additionalProperties": true
+    },
+    "message": {
+      "type": "object",
+      "required": ["type", "role", "content"],
+      "properties": {
+        "type": {
+          "const": "message"
+        },
+        "role": {
+          "$ref": "#/$defs/role"
+        },
+        "content": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "timestamp": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "images": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/image_part"
+          }
+        },
+        "undelivered": {
+          "type": "boolean",
+          "description": "Audit-only flag for an accepted user prompt whose attachments never reached a provider request. Absent on every message that entered conversation history."
+        }
+      },
+      "additionalProperties": true
+    },
+    "message_delta": {
+      "type": "object",
+      "description": "Live-only incremental assistant text. Never persisted or replayed; the completed message record remains authoritative.",
+      "required": ["type", "task_id", "delta", "timestamp"],
+      "properties": {
+        "type": {
+          "const": "message_delta"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string",
+          "description": "Provider output item id when the backend exposes one."
+        },
+        "delta": {
+          "type": "string"
+        },
+        "timestamp": {
+          "$ref": "#/$defs/timestamp"
+        }
+      },
+      "additionalProperties": true
+    },
+    "message_aborted": {
+      "type": "object",
+      "description": "Live-only retraction of an unfinished streamed assistant item. Never persisted or replayed.",
+      "required": ["type", "task_id", "timestamp"],
+      "properties": {
+        "type": {
+          "const": "message_aborted"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string",
+          "description": "Provider output item id when known; absent retracts the active partial item."
+        },
+        "timestamp": {
+          "$ref": "#/$defs/timestamp"
+        }
+      },
+      "additionalProperties": true
+    },
+    "function_call": {
+      "type": "object",
+      "required": ["type", "id", "call_id", "name", "arguments"],
+      "properties": {
+        "type": {
+          "const": "function_call"
+        },
+        "id": {
+          "type": "string"
+        },
+        "call_id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "arguments": {
+          "type": "string"
+        },
+        "arguments_parse_error": {
+          "type": "string",
+          "description": "Present only when the model emitted malformed JSON arguments."
+        },
+        "replay": {
+          "$ref": "#/$defs/replay_safety"
+        },
+        "timestamp": {
+          "$ref": "#/$defs/timestamp"
+        }
+      },
+      "additionalProperties": true
+    },
+    "function_call_output": {
+      "type": "object",
+      "required": ["type", "call_id", "output"],
+      "properties": {
+        "type": {
+          "const": "function_call_output"
+        },
+        "call_id": {
+          "type": "string"
+        },
+        "output": {
+          "type": "string"
+        },
+        "content_id": {
+          "type": "string",
+          "description": "Persisted blob reference; stream-json emits inline output and never this field."
+        },
+        "replay": {
+          "$ref": "#/$defs/replay_safety"
+        },
+        "timestamp": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "images": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/image_part"
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "skill_activated": {
+      "type": "object",
+      "required": ["type", "session_id", "task_id", "timestamp", "name", "path"],
+      "properties": {
+        "type": {
+          "const": "skill_activated"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "timestamp": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "mcp_tools_activated": {
+      "type": "object",
+      "required": ["type", "session_id", "task_id", "timestamp", "tools"],
+      "properties": {
+        "type": {
+          "const": "mcp_tools_activated"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "timestamp": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "hook_event": {
+      "type": "object",
+      "required": ["type", "timestamp", "task_id", "event", "source_file", "command", "duration_ms", "decision", "fail_closed", "stdout", "stderr"],
+      "properties": {
+        "type": {
+          "const": "hook_event"
+        },
+        "timestamp": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "event": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "call_id": {
+          "type": "string"
+        },
+        "tool_name": {
+          "type": "string"
+        },
+        "tool_input_summary": {
+          "type": "string"
+        },
+        "source_file": {
+          "type": "string"
+        },
+        "command": {
+          "type": "string"
+        },
+        "exit_code": {
+          "type": "integer"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "decision": {
+          "type": "string"
+        },
+        "resolved_decision": {
+          "type": "string"
+        },
+        "fail_closed": {
+          "type": "boolean"
+        },
+        "stdout": {
+          "type": "string"
+        },
+        "stderr": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "reasoning": {
+      "type": "object",
+      "required": ["type", "id"],
+      "properties": {
+        "type": {
+          "const": "reasoning"
+        },
+        "id": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/reasoning_summary"
+          }
+        },
+        "encrypted_content": {
+          "type": "string"
+        },
+        "content": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/reasoning_content"
+          }
+        },
+        "timestamp": {
+          "$ref": "#/$defs/timestamp"
+        }
+      },
+      "additionalProperties": true
+    },
+    "task_complete": {
+      "type": "object",
+      "description": "Terminal record for one task. There is no generic error record: task failures use subtype error_during_execution, error_output_schema, cut_off, or limit_exceeded with is_error true.",
+      "required": ["type", "subtype", "is_error", "duration_ms", "turn_count", "session_id", "task_id", "usage"],
+      "properties": {
+        "type": {
+          "const": "task_complete"
+        },
+        "subtype": {
+          "type": "string",
+          "enum": ["success", "error_during_execution", "error_output_schema", "interrupted", "cut_off", "limit_exceeded"]
+        },
+        "is_error": {
+          "type": "boolean"
+        },
+        "result": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "string",
+          "description": "Settings key that fired when subtype is limit_exceeded, such as max_turns or max_tool_calls."
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "turn_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tool_call_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "usage": {
+          "$ref": "#/$defs/usage"
+        },
+        "permission_denials": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "subtype": {
+                "const": "success"
+              }
+            },
+            "required": ["subtype"],
+            "additionalProperties": true
+          },
+          "then": {
+            "properties": {
+              "is_error": {
+                "const": false
+              }
+            },
+            "additionalProperties": true
+          },
+          "else": {
+            "properties": {
+              "is_error": {
+                "const": true
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "subtype": {
+                "enum": ["error_during_execution", "error_output_schema", "cut_off", "limit_exceeded"]
+              }
+            },
+            "required": ["subtype"],
+            "additionalProperties": true
+          },
+          "then": {
+            "required": ["error"],
+            "additionalProperties": true
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "subtype": {
+                "const": "limit_exceeded"
+              }
+            },
+            "required": ["subtype"],
+            "additionalProperties": true
+          },
+          "then": {
+            "required": ["limit"],
+            "additionalProperties": true
+          }
+        }
+      ],
+      "additionalProperties": true
+    },
+    "compaction": {
+      "type": "object",
+      "description": "One self-contained context checkpoint: a summary of retired history plus the retained tail. Retained payloads are inline in stream-json.",
+      "required": ["type", "checkpoint_version", "checkpoint_id", "session_id", "task_id", "timestamp", "trigger", "summary", "retained", "model", "summary_instruction_version", "estimated_input"],
+      "properties": {
+        "type": {
+          "const": "compaction"
+        },
+        "checkpoint_version": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Checkpoint record version, independent of the session format and stream-json major version."
+        },
+        "checkpoint_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "timestamp": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "trigger": {
+          "$ref": "#/$defs/compaction_trigger"
+        },
+        "cause": {
+          "$ref": "#/$defs/compaction_cause"
+        },
+        "strategy": {
+          "$ref": "#/$defs/effective_compaction_strategy"
+        },
+        "strategy_fallback": {
+          "type": "boolean"
+        },
+        "summary_target_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "estimated_summary_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        },
+        "retained": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/retained_record"
+          }
+        },
+        "model": {
+          "$ref": "#/$defs/model_identity"
+        },
+        "summary_instruction_version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "estimated_input": {
+          "$ref": "#/$defs/estimated_input"
+        },
+        "summary_usage": {
+          "$ref": "#/$defs/summary_usage"
+        },
+        "summary_time_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": true
+    },
+    "compaction_start": {
+      "type": "object",
+      "description": "One prepared compaction attempt opened. Skips and no-fit operations emit only compaction_end.",
+      "required": ["type", "session_id", "task_id", "checkpoint_id", "timestamp", "trigger", "estimated_before_tokens", "summary_instruction_version"],
+      "properties": {
+        "type": {
+          "const": "compaction_start"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "checkpoint_id": {
+          "type": "string"
+        },
+        "timestamp": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "trigger": {
+          "$ref": "#/$defs/compaction_trigger"
+        },
+        "estimated_before_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "estimated_after_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "estimated_reduction_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "context_window": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cause": {
+          "$ref": "#/$defs/compaction_cause"
+        },
+        "strategy": {
+          "$ref": "#/$defs/effective_compaction_strategy"
+        },
+        "strategy_fallback": {
+          "type": "boolean"
+        },
+        "summary_target_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "summary_instruction_version": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": true
+    },
+    "compaction_end": {
+      "type": "object",
+      "description": "Terminal metadata for one compaction attempt. A committed checkpoint precedes its end record.",
+      "required": ["type", "session_id", "task_id", "checkpoint_id", "timestamp", "trigger", "status"],
+      "properties": {
+        "type": {
+          "const": "compaction_end"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "checkpoint_id": {
+          "type": "string"
+        },
+        "timestamp": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "trigger": {
+          "$ref": "#/$defs/compaction_trigger"
+        },
+        "status": {
+          "$ref": "#/$defs/compaction_status"
+        },
+        "estimated_before_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "estimated_after_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "estimated_reduction_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "basis": {
+          "$ref": "#/$defs/estimate_basis"
+        },
+        "retired_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "retained_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cause": {
+          "$ref": "#/$defs/compaction_cause"
+        },
+        "strategy": {
+          "$ref": "#/$defs/effective_compaction_strategy"
+        },
+        "strategy_fallback": {
+          "type": "boolean"
+        },
+        "summary_target_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "estimated_summary_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "elapsed_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reason": {
+          "type": "string"
+        },
+        "failure_class": {
+          "$ref": "#/$defs/summary_failure_class"
+        }
+      },
+      "additionalProperties": true
+    },
+    "turn_usage": {
+      "type": "object",
+      "description": "Per-attempt usage for one main-agent provider attempt. Summary and compaction-purpose attempts are audit-only and omitted from stream-json.",
+      "required": ["type", "session_id", "task_id", "turn", "usage", "timestamp"],
+      "properties": {
+        "type": {
+          "const": "turn_usage"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "turn": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "usage": {
+          "$ref": "#/$defs/usage"
+        },
+        "timestamp": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "terminal_class": {
+          "$ref": "#/$defs/api_attempt_terminal_class"
+        },
+        "usage_presence": {
+          "$ref": "#/$defs/usage_presence"
+        },
+        "model": {
+          "type": "string"
+        },
+        "response_model": {
+          "type": "string"
+        },
+        "provider_request_id": {
+          "type": "string"
+        },
+        "context_window": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "remaining_context_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "purpose": {
+          "$ref": "#/$defs/turn_usage_purpose"
+        },
+        "compaction_id": {
+          "type": "string"
+        },
+        "summary_step": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": true
+    },
+    "replay_error": {
+      "type": "object",
+      "description": "Replay-only failure record emitted before cake replay exits non-zero. Never emitted by live streams or persisted.",
+      "required": ["type", "kind", "error", "exit_code"],
+      "properties": {
+        "type": {
+          "const": "replay_error"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/replay_error_kind"
+        },
+        "error": {
+          "type": "string"
+        },
+        "exit_code": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        }
+      },
+      "additionalProperties": true
+    },
+    "unknown_record": {
+      "type": "object",
+      "description": "Forward-compatible fallback for record types added after this schema was published. The type must be a non-empty string outside the known vocabulary.",
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "minLength": 1,
+          "not": {
+            "enum": [
+              "session_meta",
+              "task_start",
+              "prompt_context",
+              "message",
+              "message_delta",
+              "message_aborted",
+              "function_call",
+              "function_call_output",
+              "skill_activated",
+              "mcp_tools_activated",
+              "hook_event",
+              "reasoning",
+              "task_complete",
+              "compaction",
+              "compaction_start",
+              "compaction_end",
+              "turn_usage",
+              "replay_error"
+            ]
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "live_record": {
+      "description": "One task-scoped record from a live one-shot stream-json run or the stream portion of a serve owner. Replay-only metadata and replay_error are not live records; unknown record types are accepted.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/task_start"
+        },
+        {
+          "$ref": "#/$defs/message"
+        },
+        {
+          "$ref": "#/$defs/message_delta"
+        },
+        {
+          "$ref": "#/$defs/message_aborted"
+        },
+        {
+          "$ref": "#/$defs/function_call"
+        },
+        {
+          "$ref": "#/$defs/function_call_output"
+        },
+        {
+          "$ref": "#/$defs/reasoning"
+        },
+        {
+          "$ref": "#/$defs/hook_event"
+        },
+        {
+          "$ref": "#/$defs/turn_usage"
+        },
+        {
+          "$ref": "#/$defs/compaction"
+        },
+        {
+          "$ref": "#/$defs/compaction_start"
+        },
+        {
+          "$ref": "#/$defs/compaction_end"
+        },
+        {
+          "$ref": "#/$defs/task_complete"
+        },
+        {
+          "$ref": "#/$defs/unknown_record"
+        }
+      ]
+    },
+    "replay_record": {
+      "description": "One record emitted by cake replay, including persisted metadata and replay_error. Live-only message_delta and message_aborted records are not replay records; unknown record types are accepted.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/session_meta"
+        },
+        {
+          "$ref": "#/$defs/task_start"
+        },
+        {
+          "$ref": "#/$defs/prompt_context"
+        },
+        {
+          "$ref": "#/$defs/message"
+        },
+        {
+          "$ref": "#/$defs/function_call"
+        },
+        {
+          "$ref": "#/$defs/function_call_output"
+        },
+        {
+          "$ref": "#/$defs/skill_activated"
+        },
+        {
+          "$ref": "#/$defs/mcp_tools_activated"
+        },
+        {
+          "$ref": "#/$defs/hook_event"
+        },
+        {
+          "$ref": "#/$defs/reasoning"
+        },
+        {
+          "$ref": "#/$defs/task_complete"
+        },
+        {
+          "$ref": "#/$defs/compaction"
+        },
+        {
+          "$ref": "#/$defs/compaction_start"
+        },
+        {
+          "$ref": "#/$defs/compaction_end"
+        },
+        {
+          "$ref": "#/$defs/turn_usage"
+        },
+        {
+          "$ref": "#/$defs/replay_error"
+        },
+        {
+          "$ref": "#/$defs/unknown_record"
+        }
+      ]
+    },
+    "record": {
+      "description": "One complete stream-json record from any source: live one-shot output, serve stream output, or replay. A consumer should use live_record or replay_record when it only consumes that stream; unknown record types are accepted.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/session_meta"
+        },
+        {
+          "$ref": "#/$defs/task_start"
+        },
+        {
+          "$ref": "#/$defs/prompt_context"
+        },
+        {
+          "$ref": "#/$defs/message"
+        },
+        {
+          "$ref": "#/$defs/message_delta"
+        },
+        {
+          "$ref": "#/$defs/message_aborted"
+        },
+        {
+          "$ref": "#/$defs/function_call"
+        },
+        {
+          "$ref": "#/$defs/function_call_output"
+        },
+        {
+          "$ref": "#/$defs/skill_activated"
+        },
+        {
+          "$ref": "#/$defs/mcp_tools_activated"
+        },
+        {
+          "$ref": "#/$defs/hook_event"
+        },
+        {
+          "$ref": "#/$defs/reasoning"
+        },
+        {
+          "$ref": "#/$defs/task_complete"
+        },
+        {
+          "$ref": "#/$defs/compaction"
+        },
+        {
+          "$ref": "#/$defs/compaction_start"
+        },
+        {
+          "$ref": "#/$defs/compaction_end"
+        },
+        {
+          "$ref": "#/$defs/turn_usage"
+        },
+        {
+          "$ref": "#/$defs/replay_error"
+        },
+        {
+          "$ref": "#/$defs/unknown_record"
+        }
+      ]
+    }
+  }
+}

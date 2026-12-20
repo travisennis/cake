@@ -22,6 +22,7 @@ pub mod report;
 pub mod request_reuse;
 mod run_mode;
 mod sandbox_grants;
+mod schema;
 pub mod serve;
 mod session_discovery;
 mod session_factory;
@@ -64,6 +65,7 @@ pub use mcp::McpCommand;
 pub use output::{CliOutputSink, FinalText, TurnResult};
 pub use persistence::execute_persistence_plan;
 pub use replay::{ReplayCommand, ReplayError};
+pub use schema::SchemaCommand;
 pub use serve::ServeCommand;
 pub use sessions::SessionsCommand;
 pub use trust::TrustCommand;
@@ -129,6 +131,8 @@ pub enum Commands {
     Mcp(McpCommand),
     /// Replay an existing session transcript as stream-json events
     Replay(ReplayCommand),
+    /// Print published protocol schemas and validate stream records
+    Schema(SchemaCommand),
     /// Own one session and accept prompts over a newline-delimited JSON control channel
     Serve(ServeCommand),
     /// Review, inspect, and revoke project configuration trust
@@ -158,6 +162,7 @@ impl Commands {
             Self::Init(_) => "init",
             Self::Mcp(_) => "mcp",
             Self::Replay(_) => "replay",
+            Self::Schema(_) => "schema",
             Self::Serve(_) => "serve",
             Self::Trust(_) => "trust",
         }
@@ -174,6 +179,7 @@ impl Commands {
             | Self::Usage(_)
             | Self::Init(_)
             | Self::Replay(_)
+            | Self::Schema(_)
             | Self::Trust(_) => ProjectConfigUse::Unused,
         }
     }
@@ -182,7 +188,12 @@ impl Commands {
     pub(crate) const fn rejects_project_trust_flags(&self) -> bool {
         matches!(
             self,
-            Self::Sessions(_) | Self::Usage(_) | Self::Init(_) | Self::Replay(_) | Self::Trust(_)
+            Self::Sessions(_)
+                | Self::Usage(_)
+                | Self::Init(_)
+                | Self::Replay(_)
+                | Self::Schema(_)
+                | Self::Trust(_)
         )
     }
 
@@ -205,6 +216,7 @@ impl Commands {
             Self::Init(command) => command.run(data_dir, options).await,
             Self::Mcp(command) => command.run(data_dir, options).await,
             Self::Replay(command) => command.run(data_dir, options).await,
+            Self::Schema(command) => command.run(data_dir, options).await,
             Self::Serve(_) => anyhow::bail!("serve requires the agent run context"),
             Self::Trust(command) => command.run(data_dir, options).await,
         }

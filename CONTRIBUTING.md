@@ -76,6 +76,7 @@ Additional checks:
 
 - Dependency changes: `just check-deps`; [Dependency and supply chain posture](docs/dependencies.md) is the authority for pin ownership and update review.
 - Report or diagnostic output changes: capture the same command before and after under one `CAKE_DATA_DIR`, and normalize only volatile paths, IDs, and timestamps; temporary paths change table widths.
+- Stream-json schema or fixture changes: `just schema-check` and `just release-check`.
 - Documentation-only changes: `just docs-check`, plus `git diff --check`.
 - Label changes: `just labels-check-file` (file validation), `just labels-check` (repo drift vs `.github/labels.yml`), `just labels` (apply), `just labels-prune` (delete unlisted labels).
 - Instruction changes (AGENTS.md, `.agents/skills/`, guardrails, runbooks): no size cap applies; [Agent-facing instructions](docs/guardrails/agent-instructions.md) is the authority for what an added instruction must justify.
@@ -132,7 +133,8 @@ The vocabulary names the architecture domain that owns the change; the file or t
 
 ## Release
 
-`.github/workflows/release.yml` runs on a `v*` tag. It builds `x86_64-unknown-linux-gnu` on Ubuntu 22.04 (glibc 2.35+), `x86_64-apple-darwin`, and `aarch64-apple-darwin`, smoke-tests the Linux binary with `--version` and `--help`, then packages each binary with `LICENSE` and `README.md` into `cake_<version>_<os>_<arch>.tar.gz`, writes `checksums.txt`, smoke-tests the Linux archive, and publishes the archives. Bump `Cargo.toml` before tagging; `cake --version` reads the crate version. `workflow_dispatch` builds the artifacts but does not publish, because the release job is tag-gated. The workflow asks GitHub to generate release notes; `just changelog <previous>..HEAD` prints the project's conventional-commit view. Verify a published release from the assets, not the workflow: download one archive, check it against `checksums.txt`, and run `cake --version`. `just release-check` verifies the packaging and checksums locally with the current release binary.
+`.github/workflows/release.yml` runs on a `v*` tag. It builds `x86_64-unknown-linux-gnu` on Ubuntu 22.04 (glibc 2.35+), `x86_64-apple-darwin`, and `aarch64-apple-darwin`, smoke-tests the Linux binary with `--version` and `--help`, then packages each binary with `LICENSE` and `README.md` into `cake_<version>_<os>_<arch>.tar.gz`, publishes `stream-json-1.schema.json` and `stream-json-1.fixtures.tar.gz`, writes `checksums.txt` covering every release artifact, smoke-tests the Linux archive, and publishes the assets. Bump `Cargo.toml` before tagging; `cake --version` reads the crate version. `workflow_dispatch` builds the artifacts but does not publish, because the release job is tag-gated. The workflow asks GitHub to generate release notes; `just changelog <previous>..HEAD` prints the project's conventional-commit view. Verify a published release from the assets, not the workflow: download one archive, check it against `checksums.txt`, and run `cake --version`. `just release-check` runs
+`just schema-check` and verifies the packaging and checksums locally with the current release binary.
 
 ## Integration and pull requests
 
