@@ -127,6 +127,7 @@ enum ClientFrame {
 struct FrameError {
     code: &'static str,
     message: String,
+    prompt_id: Option<String>,
     request_type: Option<String>,
 }
 
@@ -1176,13 +1177,13 @@ fn reject_image(id: String, message: String) -> anyhow::Result<bool> {
 }
 
 fn reject_frame(error: FrameError) -> anyhow::Result<bool> {
-    emit(&serve_error(
-        error.code,
-        error.message,
-        false,
-        None,
-        error.request_type,
-    ))
+    let FrameError {
+        code,
+        message,
+        prompt_id,
+        request_type,
+    } = error;
+    emit(&serve_error(code, message, false, prompt_id, request_type))
 }
 
 fn emit_queue_full(ids: Vec<String>) -> anyhow::Result<bool> {
@@ -1222,12 +1223,14 @@ fn parse_frame(line: &str) -> Result<ClientFrame, FrameError> {
     let value: Value = serde_json::from_str(line).map_err(|error| FrameError {
         code: "invalid_json",
         message: error.to_string(),
+        prompt_id: None,
         request_type: None,
     })?;
     let Some(object) = value.as_object() else {
         return Err(FrameError {
             code: "invalid_frame",
             message: "frame must be a JSON object".to_string(),
+            prompt_id: None,
             request_type: None,
         });
     };
@@ -1235,6 +1238,7 @@ fn parse_frame(line: &str) -> Result<ClientFrame, FrameError> {
         return Err(FrameError {
             code: "invalid_frame",
             message: "frame is missing a string 'type' field".to_string(),
+            prompt_id: None,
             request_type: None,
         });
     };
@@ -1248,6 +1252,7 @@ fn parse_frame(line: &str) -> Result<ClientFrame, FrameError> {
                     return Err(FrameError {
                         code: "invalid_frame",
                         message: "interrupt.keep_queue must be a boolean".to_string(),
+                        prompt_id: None,
                         request_type: Some("interrupt".to_string()),
                     });
                 },
@@ -1258,6 +1263,7 @@ fn parse_frame(line: &str) -> Result<ClientFrame, FrameError> {
         other => Err(FrameError {
             code: "unsupported_frame",
             message: format!("unsupported frame type '{other}'"),
+            prompt_id: None,
             request_type: Some(other.to_string()),
         }),
     }
@@ -1265,41 +1271,40 @@ fn parse_frame(line: &str) -> Result<ClientFrame, FrameError> {
 
 fn parse_prompt(object: &serde_json::Map<String, Value>) -> Result<ClientFrame, FrameError> {
     let Some(id) = object.get("id").and_then(Value::as_str) else {
-        return Err(FrameError {
-            code: "invalid_prompt",
-            message: "prompt frame is missing a string 'id' field".to_string(),
-            request_type: Some("prompt".to_string()),
-        });
+        return Err(prompt_error(
+            "prompt frame is missing a string 'id' field".to_string(),
+            None,
+        ));
     };
     if id.is_empty() || id.len() > MAX_PROMPT_ID_BYTES {
-        return Err(FrameError {
-            code: "invalid_prompt",
-            message: format!("prompt id must be 1..={MAX_PROMPT_ID_BYTES} bytes"),
-            request_type: Some("prompt".to_string()),
-        });
+        return Err(prompt_error(
+            format!("prompt id must be 1..={MAX_PROMPT_ID_BYTES} bytes"),
+            None,
+        ));
     }
+    let prompt_id = id.to_string();
     let Some(content) = object.get("content").and_then(Value::as_str) else {
-        return Err(FrameError {
-            code: "invalid_prompt",
-            message: "prompt frame is missing a string 'content' field".to_string(),
-            request_type: Some("prompt".to_string()),
-        });
+        return Err(prompt_error(
+            "prompt frame is missing a string 'content' field".to_string(),
+            Some(prompt_id),
+        ));
     };
     if content.trim().is_empty() {
-        return Err(FrameError {
-            code: "invalid_prompt",
-            message: "prompt content must not be empty".to_string(),
-            request_type: Some("prompt".to_string()),
-        });
+        return Err(prompt_error(
+            "prompt content must not be empty".to_string(),
+            Some(prompt_id),
+        ));
     }
     if content.len() > MAX_PROMPT_BYTES {
-        return Err(FrameError {
-            code: "invalid_prompt",
-            message: format!("prompt content exceeds {MAX_PROMPT_BYTES} bytes"),
-            request_type: Some("prompt".to_string()),
-        });
+        return Err(prompt_error(
+            format!("prompt content exceeds {MAX_PROMPT_BYTES} bytes"),
+            Some(prompt_id),
+        ));
     }
-    let images = parse_prompt_images(object.get("images"))?;
+    let images = parse_prompt_images(object.get("images")).map_err(|mut error| {
+        error.prompt_id = Some(prompt_id);
+        error
+    })?;
     Ok(ClientFrame::Prompt(PromptInput {
         id: id.to_string(),
         content: content.to_string(),
@@ -1435,10 +1440,20 @@ fn parse_image_media_type(
     }
 }
 
+fn prompt_error(message: String, prompt_id: Option<String>) -> FrameError {
+    FrameError {
+        code: "invalid_prompt",
+        message,
+        prompt_id,
+        request_type: Some("prompt".to_string()),
+    }
+}
+
 fn image_error(message: String) -> FrameError {
     FrameError {
         code: "invalid_image",
         message,
+        prompt_id: None,
         request_type: Some("prompt".to_string()),
     }
 }
