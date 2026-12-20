@@ -11,6 +11,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use serde::Serialize;
 use serde_json::Value;
+use tokio::sync::mpsc::{Receiver, UnboundedReceiver};
 
 use crate::ActiveTaskControl;
 use crate::InterruptListeners;
@@ -19,10 +20,15 @@ use crate::ServeTaskOutcome;
 use crate::SessionRuntime;
 use crate::TaskRunState;
 use crate::cli::CliOutputSink;
+use crate::cli::serve::admission::{
+    Admission, AdmissionEvent, InputEvent, ParsedInput, ParserJob, PrepareOutcome, ReserveOutcome,
+    ResolvedHead, next_event,
+};
 use crate::cli::serve::ingress::{Inbound, InputReceiver};
 use crate::clients::{PromptImageSource, PromptImageValidator};
 use crate::types::ImagePart;
 
+mod admission;
 mod ingress;
 
 const PROTOCOL: &str = "cake-serve";
@@ -193,8 +199,16 @@ enum ActiveWait {
 }
 
 enum IdleWait {
-    Frame(Inbound),
+    Input(Inbound),
+    Admission(AdmissionEvent),
     Signal,
+}
+
+enum IdleAction {
+    Continue,
+    StartTask,
+    Exit,
+    TransportClosed,
 }
 
 struct ServeLoop {
@@ -204,21 +218,26 @@ struct ServeLoop {
     outstanding: HashSet<String>,
     last_task_id: Option<String>,
     pending_start: Option<QueuedPrompt>,
-    images: Arc<PromptImageValidator>,
+    admission: Admission,
+    input_events: UnboundedReceiver<InputEvent>,
+    prepared_events: Receiver<PrepareOutcome>,
 }
 
 impl ServeLoop {
-    fn new(images: Arc<PromptImageValidator>) -> Self {
+    fn new(images: Arc<PromptImageValidator>) -> anyhow::Result<Self> {
         let inbound = InputReceiver::spawn();
-        Self {
+        let (admission, input_events, prepared_events) = Admission::new(images)?;
+        Ok(Self {
             inbound,
             signals: InterruptListeners::install(),
             queue: PromptQueue::default(),
             outstanding: HashSet::new(),
             last_task_id: None,
             pending_start: None,
-            images,
-        }
+            admission,
+            input_events,
+            prepared_events,
+        })
     }
 
     async fn step(&mut self, runtime: &mut SessionRuntime) -> anyhow::Result<bool> {
@@ -236,20 +255,30 @@ impl ServeLoop {
     ) -> anyhow::Result<bool> {
         let mut base_images = runtime.request_image_parts();
         base_images.extend(prompt.images.iter().cloned());
+        if !commit_active_admissions(
+            &mut self.admission,
+            &mut self.queue,
+            &mut self.outstanding,
+            &base_images,
+        )? {
+            runtime.shutdown_success().await;
+            return Ok(false);
+        }
         let prompt_id = prompt.id.clone();
-        let validator = Arc::clone(&self.images);
         let wait = wait_active(
             runtime,
             &prompt_id,
             prompt.content,
             prompt.images,
-            &base_images,
             ActiveInputs {
                 inbound: &self.inbound,
                 signals: &mut self.signals,
                 queue: &mut self.queue,
                 outstanding: &mut self.outstanding,
-                image_validator: validator.as_ref(),
+                admission: &mut self.admission,
+                input_events: &mut self.input_events,
+                prepared_events: &mut self.prepared_events,
+                base_images: &base_images,
             },
         )
         .await?;
@@ -285,26 +314,31 @@ impl ServeLoop {
     }
 
     async fn run_idle(&mut self, runtime: &mut SessionRuntime) -> anyhow::Result<bool> {
-        match wait_idle(&self.inbound, &mut self.signals).await {
-            IdleWait::Frame(Inbound::Line(line)) => {
-                let keep_going = self.handle_idle_line(runtime, line.as_str()).await?;
-                if !keep_going {
-                    runtime.shutdown_success().await;
-                }
-                Ok(keep_going)
-            },
-            IdleWait::Frame(Inbound::Eof) => {
-                drop(self.cancel_queue("eof"));
-                runtime.shutdown_success().await;
-                Ok(false)
-            },
-            IdleWait::Frame(Inbound::ReadError(message)) => {
-                Self::handle_idle_read_error(runtime, &message).await
-            },
-            IdleWait::Signal => {
-                runtime.shutdown_interrupted().await;
-                Err(anyhow::Error::new(Interrupted))
-            },
+        loop {
+            let wait = wait_idle(
+                &self.inbound,
+                &mut self.input_events,
+                &mut self.prepared_events,
+                &mut self.signals,
+            )
+            .await;
+            match wait {
+                IdleWait::Input(inbound) => route_inbound(inbound, &self.admission),
+                IdleWait::Admission(event) => match self.handle_idle_event(runtime, event).await? {
+                    IdleAction::Continue => {},
+                    IdleAction::StartTask => return Ok(true),
+                    IdleAction::Exit => return Ok(false),
+                    IdleAction::TransportClosed => {
+                        runtime.shutdown_success().await;
+                        return Ok(false);
+                    },
+                },
+                IdleWait::Signal => {
+                    drop(self.cancel_reservations("interrupted"));
+                    runtime.shutdown_interrupted().await;
+                    return Err(anyhow::Error::new(Interrupted));
+                },
+            }
         }
     }
 
@@ -389,6 +423,7 @@ impl ServeLoop {
                 if !keep_queue {
                     drop(self.cancel_queue("interrupted"));
                 }
+                drop(self.cancel_reservations("interrupted"));
                 if !emit_idle(last_task_id.as_deref(), label)? {
                     runtime.shutdown_success().await;
                     return Ok(false);
@@ -397,12 +432,14 @@ impl ServeLoop {
             },
             ActiveWait::Shutdown(reason) => {
                 drop(self.cancel_queue(reason));
+                drop(self.cancel_reservations(reason));
                 drop(emit_idle(last_task_id.as_deref(), label));
                 runtime.shutdown_success().await;
                 Ok(false)
             },
             ActiveWait::Signal => {
                 drop(self.cancel_queue("interrupted"));
+                drop(self.cancel_reservations("interrupted"));
                 drop(emit_idle(last_task_id.as_deref(), label));
                 runtime.shutdown_interrupted().await;
                 Err(anyhow::Error::new(Interrupted))
@@ -415,6 +452,7 @@ impl ServeLoop {
                     Some(prompt_id.to_string()),
                     None,
                 )));
+                drop(self.cancel_reservations("input_failed"));
                 drop(emit_idle(last_task_id.as_deref(), label));
                 runtime.shutdown_error().await;
                 Err(anyhow::anyhow!("serve input failed: {message}"))
@@ -439,15 +477,18 @@ impl ServeLoop {
                 if !keep_queue {
                     drop(self.cancel_queue("interrupted"));
                 }
+                drop(self.cancel_reservations("interrupted"));
                 Ok(true)
             },
             ActiveWait::Shutdown(reason) => {
                 drop(self.cancel_queue(reason));
+                drop(self.cancel_reservations(reason));
                 runtime.shutdown_success().await;
                 Ok(false)
             },
             ActiveWait::Signal => {
                 drop(self.cancel_queue("interrupted"));
+                drop(self.cancel_reservations("interrupted"));
                 runtime.shutdown_interrupted().await;
                 Err(anyhow::Error::new(Interrupted))
             },
@@ -459,6 +500,7 @@ impl ServeLoop {
                     Some(prompt_id.to_string()),
                     None,
                 )));
+                drop(self.cancel_reservations("input_failed"));
                 runtime.shutdown_error().await;
                 Err(anyhow::anyhow!("serve input failed: {message}"))
             },
@@ -507,6 +549,10 @@ impl ServeLoop {
         if !keep_queue {
             drop(self.cancel_queue("interrupted"));
         }
+        if !self.cancel_reservations("interrupted")? {
+            runtime.shutdown_success().await;
+            return Ok(false);
+        }
         if !emit_idle(self.last_task_id.as_deref(), "interrupted")? {
             runtime.shutdown_success().await;
             return Ok(false);
@@ -526,6 +572,7 @@ impl ServeLoop {
             .await?
         {
             drop(self.cancel_queue(reason));
+            drop(self.cancel_reservations(reason));
             drop(emit_idle(self.last_task_id.as_deref(), "interrupted"));
         }
         runtime.shutdown_success().await;
@@ -543,6 +590,7 @@ impl ServeLoop {
                 .await,
         );
         drop(self.cancel_queue("interrupted"));
+        drop(self.cancel_reservations("interrupted"));
         drop(emit_idle(self.last_task_id.as_deref(), "interrupted"));
         runtime.shutdown_interrupted().await;
         Err(anyhow::Error::new(Interrupted))
@@ -566,6 +614,7 @@ impl ServeLoop {
             self.finish_cancelled(runtime, prompt_id, state, "input_failed")
                 .await,
         );
+        drop(self.cancel_reservations("input_failed"));
         runtime.shutdown_error().await;
         Err(anyhow::anyhow!("serve input failed: {message}"))
     }
@@ -576,79 +625,138 @@ impl ServeLoop {
         Ok(false)
     }
 
-    async fn handle_idle_line(
+    async fn handle_idle_event(
         &mut self,
         runtime: &mut SessionRuntime,
-        line: &str,
-    ) -> anyhow::Result<bool> {
-        match parse_frame(line) {
-            Ok(ClientFrame::Prompt(prompt)) => self.accept_idle_prompt(runtime, prompt),
-            Ok(ClientFrame::Interrupt { .. }) => Ok(true),
-            Ok(ClientFrame::Shutdown) => {
-                drop(self.cancel_queue("shutdown"));
-                runtime.shutdown_success().await;
-                Ok(false)
+        event: AdmissionEvent,
+    ) -> anyhow::Result<IdleAction> {
+        match event {
+            AdmissionEvent::Input(InputEvent::Parsed(parsed)) => {
+                let ParsedInput { outcome, charge } = parsed;
+                let action = self.handle_idle_frame(runtime, outcome).await?;
+                drop(charge);
+                Ok(action)
             },
-            Err(error) => Self::reject_frame(error),
+            AdmissionEvent::Input(InputEvent::Eof) => {
+                drop(self.cancel_reservations("eof"));
+                drop(self.cancel_queue("eof"));
+                runtime.shutdown_success().await;
+                Ok(IdleAction::Exit)
+            },
+            AdmissionEvent::Input(InputEvent::ReadError(message)) => {
+                self.handle_idle_read_error(runtime, &message).await
+            },
+            AdmissionEvent::Prepared(outcome) => {
+                let queued_bytes = self.queue.bytes;
+                let rejected =
+                    self.admission
+                        .apply_prepared(outcome, queued_bytes, &mut self.outstanding);
+                if !emit_queue_full(rejected)? {
+                    return Ok(IdleAction::TransportClosed);
+                }
+                self.commit_idle(runtime)
+            },
         }
     }
 
-    fn accept_idle_prompt(
+    async fn handle_idle_frame(
+        &mut self,
+        runtime: &mut SessionRuntime,
+        outcome: Result<ClientFrame, FrameError>,
+    ) -> anyhow::Result<IdleAction> {
+        match outcome {
+            Ok(ClientFrame::Prompt(prompt)) => self.handle_idle_prompt(runtime, prompt),
+            Ok(ClientFrame::Interrupt { .. }) => self.cancel_reservations_action("interrupted"),
+            Ok(ClientFrame::Shutdown) => {
+                drop(self.cancel_reservations("shutdown"));
+                drop(self.cancel_queue("shutdown"));
+                runtime.shutdown_success().await;
+                Ok(IdleAction::Exit)
+            },
+            Err(error) => reject_frame_action(error),
+        }
+    }
+
+    fn handle_idle_prompt(
         &mut self,
         runtime: &SessionRuntime,
         prompt: PromptInput,
-    ) -> anyhow::Result<bool> {
-        if self.outstanding.contains(&prompt.id) {
-            return Self::reject_duplicate(prompt.id);
+    ) -> anyhow::Result<IdleAction> {
+        let admitted = admit_prompt_frame(
+            prompt,
+            &mut self.admission,
+            &self.queue,
+            &mut self.outstanding,
+        )?;
+        if admitted {
+            self.commit_idle(runtime)
+        } else {
+            Ok(IdleAction::TransportClosed)
         }
-        let base_images = runtime.request_image_parts();
-        let prior: Vec<&ImagePart> = base_images.iter().collect();
-        let images = match self.images.validate(&prompt.images, &prior) {
-            Ok(images) => images,
-            Err(message) => {
-                return emit(&serve_error(
-                    "invalid_image",
-                    message,
-                    false,
-                    Some(prompt.id),
-                    None,
-                ));
-            },
-        };
-        self.outstanding.insert(prompt.id.clone());
-        if !emit(&ServeFrame::PromptAccepted {
-            id: prompt.id.clone(),
-        })? {
-            return Ok(false);
+    }
+
+    fn cancel_reservations_action(&mut self, reason: &str) -> anyhow::Result<IdleAction> {
+        if self.cancel_reservations(reason)? {
+            Ok(IdleAction::Continue)
+        } else {
+            Ok(IdleAction::TransportClosed)
         }
-        self.pending_start = Some(QueuedPrompt::new(prompt.id, prompt.content, images));
+    }
+
+    fn commit_idle(&mut self, runtime: &SessionRuntime) -> anyhow::Result<IdleAction> {
+        loop {
+            let prior_parts = if self.admission.head_needs_budget() {
+                runtime.request_image_parts()
+            } else {
+                Vec::new()
+            };
+            let prior: Vec<&ImagePart> = prior_parts.iter().collect();
+            match self.admission.resolve_head(&prior, &mut self.outstanding) {
+                ResolvedHead::Wait => return Ok(IdleAction::Continue),
+                ResolvedHead::Rejected { id, message } => {
+                    if !emit(&serve_error(
+                        "invalid_image",
+                        message,
+                        false,
+                        Some(id),
+                        None,
+                    ))? {
+                        return Ok(IdleAction::TransportClosed);
+                    }
+                },
+                ResolvedHead::Accepted {
+                    id,
+                    content,
+                    images,
+                } => {
+                    if !emit(&ServeFrame::PromptAccepted { id: id.clone() })? {
+                        return Ok(IdleAction::TransportClosed);
+                    }
+                    self.pending_start = Some(QueuedPrompt::new(id, content, images));
+                    return Ok(IdleAction::StartTask);
+                },
+            }
+        }
+    }
+
+    fn cancel_reservations(&mut self, reason: &str) -> anyhow::Result<bool> {
+        let ids = self.admission.cancel_all(&mut self.outstanding);
+        for id in ids {
+            if !emit(&ServeFrame::PromptCancelled {
+                id,
+                reason: reason.to_string(),
+            })? {
+                return Ok(false);
+            }
+        }
         Ok(true)
     }
 
-    fn reject_duplicate(id: String) -> anyhow::Result<bool> {
-        emit(&serve_error(
-            "duplicate_prompt_id",
-            format!("prompt id '{id}' is already outstanding"),
-            false,
-            Some(id),
-            None,
-        ))
-    }
-
-    fn reject_frame(error: FrameError) -> anyhow::Result<bool> {
-        emit(&serve_error(
-            error.code,
-            error.message,
-            false,
-            None,
-            error.request_type,
-        ))
-    }
-
     async fn handle_idle_read_error(
+        &mut self,
         runtime: &mut SessionRuntime,
         message: &str,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<IdleAction> {
         drop(emit(&serve_error(
             "input_failed",
             format!("failed to read serve input: {message}"),
@@ -656,6 +764,7 @@ impl ServeLoop {
             None,
             None,
         )));
+        drop(self.cancel_reservations("input_failed"));
         runtime.shutdown_error().await;
         Err(anyhow::anyhow!("serve input failed: {message}"))
     }
@@ -705,9 +814,15 @@ impl ServeLoop {
 /// Run the serve control loop for a prepared runtime.
 pub async fn run(runtime: &mut SessionRuntime, resumed: bool) -> anyhow::Result<()> {
     let images = Arc::new(runtime.prompt_image_validator());
-    let mut state = ServeLoop::new(Arc::clone(&images));
+    let mut state = match ServeLoop::new(images) {
+        Ok(state) => state,
+        Err(error) => {
+            drop(emit_startup_error(&error));
+            return Err(error);
+        },
+    };
     let mut features = vec!["prompt_queue", "keep_queue", "prompt_cancelled"];
-    if images.supports_images() {
+    if state.admission.validator().supports_images() {
         features.push("image_attachments");
     }
     let ready = ServeFrame::Ready {
@@ -750,7 +865,10 @@ struct ActiveInputs<'a> {
     signals: &'a mut InterruptListeners,
     queue: &'a mut PromptQueue,
     outstanding: &'a mut HashSet<String>,
-    image_validator: &'a PromptImageValidator,
+    admission: &'a mut Admission,
+    input_events: &'a mut UnboundedReceiver<InputEvent>,
+    prepared_events: &'a mut Receiver<PrepareOutcome>,
+    base_images: &'a [ImagePart],
 }
 
 async fn wait_active(
@@ -758,7 +876,6 @@ async fn wait_active(
     prompt_id: &str,
     content: String,
     images: Vec<ImagePart>,
-    base_images: &[ImagePart],
     inputs: ActiveInputs<'_>,
 ) -> anyhow::Result<ActiveWait> {
     let ActiveInputs {
@@ -766,7 +883,10 @@ async fn wait_active(
         signals,
         queue,
         outstanding,
-        image_validator,
+        admission,
+        input_events,
+        prepared_events,
+        base_images,
     } = inputs;
     let control = Arc::new(ActiveTaskControl::new());
     let task = runtime.run_task(prompt_id, content, images, Arc::clone(&control));
@@ -784,32 +904,29 @@ async fn wait_active(
                     None => ActiveWait::Task(state),
                 });
             }
-            frame = inbound.recv(), if pending.is_none() => {
-                let event = match frame {
-                    Inbound::Line(line) => {
-                        match active_line(
-                            line.as_str(),
-                            queue,
-                            outstanding,
-                            image_validator,
-                            base_images,
-                        )? {
-                            Some(event) => event,
-                            None => continue,
-                        }
+            event = next_event(input_events, prepared_events), if pending.is_none() => {
+                if let Some(event) = handle_active_event(
+                    event,
+                    admission,
+                    queue,
+                    outstanding,
+                    base_images,
+                )? {
+                    admission.advance_epoch();
+                    if control.in_optional() {
+                        control.cancel();
+                        pending = Some(event);
+                    } else {
+                        return Ok(event);
                     }
-                    Inbound::Eof => ActiveWait::Shutdown("eof"),
-                    Inbound::ReadError(message) => ActiveWait::ReadError(message),
-                };
-                if control.in_optional() {
-                    control.cancel();
-                    pending = Some(event);
-                } else {
-                    return Ok(event);
                 }
+            }
+            frame = inbound.recv(), if pending.is_none() => {
+                route_inbound(frame, admission);
             }
             () = signals.wait(), if pending.is_none() => {
                 let event = ActiveWait::Signal;
+                admission.advance_epoch();
                 if control.in_optional() {
                     control.cancel();
                     pending = Some(event);
@@ -821,38 +938,56 @@ async fn wait_active(
     }
 }
 
-async fn wait_idle(inbound: &InputReceiver, signals: &mut InterruptListeners) -> IdleWait {
+async fn wait_idle(
+    inbound: &InputReceiver,
+    input_events: &mut UnboundedReceiver<InputEvent>,
+    prepared_events: &mut Receiver<PrepareOutcome>,
+    signals: &mut InterruptListeners,
+) -> IdleWait {
     tokio::select! {
         biased;
-        frame = inbound.recv() => IdleWait::Frame(frame),
+        event = next_event(input_events, prepared_events) => IdleWait::Admission(event),
+        frame = inbound.recv() => IdleWait::Input(frame),
         () = signals.wait() => IdleWait::Signal,
     }
 }
 
-fn active_line(
-    line: &str,
+fn route_inbound(inbound: Inbound, admission: &Admission) {
+    let job = match inbound {
+        Inbound::Line(line) => ParserJob::Line(line),
+        Inbound::Eof => ParserJob::Eof,
+        Inbound::ReadError(message) => ParserJob::ReadError(message),
+    };
+    if let Err(message) = admission.submit(job) {
+        admission.input_error(message);
+    }
+}
+
+fn handle_active_event(
+    event: AdmissionEvent,
+    admission: &mut Admission,
     queue: &mut PromptQueue,
     outstanding: &mut HashSet<String>,
-    image_validator: &PromptImageValidator,
     base_images: &[ImagePart],
 ) -> anyhow::Result<Option<ActiveWait>> {
-    match parse_frame(line) {
-        Ok(ClientFrame::Prompt(prompt)) => {
-            if !queue_prompt(prompt, queue, outstanding, image_validator, base_images)? {
+    match event {
+        AdmissionEvent::Input(InputEvent::Parsed(parsed)) => {
+            let ParsedInput { outcome, charge } = parsed;
+            let wait = handle_active_frame(outcome, admission, queue, outstanding, base_images)?;
+            drop(charge);
+            Ok(wait)
+        },
+        AdmissionEvent::Input(InputEvent::Eof) => Ok(Some(ActiveWait::Shutdown("eof"))),
+        AdmissionEvent::Input(InputEvent::ReadError(message)) => {
+            Ok(Some(ActiveWait::ReadError(message)))
+        },
+        AdmissionEvent::Prepared(outcome) => {
+            let queued_bytes = queue.bytes;
+            let rejected = admission.apply_prepared(outcome, queued_bytes, outstanding);
+            if !emit_queue_full(rejected)? {
                 return Ok(Some(ActiveWait::TransportClosed));
             }
-            Ok(None)
-        },
-        Ok(ClientFrame::Interrupt { keep_queue }) => Ok(Some(ActiveWait::Interrupt { keep_queue })),
-        Ok(ClientFrame::Shutdown) => Ok(Some(ActiveWait::Shutdown("shutdown"))),
-        Err(error) => {
-            if !emit(&serve_error(
-                error.code,
-                error.message,
-                false,
-                None,
-                error.request_type,
-            ))? {
+            if !commit_active_admissions(admission, queue, outstanding, base_images)? {
                 return Ok(Some(ActiveWait::TransportClosed));
             }
             Ok(None)
@@ -860,42 +995,144 @@ fn active_line(
     }
 }
 
-fn queue_prompt(
-    prompt: PromptInput,
+fn handle_active_frame(
+    outcome: Result<ClientFrame, FrameError>,
+    admission: &mut Admission,
     queue: &mut PromptQueue,
     outstanding: &mut HashSet<String>,
-    image_validator: &PromptImageValidator,
     base_images: &[ImagePart],
+) -> anyhow::Result<Option<ActiveWait>> {
+    match outcome {
+        Ok(ClientFrame::Prompt(prompt)) => {
+            admit_active_prompt(prompt, admission, queue, outstanding, base_images)
+        },
+        Ok(ClientFrame::Interrupt { keep_queue }) => Ok(Some(ActiveWait::Interrupt { keep_queue })),
+        Ok(ClientFrame::Shutdown) => Ok(Some(ActiveWait::Shutdown("shutdown"))),
+        Err(error) => reject_active_frame(error),
+    }
+}
+
+fn admit_active_prompt(
+    prompt: PromptInput,
+    admission: &mut Admission,
+    queue: &mut PromptQueue,
+    outstanding: &mut HashSet<String>,
+    base_images: &[ImagePart],
+) -> anyhow::Result<Option<ActiveWait>> {
+    if !admit_prompt_frame(prompt, admission, queue, outstanding)? {
+        return Ok(Some(ActiveWait::TransportClosed));
+    }
+    if !commit_active_admissions(admission, queue, outstanding, base_images)? {
+        return Ok(Some(ActiveWait::TransportClosed));
+    }
+    Ok(None)
+}
+
+fn reject_active_frame(error: FrameError) -> anyhow::Result<Option<ActiveWait>> {
+    if reject_frame(error)? {
+        Ok(None)
+    } else {
+        Ok(Some(ActiveWait::TransportClosed))
+    }
+}
+
+fn reject_frame_action(error: FrameError) -> anyhow::Result<IdleAction> {
+    if reject_frame(error)? {
+        Ok(IdleAction::Continue)
+    } else {
+        Ok(IdleAction::TransportClosed)
+    }
+}
+
+fn admit_prompt_frame(
+    prompt: PromptInput,
+    admission: &mut Admission,
+    queue: &PromptQueue,
+    outstanding: &mut HashSet<String>,
 ) -> anyhow::Result<bool> {
     if outstanding.contains(&prompt.id) {
-        return emit(&serve_error(
-            "duplicate_prompt_id",
-            format!("prompt id '{}' is already outstanding", prompt.id),
-            false,
-            Some(prompt.id),
-            None,
-        ));
+        return reject_duplicate(prompt.id);
     }
-    let mut prior: Vec<&ImagePart> = base_images.iter().collect();
-    for queued in &queue.prompts {
-        prior.extend(queued.images.iter());
+    if let Err(message) = admission.validator().check_request(&prompt.images) {
+        return reject_image(prompt.id, message);
     }
-    let images = match image_validator.validate(&prompt.images, &prior) {
-        Ok(images) => images,
-        Err(message) => {
-            return emit(&serve_error(
-                "invalid_image",
-                message,
-                false,
-                Some(prompt.id),
-                None,
-            ));
-        },
-    };
+    let initial_bytes = prompt_payload_bytes(&prompt.content, &prompt.images);
     let id = prompt.id.clone();
-    match queue.push(QueuedPrompt::new(prompt.id, prompt.content, images)) {
+    match admission.reserve(
+        prompt,
+        initial_bytes,
+        queue.prompts.len(),
+        queue.bytes,
+        outstanding,
+    ) {
+        ReserveOutcome::Reserved => Ok(true),
+        ReserveOutcome::QueueFull => emit(&serve_error(
+            "queue_full",
+            "the prompt queue is full".to_string(),
+            false,
+            Some(id),
+            None,
+        )),
+    }
+}
+
+fn prompt_payload_bytes(content: &str, sources: &[PromptImageSource]) -> usize {
+    let image_bytes = sources.iter().fold(0usize, |total, source| match source {
+        PromptImageSource::Base64 { data_base64, .. } => total.saturating_add(data_base64.len()),
+        PromptImageSource::Path { .. } | PromptImageSource::Blob { .. } => total,
+    });
+    content.len().saturating_add(image_bytes)
+}
+
+fn build_prior<'a>(base_images: &'a [ImagePart], queue: &'a PromptQueue) -> Vec<&'a ImagePart> {
+    let mut prior: Vec<&ImagePart> = base_images.iter().collect();
+    for prompt in &queue.prompts {
+        prior.extend(prompt.images.iter());
+    }
+    prior
+}
+
+fn commit_active_admissions(
+    admission: &mut Admission,
+    queue: &mut PromptQueue,
+    outstanding: &mut HashSet<String>,
+    base_images: &[ImagePart],
+) -> anyhow::Result<bool> {
+    loop {
+        let prior = build_prior(base_images, queue);
+        match admission.resolve_head(&prior, outstanding) {
+            ResolvedHead::Wait => return Ok(true),
+            ResolvedHead::Rejected { id, message } => {
+                drop(prior);
+                if !reject_image(id, message)? {
+                    return Ok(false);
+                }
+            },
+            ResolvedHead::Accepted {
+                id,
+                content,
+                images,
+            } => {
+                drop(prior);
+                if !enqueue_accepted_prompt(queue, outstanding, id, content, images)? {
+                    return Ok(false);
+                }
+            },
+        }
+    }
+}
+
+fn enqueue_accepted_prompt(
+    queue: &mut PromptQueue,
+    outstanding: &mut HashSet<String>,
+    id: String,
+    content: String,
+    images: Vec<ImagePart>,
+) -> anyhow::Result<bool> {
+    let prompt = QueuedPrompt::new(id, content, images);
+    let id = prompt.id.clone();
+    match queue.push(prompt) {
         Ok(position) => {
-            outstanding.insert(id.clone());
             if !emit(&ServeFrame::PromptAccepted { id: id.clone() })? {
                 return Ok(false);
             }
@@ -905,14 +1142,62 @@ fn queue_prompt(
                 queue_depth: queue.prompts.len(),
             })
         },
-        Err(prompt) => emit(&serve_error(
+        Err(prompt) => {
+            outstanding.remove(&prompt.id);
+            emit(&serve_error(
+                "queue_full",
+                "the prompt queue is full".to_string(),
+                false,
+                Some(prompt.id),
+                None,
+            ))
+        },
+    }
+}
+
+fn reject_duplicate(id: String) -> anyhow::Result<bool> {
+    emit(&serve_error(
+        "duplicate_prompt_id",
+        format!("prompt id '{id}' is already outstanding"),
+        false,
+        Some(id),
+        None,
+    ))
+}
+
+fn reject_image(id: String, message: String) -> anyhow::Result<bool> {
+    emit(&serve_error(
+        "invalid_image",
+        message,
+        false,
+        Some(id),
+        None,
+    ))
+}
+
+fn reject_frame(error: FrameError) -> anyhow::Result<bool> {
+    emit(&serve_error(
+        error.code,
+        error.message,
+        false,
+        None,
+        error.request_type,
+    ))
+}
+
+fn emit_queue_full(ids: Vec<String>) -> anyhow::Result<bool> {
+    for id in ids {
+        if !emit(&serve_error(
             "queue_full",
             "the prompt queue is full".to_string(),
             false,
-            Some(prompt.id),
+            Some(id),
             None,
-        )),
+        ))? {
+            return Ok(false);
+        }
     }
+    Ok(true)
 }
 
 const fn outcome_label(outcome: ServeTaskOutcome) -> &'static str {

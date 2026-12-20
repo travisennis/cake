@@ -19,12 +19,12 @@ pub(super) enum Inbound {
 
 pub(super) struct RawLine {
     text: String,
-    _charge: InputCharge,
+    charge: InputCharge,
 }
 
 impl RawLine {
-    pub(super) fn as_str(&self) -> &str {
-        &self.text
+    pub(super) fn into_parts(self) -> (String, InputCharge) {
+        (self.text, self.charge)
     }
 }
 
@@ -73,7 +73,7 @@ impl Drop for InputReceiver {
     }
 }
 
-struct InputCharge {
+pub(super) struct InputCharge {
     shared: Arc<InputShared>,
     bytes: usize,
     frames: usize,
@@ -130,10 +130,7 @@ impl InputCharge {
         };
         self.bytes = 0;
         self.frames = 0;
-        RawLine {
-            text,
-            _charge: charge,
-        }
+        RawLine { text, charge }
     }
 }
 

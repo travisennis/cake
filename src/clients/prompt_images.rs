@@ -99,21 +99,11 @@ impl PromptImageValidator {
         self.supports_images
     }
 
-    /// Resolve and validate every image reference for one prompt.
-    ///
-    /// `prior` is the image sequence in the projected request before this
-    /// prompt: retained history for an idle prompt, plus earlier queued
-    /// prompts while a task is active. Returns the inline images that will
-    /// join the user message, or a human-readable reason the prompt must be
-    /// rejected. The prompt is never accepted with some of its images silently
-    /// dropped.
-    pub(crate) fn validate(
-        &self,
-        sources: &[PromptImageSource],
-        prior: &[&ImagePart],
-    ) -> Result<Vec<ImagePart>, String> {
+    /// Reject prompt attachments the owner's fixed policy cannot accept at
+    /// all, before any image bytes are read.
+    pub(crate) fn check_request(&self, sources: &[PromptImageSource]) -> Result<(), String> {
         if sources.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         if !self.supports_images {
             return Err(format!(
@@ -127,6 +117,20 @@ impl PromptImageValidator {
                 sources.len(),
                 self.policy.max_images
             ));
+        }
+        Ok(())
+    }
+
+    /// Resolve every image reference for one prompt into inline images.
+    ///
+    /// Preparation performs the blocking file reads, base64 decode/encode,
+    /// media-type detection, and dimension probes without consulting the
+    /// projected request. The caller must apply [`Self::check_budget`] later
+    /// in admission order before accepting the prompt.
+    pub(crate) fn prepare(&self, sources: &[PromptImageSource]) -> Result<Vec<ImagePart>, String> {
+        self.check_request(sources)?;
+        if sources.is_empty() {
+            return Ok(Vec::new());
         }
 
         let mut images = Vec::with_capacity(sources.len());
@@ -148,7 +152,6 @@ impl PromptImageValidator {
             });
         }
 
-        self.check_budget(prior, &images)?;
         Ok(images)
     }
 
@@ -269,7 +272,21 @@ impl PromptImageValidator {
         Ok(())
     }
 
-    fn check_budget(&self, prior: &[&ImagePart], images: &[ImagePart]) -> Result<(), String> {
+    /// Plan the projected request for an already prepared prompt.
+    ///
+    /// `prior` is the image sequence in the projected request before this
+    /// prompt: retained history for an idle prompt, plus earlier queued
+    /// prompts while a task is active. Returns a human-readable reason the
+    /// prompt must be rejected if any of its own images would be omitted. The
+    /// prompt is never accepted with some of its images silently dropped.
+    pub(crate) fn check_budget(
+        &self,
+        prior: &[&ImagePart],
+        images: &[ImagePart],
+    ) -> Result<(), String> {
+        if images.is_empty() {
+            return Ok(());
+        }
         let slots: Vec<ImageSlot<'_>> = prior
             .iter()
             .copied()

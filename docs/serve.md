@@ -122,7 +122,7 @@ A reserved admission cancelled before acceptance receives `prompt_cancelled` wit
 {"type":"prompt_cancelled","id":"p2","reason":"interrupted"}
 ```
 
-This is the terminal outcome for an accepted prompt that never starts, or for a reserved admission cancelled before acceptance. The reason is a human-readable string. The current set is `interrupted`, `shutdown`, `eof`, and `setup_failed`; clients should tolerate additions.
+This is the terminal outcome for an accepted prompt that never starts, or for a reserved admission cancelled before acceptance. The reason is a human-readable string. The current set is `interrupted`, `shutdown`, `eof`, `setup_failed`, and `input_failed`; clients should tolerate additions.
 
 ### `serve_error`
 
@@ -170,7 +170,7 @@ An interrupted task, a limit failure, or another failed batch can leave a record
 
 A normal task emits `task_complete` then `idle`.
 
-An `interrupt` emits the active task's interrupted `task_complete`, then a `prompt_cancelled` for every queued prompt it clears, then `idle`. With `keep_queue: true` it emits no queue cancellations and starts the next queued prompt after `idle`.
+An `interrupt` emits the active task's interrupted `task_complete`, then a `prompt_cancelled` for every queued prompt it clears and every cancelled reservation, then `idle`. With `keep_queue: true` it emits no queue cancellations (reserved admissions are still cancelled) and starts the next queued prompt after `idle`.
 
 A `shutdown` frame or EOF with active work emits an interrupted `task_complete`, then `prompt_cancelled` for queued prompts and cancelled reservations, then `idle`, then any `SessionEnd` hook records, then exits `0`. A signal takes the same path with `SessionEnd(interrupted)` and exits `130`. A fatal failure emits a fatal `serve_error`, attempts `SessionEnd(error)`, and exits nonzero.
 
