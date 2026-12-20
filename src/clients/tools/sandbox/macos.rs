@@ -164,6 +164,21 @@ impl MacOsSandbox {
         profile.blank();
     }
 
+    /// Append the `LaunchServices` preference-domain read rule.
+    ///
+    /// `LaunchServices` resolves the user's default URL handler from the
+    /// `com.apple.LaunchServices` preference domain. The read-only path grant
+    /// for `~/Library/Preferences/com.apple.LaunchServices` covers direct plist
+    /// reads, and this preference-domain rule covers in-process `CFPreferences`
+    /// lookups.
+    fn append_launch_services_rules(profile: &mut SeatbeltProfileBuilder) {
+        profile.comment("LaunchServices default-handler preferences (read-only)");
+        profile.allow_raw(
+            "(allow user-preference-read (preference-domain \"com.apple.LaunchServices\"))",
+        );
+        profile.blank();
+    }
+
     /// Append the Git metadata prefix rules.
     ///
     /// The shared SCM read projection grants `~/.gitconfig` and `~/.gitignore`
@@ -334,6 +349,7 @@ impl MacOsSandbox {
             profile.blank();
         }
 
+        Self::append_launch_services_rules(&mut profile);
         Self::append_git_prefix_rules(&mut profile);
         Self::append_ssh_directory_rule(&mut profile);
         Self::append_ssh_agent_rules(&mut profile);

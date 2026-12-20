@@ -534,6 +534,9 @@ impl PathGrants {
                 PathBuf::from("/dev"),
                 PathBuf::from("/var"),
             ]);
+            if let Ok(safari) = PathBuf::from("/Applications/Safari.app").canonicalize() {
+                paths.push(safari);
+            }
         }
 
         #[cfg(target_os = "linux")]
@@ -555,6 +558,8 @@ impl PathGrants {
 
         if let Some(home) = home {
             paths.extend([home.join(".config/git"), home.join(".gitattributes")]);
+            #[cfg(target_os = "macos")]
+            paths.push(home.join("Library/Preferences/com.apple.LaunchServices"));
         }
 
         paths.into_iter().filter(|p| p.exists()).collect()
