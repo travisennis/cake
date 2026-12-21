@@ -1409,32 +1409,82 @@ impl CodingAssistant {
         loaded: &LoadedSettings,
         conversation: &ResolvedModelConfig,
         persisted: bool,
+        working_dir: &Path,
     ) -> anyhow::Result<Agent> {
         let mut policy = loaded.compaction;
+        let summarizer =
+            Self::resolve_active_compaction(loaded, conversation, persisted, &mut policy)?;
+        let agent = agent.with_compaction(policy, summarizer)?;
         if !policy.enabled {
-            return agent.with_compaction(policy, None);
+            return Ok(agent);
+        }
+        let instructions = Self::load_compaction_summary_instructions(loaded, working_dir)?;
+        Ok(agent.with_compaction_summary_instructions(instructions))
+    }
+
+    const fn compaction_policy_applies(
+        loaded: &LoadedSettings,
+        conversation: &ResolvedModelConfig,
+        persisted: bool,
+    ) -> bool {
+        loaded.compaction.enabled
+            && (loaded.compaction_enabled_explicit
+                || (persisted && conversation.model_config.context_window.is_some()))
+    }
+
+    fn resolve_active_compaction(
+        loaded: &LoadedSettings,
+        conversation: &ResolvedModelConfig,
+        persisted: bool,
+        policy: &mut crate::config::settings::CompactionPolicy,
+    ) -> anyhow::Result<Option<ResolvedModelConfig>> {
+        if !Self::compaction_policy_applies(loaded, conversation, persisted) {
+            policy.enabled = false;
+            return Ok(None);
         }
         let explicit = loaded.compaction_enabled_explicit;
-        if !explicit && (!persisted || conversation.model_config.context_window.is_none()) {
-            policy.enabled = false;
-            return agent.with_compaction(policy, None);
-        }
         let summarizer = match loaded.resolve_compaction_summarizer(conversation) {
             Ok(summarizer) => summarizer,
-            Err(_error) if !explicit => {
+            Err(_) if !explicit => {
                 policy.enabled = false;
-                return agent.with_compaction(policy, None);
+                return Ok(None);
             },
             Err(error) => return Err(error),
         };
-        if !explicit {
-            let summary_config = summarizer.as_ref().unwrap_or(conversation);
-            if crate::clients::compaction::validate_summary_backend(summary_config).is_err() {
-                policy.enabled = false;
-                return agent.with_compaction(policy, None);
-            }
+        if !explicit && !Self::summary_backend_valid(conversation, summarizer.as_ref()) {
+            policy.enabled = false;
+            return Ok(None);
         }
-        agent.with_compaction(policy, summarizer)
+        Ok(summarizer)
+    }
+
+    fn summary_backend_valid(
+        conversation: &ResolvedModelConfig,
+        summarizer: Option<&ResolvedModelConfig>,
+    ) -> bool {
+        crate::clients::compaction::validate_summary_backend(summarizer.unwrap_or(conversation))
+            .is_ok()
+    }
+
+    fn load_compaction_summary_instructions(
+        loaded: &LoadedSettings,
+        working_dir: &Path,
+    ) -> anyhow::Result<Option<String>> {
+        let Some(configured) = loaded.compaction_summary_instructions_file.as_deref() else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            !configured.trim().is_empty(),
+            "compaction summary_instructions_file must not be empty"
+        );
+        let path = resolve_run_path(Path::new(configured), working_dir);
+        let content = std::fs::read_to_string(&path).map_err(|error| {
+            anyhow::anyhow!(
+                "Failed to read compaction summary instructions file at {}: {error}",
+                path.display()
+            )
+        })?;
+        Ok(Some(content.trim().to_string()))
     }
 
     fn attach_persistence(
@@ -3627,6 +3677,7 @@ impl CodingAssistant {
             &resources.loaded,
             &run_session.resolved,
             run_session.persistence.is_some(),
+            &prepared.current_dir,
         )?;
         run_session
             .agent
@@ -4172,7 +4223,7 @@ async fn run_cli(args: CodingAssistant) -> std::process::ExitCode {
             Err(error) => return finish_run(Err(error.into())),
         },
     };
-    finish_run(args.run(&data_dir, &options).await)
+    finish_run(Box::pin(args.run(&data_dir, &options)).await)
 }
 
 #[tokio::main]

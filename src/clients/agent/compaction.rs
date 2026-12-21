@@ -784,6 +784,7 @@ impl Agent {
             invocation.anchors.invocation_start,
             &invocation.task_id,
             self.tool_projection_available(turn_mode),
+            self.summary_lookup.as_ref(),
         )
     }
 
@@ -841,6 +842,8 @@ impl Agent {
             model: self.model_identity(),
             cause,
             policy,
+            summary_instructions: self.compaction_summary_instructions.as_deref(),
+            summary_lookup: self.summary_lookup.as_ref(),
         })
     }
 

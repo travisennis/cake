@@ -281,6 +281,7 @@ struct CompactionSnapshot {
     summarizer_model: Option<String>,
     summarizer_profile: Option<String>,
     summarizer_reasoning_effort: Option<String>,
+    summary_instructions_file: Option<String>,
     effective: Option<CompactionEffectiveSnapshot>,
     validation_error: Option<String>,
 }
@@ -336,6 +337,7 @@ impl CompactionSnapshot {
             summarizer_reasoning_effort: summarizer
                 .reasoning_effort
                 .map(|effort| effort.as_str().to_string()),
+            summary_instructions_file: loaded.compaction_summary_instructions_file.clone(),
             effective,
             validation_error,
         }
@@ -1185,7 +1187,7 @@ impl ConfigReport {
         let compaction = &self.settings.compaction;
         _ = writeln!(
             output,
-            "  compaction: enabled={}, strategy={}, soft_tokens={}, soft_percent={}, mid_task_tokens={}, mid_task_percent={}, threshold_percent={}, trigger_tokens={}, keep_recent_tokens={}, summary_tokens={}, summary_timeout_secs={}",
+            "  compaction: enabled={}, strategy={}, soft_tokens={}, soft_percent={}, mid_task_tokens={}, mid_task_percent={}, threshold_percent={}, trigger_tokens={}, keep_recent_tokens={}, summary_tokens={}, summary_timeout_secs={}, summary_instructions_file={}",
             compaction.enabled,
             compaction.strategy.as_str(),
             option_label(compaction.soft_tokens, "unset"),
@@ -1197,6 +1199,7 @@ impl ConfigReport {
             compaction.keep_recent_tokens,
             compaction.summary_tokens,
             compaction.summary_timeout_secs,
+            option_label(compaction.summary_instructions_file.clone(), "unset"),
         );
         match (&compaction.effective, &compaction.validation_error) {
             (Some(effective), _) => {

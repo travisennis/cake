@@ -279,6 +279,7 @@ impl crate::CodingAssistant {
             },
             RunMode::NewSession | RunMode::Ephemeral => self.new_run(
                 inputs,
+                data_dir,
                 run_mode
                     .persists_session()
                     .then_some(SessionPersistencePlan::Create {
@@ -294,6 +295,7 @@ impl crate::CodingAssistant {
     fn prepare_assembly<'a>(
         &self,
         inputs: RunInputs<'a>,
+        data_dir: &'a DataDir,
         config: ModelConfig,
         model_config_name: String,
         provider_identity: ProviderIdentity,
@@ -306,6 +308,7 @@ impl crate::CodingAssistant {
         );
         Ok(SessionAssembly {
             inputs,
+            data_dir,
             resolved,
             model_config_name,
             effective_provider_identity: provider_identity,
@@ -316,10 +319,11 @@ impl crate::CodingAssistant {
 
     /// Resolve a restored session's model, verify its pinned provider
     /// identity, and rebuild the pair.
-    fn restored_run(
+    fn restored_run<'a>(
         &self,
         restored: Session,
-        inputs: RunInputs<'_>,
+        data_dir: &'a DataDir,
+        inputs: RunInputs<'a>,
         persistence: Option<SessionPersistencePlan>,
     ) -> anyhow::Result<RunSession> {
         let (config, model_config_name) = self.resolve_model_selection(
@@ -337,6 +341,7 @@ impl crate::CodingAssistant {
         )?;
         self.prepare_assembly(
             inputs,
+            data_dir,
             config,
             model_config_name,
             provider_identity,
@@ -361,7 +366,7 @@ impl crate::CodingAssistant {
             .ok_or_else(|| anyhow::anyhow!("Session {session_id} not found"))?;
         info!(target: "cake", "Resumed session: {}", restored.id);
         let persistence = (!read_only).then_some(SessionPersistencePlan::Append);
-        self.restored_run(restored, inputs, persistence)
+        self.restored_run(restored, data_dir, inputs, persistence)
     }
 
     /// `--fork`: start a fresh session seeded from a prior one.
@@ -389,6 +394,7 @@ impl crate::CodingAssistant {
         )?;
         self.prepare_assembly(
             inputs,
+            data_dir,
             config,
             model_config_name,
             provider_identity,
@@ -400,16 +406,24 @@ impl crate::CodingAssistant {
     }
 
     /// New and ephemeral runs: start fresh from the CLI-selected model.
-    fn new_run(
+    fn new_run<'a>(
         &self,
-        inputs: RunInputs<'_>,
+        inputs: RunInputs<'a>,
+        data_dir: &'a DataDir,
         persistence: Option<SessionPersistencePlan>,
     ) -> anyhow::Result<RunSession> {
         let (config, model_config_name) =
             self.resolve_configured_model(inputs.models, inputs.default_model)?;
         let provider_identity = provider_identity::build(&config, &model_config_name)?;
-        self.prepare_assembly(inputs, config, model_config_name, provider_identity, false)?
-            .assemble(RunOrigin::New { persistence })
+        self.prepare_assembly(
+            inputs,
+            data_dir,
+            config,
+            model_config_name,
+            provider_identity,
+            false,
+        )?
+        .assemble(RunOrigin::New { persistence })
     }
 }
 
@@ -543,6 +557,7 @@ struct SessionSeed {
 /// One owner for the shared Agent and Session builder chain.
 struct SessionAssembly<'a> {
     inputs: RunInputs<'a>,
+    data_dir: &'a DataDir,
     resolved: ResolvedModelConfig,
     model_config_name: String,
     effective_provider_identity: ProviderIdentity,
@@ -579,6 +594,7 @@ impl SessionAssembly<'_> {
         let seed = match origin {
             RunOrigin::New { persistence } => {
                 let id = agent.session_id();
+                agent = agent.with_session_transcript_path(self.data_dir.session_path(id));
                 info!(target: "cake", "New session: {id}");
                 SessionSeed {
                     id,
@@ -599,6 +615,7 @@ impl SessionAssembly<'_> {
                 let stored_prompt_prefixes = restored.stored_prompt_prefixes();
                 let id = restored.id;
                 agent = agent
+                    .with_session_transcript_path(self.data_dir.session_path(id))
                     .with_active_mcp_tools(restored.activated_mcp_tools())
                     .with_context_seed(restored.context_seed())
                     .map_err(|error| anyhow::anyhow!("Cannot restore session {id}: {error:#}"))?
@@ -620,6 +637,7 @@ impl SessionAssembly<'_> {
                 let stored_prompt_prefixes = restored.stored_prompt_prefixes();
                 let id = agent.session_id();
                 agent = agent
+                    .with_session_transcript_path(self.data_dir.session_path(id))
                     .with_active_mcp_tools(restored.activated_mcp_tools())
                     .with_context_seed(restored.context_seed().for_session(id.to_string()))
                     .map_err(|error| {

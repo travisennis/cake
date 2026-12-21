@@ -275,9 +275,10 @@ impl Agent {
         if images.is_empty() {
             return Ok(());
         }
-        let history = self
-            .conversation
-            .request_context(self.tool_projection_available(TurnMode::Normal));
+        let history = self.conversation.request_context(
+            self.tool_projection_available(TurnMode::Normal),
+            self.summary_lookup.as_ref(),
+        );
         let plan = plan_prompt_images(&history, images, &self.image_policy)?;
         let total = plan.entries.len();
         anyhow::ensure!(
@@ -376,9 +377,10 @@ impl Agent {
         &self,
         turn_mode: TurnMode,
     ) -> anyhow::Result<Cow<'_, [ConversationItem]>> {
-        let history = self
-            .conversation
-            .request_context(self.tool_projection_available(turn_mode));
+        let history = self.conversation.request_context(
+            self.tool_projection_available(turn_mode),
+            self.summary_lookup.as_ref(),
+        );
         if self.config.model_config.supports_images {
             Ok(prune_request_with_plan(history, &self.image_policy)?.history)
         } else {
@@ -1313,9 +1315,10 @@ impl Agent {
             .streaming_sink()
             .map(|sink| MessageDeltaSink::new(sink, self.task_id.to_string()));
         let config = &self.config;
-        let history = self
-            .conversation
-            .request_context(self.tool_projection_available(turn_mode));
+        let history = self.conversation.request_context(
+            self.tool_projection_available(turn_mode),
+            self.summary_lookup.as_ref(),
+        );
         let mut consumed_sources = Vec::new();
         let history = if self.config.model_config.supports_images {
             let request = prune_request_with_plan(history, &self.image_policy)?;

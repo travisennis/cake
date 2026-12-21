@@ -428,8 +428,8 @@ impl Settings {
     /// Return a copy with every authority-bearing project key removed.
     ///
     /// Low-authority fields (`default_model`, `[limits]`, `[images]`,
-    /// `[compaction]`, narrowing `[tools].enabled`, profile selection, and
-    /// skill filters) are preserved.
+    /// `[compaction]` except `summary_instructions_file`, narrowing
+    /// `[tools].enabled`, profile selection, and skill filters) are preserved.
     #[must_use]
     pub fn without_authority(&self) -> Self {
         let mut stripped = self.clone();
@@ -443,6 +443,9 @@ impl Settings {
         if let Some(tools) = &mut stripped.tools {
             tools.bash = None;
         }
+        if let Some(compaction) = &mut stripped.compaction {
+            compaction.summary_instructions_file = None;
+        }
         for profile in stripped.profiles.values_mut() {
             profile.gates.clear();
             profile.directories.clear();
@@ -450,6 +453,9 @@ impl Settings {
             profile.system_prompt = None;
             profile.skills.path = None;
             profile.tools.bash = None;
+            if let Some(compaction) = &mut profile.compaction {
+                compaction.summary_instructions_file = None;
+            }
         }
         stripped
     }
@@ -511,6 +517,13 @@ impl ProjectAuthority {
         {
             keys.push("[skills].path".to_string());
         }
+        if settings
+            .compaction
+            .as_ref()
+            .is_some_and(|compaction| compaction.summary_instructions_file.is_some())
+        {
+            keys.push("[compaction].summary_instructions_file".to_string());
+        }
         keys
     }
 
@@ -565,6 +578,15 @@ impl ProjectAuthority {
         }
         if profile.skills.path.is_some() {
             keys.push(format!("[profiles.{name}.skills].path"));
+        }
+        if profile
+            .compaction
+            .as_ref()
+            .is_some_and(|compaction| compaction.summary_instructions_file.is_some())
+        {
+            keys.push(format!(
+                "[profiles.{name}.compaction].summary_instructions_file"
+            ));
         }
         keys
     }
@@ -968,6 +990,9 @@ pub struct CompactionSettingsOverlay {
     /// Reasoning effort override for checkpoint summaries.
     #[serde(default)]
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Path to a file that replaces the built-in base summary instructions.
+    #[serde(default)]
+    pub summary_instructions_file: Option<String>,
 }
 
 impl CompactionSettingsOverlay {
@@ -1021,6 +1046,10 @@ impl CompactionSettingsOverlay {
         merge_present(&mut self.model, incoming.model);
         merge_present(&mut self.profile, incoming.profile);
         merge_present(&mut self.reasoning_effort, incoming.reasoning_effort);
+        merge_present(
+            &mut self.summary_instructions_file,
+            incoming.summary_instructions_file,
+        );
     }
 
     /// Apply the compiled defaults to every absent key.
@@ -1736,6 +1765,8 @@ pub struct LoadedSettings {
     pub compaction_enabled_explicit: bool,
     /// Configured summarizer selection for automatic compaction.
     pub compaction_summarizer: CompactionSummarizerSettings,
+    /// Configured file that replaces the built-in base summary instructions.
+    pub compaction_summary_instructions_file: Option<String>,
     /// Effective `default_model` for every named profile after profile
     /// overlays, used by `[compaction] profile`.
     pub profile_default_models: HashMap<String, Option<String>>,
@@ -2924,6 +2955,8 @@ impl SettingsAccumulator {
             .collect();
         let compaction_enabled_explicit = self.compaction.enabled.is_some();
         let compaction_summarizer = self.compaction.resolve_summarizer();
+        let compaction_summary_instructions_file =
+            self.compaction.summary_instructions_file.clone();
         LoadedSettings {
             gates: self.gates,
             models: self.models,
@@ -2942,6 +2975,7 @@ impl SettingsAccumulator {
             compaction: self.compaction.resolve(),
             compaction_enabled_explicit,
             compaction_summarizer,
+            compaction_summary_instructions_file,
             profile_default_models,
             warnings: self.warnings,
         }

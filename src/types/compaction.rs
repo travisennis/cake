@@ -38,6 +38,67 @@ pub const MAX_CHECKPOINT_RECORD_BYTES: usize = 8 * 1024 * 1024;
 pub const HISTORICAL_SUMMARY_MARKER: &str = "[Historical context summary of earlier work in this session. It is reference material, \
      not a new user request.]";
 
+/// Fixed prefix of the Cake-supplied note that identifies the active session
+/// transcript beside a projected historical summary.
+pub const HISTORICAL_SUMMARY_LOOKUP_PREFIX: &str =
+    "[Session lookup supplied by Cake outside the generated summary: ";
+
+/// Active-session identity used to recover omitted detail from a transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoricalSummaryLookup {
+    /// Active session UUID.
+    pub session_id: String,
+    /// Transcript path of the active session.
+    pub transcript_path: PathBuf,
+}
+
+impl HistoricalSummaryLookup {
+    /// Build the lookup identity for one active session.
+    pub fn new(session_id: impl Into<String>, transcript_path: PathBuf) -> Self {
+        Self {
+            session_id: session_id.into(),
+            transcript_path,
+        }
+    }
+}
+
+/// Build the deterministic Cake-supplied note that points to the active
+/// transcript without entering the generated summary.
+pub fn historical_summary_lookup_note(lookup: &HistoricalSummaryLookup) -> String {
+    let path = serde_json::Value::String(lookup.transcript_path.to_string_lossy().into_owned())
+        .to_string();
+    format!(
+        "{HISTORICAL_SUMMARY_LOOKUP_PREFIX}session_id={}; transcript_path={path}; use Bash or \
+         another available reader under existing permissions to inspect the transcript when the \
+         summary omits details.]",
+        lookup.session_id
+    )
+}
+
+/// The historical-summary marker plus the optional lookup note.
+pub fn historical_summary_prefix(lookup: Option<&HistoricalSummaryLookup>) -> String {
+    let mut prefix = String::from(HISTORICAL_SUMMARY_MARKER);
+    if let Some(lookup) = lookup {
+        prefix.push_str("\n\n");
+        prefix.push_str(&historical_summary_lookup_note(lookup));
+    }
+    prefix
+}
+
+/// Return the generated summary text from a projected historical summary.
+pub fn historical_summary_text(content: &str) -> Option<&str> {
+    let rest = content.strip_prefix(HISTORICAL_SUMMARY_MARKER)?;
+    let rest = rest
+        .strip_prefix("\n\n")
+        .or_else(|| rest.strip_prefix('\n'))
+        .unwrap_or(rest);
+    if rest.starts_with(HISTORICAL_SUMMARY_LOOKUP_PREFIX) {
+        let (_, after_note) = rest.split_once('\n').unwrap_or((rest, ""));
+        return Some(after_note.strip_prefix('\n').unwrap_or(after_note));
+    }
+    Some(rest)
+}
+
 /// What caused a checkpoint to be written.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1218,6 +1279,7 @@ pub fn project_context(
     history: &[ConversationItem],
     checkpoint: Option<&CompactionData>,
     boundary: usize,
+    lookup: Option<&HistoricalSummaryLookup>,
 ) -> Vec<ConversationItem> {
     let Some(checkpoint) = checkpoint else {
         return history.to_vec();
@@ -1226,7 +1288,7 @@ pub fn project_context(
     let prompt_len = prompt_context_prefix_len(history);
     let mut projected = Vec::with_capacity(checkpoint.retained.len() + history.len() + 1);
     projected.extend(history[..prompt_len].iter().cloned());
-    projected.push(historical_summary_item(checkpoint));
+    projected.push(historical_summary_item(checkpoint, lookup));
     projected.extend(
         checkpoint
             .retained
@@ -1260,11 +1322,18 @@ pub fn prompt_context_prefix_len(items: &[ConversationItem]) -> usize {
 ///
 /// Checkpoint preparation and the projector share this shape so the summary a
 /// checkpoint summarizes is the exact record the next request already saw.
-pub fn historical_summary_record(checkpoint: &CompactionData) -> RetainedRecord {
+pub fn historical_summary_record(
+    checkpoint: &CompactionData,
+    lookup: Option<&HistoricalSummaryLookup>,
+) -> RetainedRecord {
     RetainedRecord {
         record: RetainedConversationRecord::Message(MessageData {
             role: Role::User,
-            content: format!("{HISTORICAL_SUMMARY_MARKER}\n\n{}", checkpoint.summary),
+            content: format!(
+                "{}\n\n{}",
+                historical_summary_prefix(lookup),
+                checkpoint.summary
+            ),
             id: None,
             status: None,
             timestamp: Some(checkpoint.timestamp),
@@ -1280,6 +1349,9 @@ pub fn historical_summary_record(checkpoint: &CompactionData) -> RetainedRecord 
 }
 
 /// The summary as a clearly marked user-role historical message.
-fn historical_summary_item(checkpoint: &CompactionData) -> ConversationItem {
-    historical_summary_record(checkpoint).to_conversation_item()
+fn historical_summary_item(
+    checkpoint: &CompactionData,
+    lookup: Option<&HistoricalSummaryLookup>,
+) -> ConversationItem {
+    historical_summary_record(checkpoint, lookup).to_conversation_item()
 }

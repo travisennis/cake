@@ -634,6 +634,7 @@ const DEFAULT_SETTINGS: &str = r#"# Cake project settings, created by `cake init
 # model = "cheap-model"    # [[models]] entry used for checkpoint summaries
 # profile = "review"       # profile whose default_model selects the summary model
 # reasoning_effort = "low" # summary-call effort override
+# summary_instructions_file = "compaction-summary.md" # replaces built-in base instructions; authority-bearing in project settings
 "#;
 
 /// Generated inert `.cake/hooks.json.example` content.

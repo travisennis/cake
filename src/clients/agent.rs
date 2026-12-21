@@ -39,6 +39,7 @@ use crate::session_telemetry::{
     GateTelemetrySink, ProviderTermination, SessionTelemetryContext, SessionTelemetryRecord,
     SessionTelemetrySettings, SessionTelemetryWriter, SharedSessionTelemetryWriter,
 };
+use crate::types::compaction::HistoricalSummaryLookup;
 use crate::types::{
     ApiAttemptTerminalClass, ConversationItem, ImagePart, MessageAbortedData, PromptPrefixData,
     PromptPrefixDecision, ReplaySafety, ReportedUsage, Role, SessionRecord, StreamRecord,
@@ -286,6 +287,8 @@ pub struct Agent {
     tool_outputs: Arc<ToolOutputStore>,
     /// Session ID for tracking
     session_id: uuid::Uuid,
+    /// Active-session lookup identity projected beside historical summaries.
+    summary_lookup: Option<HistoricalSummaryLookup>,
     /// Task ID for the current CLI invocation.
     task_id: uuid::Uuid,
     /// Serve prompt ID that started the current task. `None` in one-shot
@@ -325,6 +328,8 @@ pub struct Agent {
     /// falls back to the conversation configuration. Boxed to keep the agent
     /// struct and run future small.
     compaction_summarizer_config: Option<Box<ResolvedModelConfig>>,
+    /// Custom base instructions replacing the built-in summary prompts.
+    compaction_summary_instructions: Option<String>,
     /// The configured policy after model-window validation and clamping.
     resolved_compaction_policy: Option<ResolvedCompactionPolicy>,
     /// Latest invocation anchors used for task-end compaction.
@@ -417,6 +422,7 @@ impl Agent {
             tool_context,
             tool_outputs,
             session_id,
+            summary_lookup: None,
             task_id: uuid::Uuid::new_v4(),
             prompt_id: None,
             model_config_name: None,
@@ -430,6 +436,7 @@ impl Agent {
             image_policy: ResolvedImagePolicy::defaults(),
             compaction_policy: None,
             compaction_summarizer_config: None,
+            compaction_summary_instructions: None,
             resolved_compaction_policy: None,
             compaction_anchors: None,
             compaction_retry: compaction::CompactionRetryState::default(),
@@ -1266,9 +1273,24 @@ impl Agent {
     /// Use this when continuing a previous session to preserve the session ID.
     pub fn with_session_id(mut self, id: uuid::Uuid) -> Self {
         self.session_id = id;
+        if let Some(lookup) = &mut self.summary_lookup {
+            lookup.session_id = id.to_string();
+        }
         if let Some(telemetry) = &mut self.telemetry {
             telemetry.context.session_id = id.to_string();
         }
+        self
+    }
+
+    /// Set the active session's transcript path for compacted-history lookup.
+    ///
+    /// The deterministic lookup note uses the current session ID at projection
+    /// time, so this stays aligned after [`Self::with_session_id`].
+    pub fn with_session_transcript_path(mut self, path: PathBuf) -> Self {
+        self.summary_lookup = Some(HistoricalSummaryLookup::new(
+            self.session_id.to_string(),
+            path,
+        ));
         self
     }
 
@@ -1451,6 +1473,15 @@ impl Agent {
         )
     }
 
+    /// Replace the built-in base summary instructions for checkpoint summaries.
+    ///
+    /// Mandatory budget guidance, return-only wrapping, corrections, and final
+    /// validation remain independent of the supplied text.
+    pub fn with_compaction_summary_instructions(mut self, instructions: Option<String>) -> Self {
+        self.compaction_summary_instructions = instructions;
+        self
+    }
+
     /// Validate and apply the loaded automatic compaction policy and an
     /// optional separate summarizer configuration.
     ///
@@ -1565,7 +1596,7 @@ impl Agent {
     /// stored session.
     pub(crate) fn history_image_count(&self) -> usize {
         self.conversation
-            .request_context(false)
+            .request_context(false, self.summary_lookup.as_ref())
             .iter()
             .map(ConversationItem::image_count)
             .sum()
@@ -1579,7 +1610,10 @@ impl Agent {
     /// task future borrows the conversation.
     pub(crate) fn request_image_parts(&self) -> Vec<ImagePart> {
         self.conversation
-            .request_context(self.tool_projection_available(TurnMode::Normal))
+            .request_context(
+                self.tool_projection_available(TurnMode::Normal),
+                self.summary_lookup.as_ref(),
+            )
             .iter()
             .flat_map(|item| match item {
                 ConversationItem::Message { images, .. }

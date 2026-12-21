@@ -8,8 +8,8 @@ use crate::clients::compaction::{ImageConsumption, InvocationPin, InvocationPinK
 use crate::clients::tool_output::{self, ToolOutputEntry, ToolOutputProjection};
 use crate::types::compaction::prompt_context_prefix_len;
 use crate::types::compaction::{
-    MessageOrigin, PinReason, RetainedConversationRecord, RetainedRecord, SkillRead,
-    historical_summary_record,
+    HistoricalSummaryLookup, MessageOrigin, PinReason, RetainedConversationRecord, RetainedRecord,
+    SkillRead, historical_summary_record,
 };
 use crate::types::session::{FunctionCallData, FunctionCallOutputData, MessageData, ReasoningData};
 use crate::types::{
@@ -489,18 +489,19 @@ impl ConversationState {
     pub(super) fn request_context(
         &self,
         project_tool_outputs: bool,
+        summary_lookup: Option<&HistoricalSummaryLookup>,
     ) -> Cow<'_, [ConversationItem]> {
         if !project_tool_outputs {
-            return self.base_request_context();
+            return self.base_request_context(summary_lookup);
         }
         let source_refs = self.project_source_refs();
         if !source_refs
             .iter()
             .any(|source_ref| self.projection_for(*source_ref).is_some())
         {
-            return self.base_request_context();
+            return self.base_request_context(summary_lookup);
         }
-        let base = self.base_request_context();
+        let base = self.base_request_context(summary_lookup);
         let mut projected = base.into_owned();
         for (index, source_ref) in source_refs.iter().enumerate() {
             let Some(projection) = self.projection_for(*source_ref) else {
@@ -515,7 +516,10 @@ impl ConversationState {
         Cow::Owned(projected)
     }
 
-    fn base_request_context(&self) -> Cow<'_, [ConversationItem]> {
+    fn base_request_context(
+        &self,
+        summary_lookup: Option<&HistoricalSummaryLookup>,
+    ) -> Cow<'_, [ConversationItem]> {
         self.checkpoint.as_ref().map_or_else(
             || Cow::Borrowed(self.records.items()),
             |checkpoint| {
@@ -523,6 +527,7 @@ impl ConversationState {
                     self.records.items(),
                     Some(checkpoint.checkpoint()),
                     checkpoint.boundary(),
+                    summary_lookup,
                 ))
             },
         )
@@ -570,10 +575,11 @@ impl ConversationState {
         invocation_start: usize,
         current_task_id: &str,
         project_tool_outputs: bool,
+        summary_lookup: Option<&HistoricalSummaryLookup>,
     ) -> anyhow::Result<PreparationSource> {
         self.ensure_current_user(current_user_raw, invocation_start)?;
         let (records, projections, source_refs, image_consumption) =
-            self.project_preparation_records(project_tool_outputs)?;
+            self.project_preparation_records(project_tool_outputs, summary_lookup)?;
         let current_user_input = self.source_index_for_user(current_user_raw, &source_refs)?;
         let invocation_pins = self.invocation_pins(
             current_user_input,
@@ -664,6 +670,7 @@ impl ConversationState {
     fn project_preparation_records(
         &self,
         project_tool_outputs: bool,
+        summary_lookup: Option<&HistoricalSummaryLookup>,
     ) -> anyhow::Result<(
         Vec<RetainedRecord>,
         Vec<Option<Arc<str>>>,
@@ -688,7 +695,7 @@ impl ConversationState {
                         anyhow::anyhow!("summary source has no active checkpoint")
                     })?;
                     (
-                        historical_summary_record(checkpoint.checkpoint()),
+                        historical_summary_record(checkpoint.checkpoint(), summary_lookup),
                         ImageConsumption::Consumed,
                     )
                 },

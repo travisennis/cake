@@ -45,9 +45,9 @@ use crate::config::settings::{
 };
 use crate::types::compaction::{
     CompactionCause, CompactionData, CompactionEndData, CompactionStartData, CompactionStatus,
-    CompactionTrigger, EffectiveCompactionStrategy, EstimateBasis, MAX_CHECKPOINT_RECORD_BYTES,
-    MAX_COMPACTION_REASON_BYTES, ModelIdentity, SummaryFailureClass, SummaryUsage,
-    bounded_compaction_reason,
+    CompactionTrigger, EffectiveCompactionStrategy, EstimateBasis, HistoricalSummaryLookup,
+    MAX_CHECKPOINT_RECORD_BYTES, MAX_COMPACTION_REASON_BYTES, ModelIdentity, SummaryFailureClass,
+    SummaryUsage, bounded_compaction_reason,
 };
 use crate::types::session::{
     ApiAttemptTerminalClass, SessionRecord, TurnUsageData, TurnUsagePurpose,
@@ -270,6 +270,7 @@ struct ConfiguredPolicy {
     summarizer_model: Option<String>,
     summarizer_profile: Option<String>,
     summarizer_reasoning_effort: Option<String>,
+    summary_instructions_file: Option<String>,
 }
 
 impl ConfiguredPolicy {
@@ -290,6 +291,7 @@ impl ConfiguredPolicy {
             summarizer_reasoning_effort: summarizer
                 .reasoning_effort
                 .map(|effort| effort.as_str().to_string()),
+            summary_instructions_file: loaded.compaction_summary_instructions_file.clone(),
         }
     }
 }
@@ -850,7 +852,7 @@ fn build_session_report(
         }
     }
     let retry_state = RetryStateReport::build(&session, resolved);
-    let projection = build_projection_report(&session, loaded, model, uuid);
+    let projection = build_projection_report(&session, loaded, model, data_dir, uuid);
     if let Some(error) = &projection.error {
         checks.push(DiagnosticCheck::warning(
             CHECK_COMPACTION_PROJECTION,
@@ -1476,6 +1478,7 @@ fn build_projection_report(
     session: &Session,
     loaded: &LoadedSettings,
     model: &ModelSummary,
+    data_dir: &DataDir,
     uuid: Uuid,
 ) -> ProjectionOutcome {
     let latest_task_id = session
@@ -1500,6 +1503,8 @@ fn build_projection_report(
         reasoning_effort: None,
     };
     let seed = session.context_seed();
+    let summary_lookup =
+        HistoricalSummaryLookup::new(uuid.to_string(), data_dir.session_path(uuid));
     let input = ProjectionDiagnosticInput {
         seed: &seed,
         current_task_id: latest_task_id.unwrap_or_default(),
@@ -1510,6 +1515,7 @@ fn build_projection_report(
         context_window: model.context_window,
         supports_images: model.supports_images,
         image_policy: &loaded.images,
+        summary_lookup: Some(&summary_lookup),
     };
     match compaction::projection_diagnostic(&input) {
         Ok(diagnostic) => ProjectionOutcome {
@@ -1646,10 +1652,11 @@ fn format_configuration(config: &ConfigurationReport, output: &mut String) {
     );
     _ = writeln!(
         output,
-        "  summarizer: model={} profile={} reasoning_effort={}",
+        "  summarizer: model={} profile={} reasoning_effort={} summary_instructions_file={}",
         text(config.configured.summarizer_model.as_deref()),
         text(config.configured.summarizer_profile.as_deref()),
-        text(config.configured.summarizer_reasoning_effort.as_deref())
+        text(config.configured.summarizer_reasoning_effort.as_deref()),
+        text(config.configured.summary_instructions_file.as_deref())
     );
     format_effective_policy(config, output);
     format_strategy(config, output);
