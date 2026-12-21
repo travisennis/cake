@@ -184,19 +184,21 @@ impl PromptQueue {
     }
 }
 
-enum ActiveWait {
-    Task(TaskRunState),
-    TaskWithPending {
-        state: TaskRunState,
-        pending: Box<Self>,
-    },
-    Interrupt {
-        keep_queue: bool,
-    },
+enum PendingControl {
+    Interrupt { keep_queue: bool },
     Shutdown(&'static str),
     Signal,
     ReadError(String),
     TransportClosed,
+}
+
+enum ActiveWait {
+    Task(TaskRunState),
+    TaskWithPending {
+        state: TaskRunState,
+        pending: PendingControl,
+    },
+    Control(PendingControl),
 }
 
 enum IdleWait {
@@ -294,23 +296,34 @@ impl ServeLoop {
         wait: ActiveWait,
     ) -> anyhow::Result<bool> {
         match wait {
-            ActiveWait::Task(state) => self.handle_task(runtime, prompt_id, state).await,
+            ActiveWait::Task(state) => self.handle_task(runtime, prompt_id, state, None).await,
             ActiveWait::TaskWithPending { state, pending } => {
-                self.handle_task_with_pending(runtime, prompt_id, state, *pending)
+                self.handle_task(runtime, prompt_id, state, Some(pending))
                     .await
             },
-            ActiveWait::Interrupt { keep_queue } => {
+            ActiveWait::Control(control) => self.handle_control(runtime, prompt_id, control).await,
+        }
+    }
+
+    async fn handle_control(
+        &mut self,
+        runtime: &mut SessionRuntime,
+        prompt_id: &str,
+        control: PendingControl,
+    ) -> anyhow::Result<bool> {
+        match control {
+            PendingControl::Interrupt { keep_queue } => {
                 self.handle_interrupt(runtime, prompt_id, keep_queue).await
             },
-            ActiveWait::Shutdown(reason) => {
+            PendingControl::Shutdown(reason) => {
                 self.handle_shutdown(runtime, prompt_id, reason).await?;
                 Ok(false)
             },
-            ActiveWait::Signal => self.handle_signal(runtime, prompt_id).await,
-            ActiveWait::ReadError(message) => {
+            PendingControl::Signal => self.handle_signal(runtime, prompt_id).await,
+            PendingControl::ReadError(message) => {
                 self.handle_read_error(runtime, prompt_id, &message).await
             },
-            ActiveWait::TransportClosed => self.handle_transport_closed(runtime).await,
+            PendingControl::TransportClosed => self.handle_transport_closed(runtime).await,
         }
     }
 
@@ -348,22 +361,26 @@ impl ServeLoop {
         runtime: &mut SessionRuntime,
         prompt_id: &str,
         state: TaskRunState,
+        pending: Option<PendingControl>,
     ) -> anyhow::Result<bool> {
         match state {
             TaskRunState::Completed(outcome) => {
                 self.last_task_id = Some(runtime.task_id.to_string());
-                if !emit_idle(self.last_task_id.as_deref(), outcome_label(outcome))? {
-                    runtime.shutdown_success().await;
-                    return Ok(false);
-                }
-                Ok(true)
+                self.complete_task(runtime, prompt_id, outcome, pending)
+                    .await
             },
             TaskRunState::NeverStarted(error) => {
                 if !self.handle_never_started(prompt_id, &error)? {
                     runtime.shutdown_success().await;
                     return Ok(false);
                 }
-                Ok(true)
+                match pending {
+                    Some(control) => {
+                        self.apply_pending_after_task(runtime, prompt_id, control, None)
+                            .await
+                    },
+                    None => Ok(true),
+                }
             },
             TaskRunState::Fatal(error) => {
                 drop(emit(&fatal_error(prompt_id, &error)));
@@ -377,75 +394,67 @@ impl ServeLoop {
         }
     }
 
-    async fn handle_task_with_pending(
-        &mut self,
-        runtime: &mut SessionRuntime,
-        prompt_id: &str,
-        state: TaskRunState,
-        pending: ActiveWait,
-    ) -> anyhow::Result<bool> {
-        match state {
-            TaskRunState::Completed(outcome) => {
-                self.last_task_id = Some(runtime.task_id.to_string());
-                self.complete_task_with_pending(runtime, prompt_id, outcome, pending)
-                    .await
-            },
-            TaskRunState::Fatal(error) => {
-                drop(emit(&fatal_error(prompt_id, &error)));
-                runtime.shutdown_error().await;
-                Err(error)
-            },
-            TaskRunState::TransportClosed => {
-                runtime.shutdown_success().await;
-                Ok(false)
-            },
-            TaskRunState::NeverStarted(error) => {
-                if !self.handle_never_started(prompt_id, &error)? {
-                    runtime.shutdown_success().await;
-                    return Ok(false);
-                }
-                self.apply_pending_after_optional(runtime, prompt_id, pending)
-                    .await
-            },
-        }
-    }
-
-    async fn complete_task_with_pending(
+    async fn complete_task(
         &mut self,
         runtime: &mut SessionRuntime,
         prompt_id: &str,
         outcome: ServeTaskOutcome,
-        pending: ActiveWait,
+        pending: Option<PendingControl>,
     ) -> anyhow::Result<bool> {
         let label = outcome_label(outcome);
-        let last_task_id = self.last_task_id.clone();
+        if let Some(control) = pending {
+            return self
+                .apply_pending_after_task(runtime, prompt_id, control, Some(label))
+                .await;
+        }
+        if !emit_idle(self.last_task_id.as_deref(), label)? {
+            runtime.shutdown_success().await;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn emit_pending_idle(&self, outcome: Option<&'static str>) -> anyhow::Result<bool> {
+        outcome.map_or_else(
+            || Ok(true),
+            |outcome| emit_idle(self.last_task_id.as_deref(), outcome),
+        )
+    }
+
+    async fn apply_pending_after_task(
+        &mut self,
+        runtime: &mut SessionRuntime,
+        prompt_id: &str,
+        pending: PendingControl,
+        idle_outcome: Option<&'static str>,
+    ) -> anyhow::Result<bool> {
         match pending {
-            ActiveWait::Interrupt { keep_queue } => {
+            PendingControl::Interrupt { keep_queue } => {
                 if !keep_queue {
                     drop(self.cancel_queue("interrupted"));
                 }
                 drop(self.cancel_reservations("interrupted"));
-                if !emit_idle(last_task_id.as_deref(), label)? {
+                if !self.emit_pending_idle(idle_outcome)? {
                     runtime.shutdown_success().await;
                     return Ok(false);
                 }
                 Ok(true)
             },
-            ActiveWait::Shutdown(reason) => {
+            PendingControl::Shutdown(reason) => {
                 drop(self.cancel_queue(reason));
                 drop(self.cancel_reservations(reason));
-                drop(emit_idle(last_task_id.as_deref(), label));
+                drop(self.emit_pending_idle(idle_outcome));
                 runtime.shutdown_success().await;
                 Ok(false)
             },
-            ActiveWait::Signal => {
+            PendingControl::Signal => {
                 drop(self.cancel_queue("interrupted"));
                 drop(self.cancel_reservations("interrupted"));
-                drop(emit_idle(last_task_id.as_deref(), label));
+                drop(self.emit_pending_idle(idle_outcome));
                 runtime.shutdown_interrupted().await;
                 Err(anyhow::Error::new(Interrupted))
             },
-            ActiveWait::ReadError(message) => {
+            PendingControl::ReadError(message) => {
                 drop(emit(&serve_error(
                     "input_failed",
                     format!("failed to read serve input: {message}"),
@@ -454,60 +463,11 @@ impl ServeLoop {
                     None,
                 )));
                 drop(self.cancel_reservations("input_failed"));
-                drop(emit_idle(last_task_id.as_deref(), label));
+                drop(self.emit_pending_idle(idle_outcome));
                 runtime.shutdown_error().await;
                 Err(anyhow::anyhow!("serve input failed: {message}"))
             },
-            ActiveWait::TransportClosed
-            | ActiveWait::Task(_)
-            | ActiveWait::TaskWithPending { .. } => {
-                runtime.shutdown_success().await;
-                Ok(false)
-            },
-        }
-    }
-
-    async fn apply_pending_after_optional(
-        &mut self,
-        runtime: &mut SessionRuntime,
-        prompt_id: &str,
-        pending: ActiveWait,
-    ) -> anyhow::Result<bool> {
-        match pending {
-            ActiveWait::Interrupt { keep_queue } => {
-                if !keep_queue {
-                    drop(self.cancel_queue("interrupted"));
-                }
-                drop(self.cancel_reservations("interrupted"));
-                Ok(true)
-            },
-            ActiveWait::Shutdown(reason) => {
-                drop(self.cancel_queue(reason));
-                drop(self.cancel_reservations(reason));
-                runtime.shutdown_success().await;
-                Ok(false)
-            },
-            ActiveWait::Signal => {
-                drop(self.cancel_queue("interrupted"));
-                drop(self.cancel_reservations("interrupted"));
-                runtime.shutdown_interrupted().await;
-                Err(anyhow::Error::new(Interrupted))
-            },
-            ActiveWait::ReadError(message) => {
-                drop(emit(&serve_error(
-                    "input_failed",
-                    format!("failed to read serve input: {message}"),
-                    true,
-                    Some(prompt_id.to_string()),
-                    None,
-                )));
-                drop(self.cancel_reservations("input_failed"));
-                runtime.shutdown_error().await;
-                Err(anyhow::anyhow!("serve input failed: {message}"))
-            },
-            ActiveWait::TransportClosed
-            | ActiveWait::Task(_)
-            | ActiveWait::TaskWithPending { .. } => {
+            PendingControl::TransportClosed => {
                 runtime.shutdown_success().await;
                 Ok(false)
             },
@@ -889,24 +849,21 @@ async fn wait_active(
         prepared_events,
         base_images,
     } = inputs;
-    let control = Arc::new(ActiveTaskControl::new());
-    let task = runtime.run_task(prompt_id, content, images, Arc::clone(&control));
+    let task_control = Arc::new(ActiveTaskControl::new());
+    let task = runtime.run_task(prompt_id, content, images, Arc::clone(&task_control));
     tokio::pin!(task);
-    let mut pending: Option<ActiveWait> = None;
+    let mut pending: Option<PendingControl> = None;
     loop {
         tokio::select! {
             biased;
             state = &mut task => {
                 return Ok(match pending {
-                    Some(pending) => ActiveWait::TaskWithPending {
-                        state,
-                        pending: Box::new(pending),
-                    },
+                    Some(pending) => ActiveWait::TaskWithPending { state, pending },
                     None => ActiveWait::Task(state),
                 });
             }
             event = next_event(input_events, prepared_events), if pending.is_none() => {
-                if let Some(event) = handle_active_event(
+                if let Some(control) = handle_active_event(
                     event,
                     admission,
                     queue,
@@ -914,11 +871,11 @@ async fn wait_active(
                     base_images,
                 )? {
                     admission.advance_epoch();
-                    if control.in_optional() {
-                        control.cancel();
-                        pending = Some(event);
+                    if task_control.in_optional() {
+                        task_control.cancel();
+                        pending = Some(control);
                     } else {
-                        return Ok(event);
+                        return Ok(ActiveWait::Control(control));
                     }
                 }
             }
@@ -926,13 +883,13 @@ async fn wait_active(
                 route_inbound(frame, admission);
             }
             () = signals.wait(), if pending.is_none() => {
-                let event = ActiveWait::Signal;
+                let control = PendingControl::Signal;
                 admission.advance_epoch();
-                if control.in_optional() {
-                    control.cancel();
-                    pending = Some(event);
+                if task_control.in_optional() {
+                    task_control.cancel();
+                    pending = Some(control);
                 } else {
-                    return Ok(event);
+                    return Ok(ActiveWait::Control(control));
                 }
             }
         }
@@ -970,7 +927,7 @@ fn handle_active_event(
     queue: &mut PromptQueue,
     outstanding: &mut HashSet<String>,
     base_images: &[ImagePart],
-) -> anyhow::Result<Option<ActiveWait>> {
+) -> anyhow::Result<Option<PendingControl>> {
     match event {
         AdmissionEvent::Input(InputEvent::Parsed(parsed)) => {
             let ParsedInput { outcome, charge } = parsed;
@@ -978,18 +935,18 @@ fn handle_active_event(
             drop(charge);
             Ok(wait)
         },
-        AdmissionEvent::Input(InputEvent::Eof) => Ok(Some(ActiveWait::Shutdown("eof"))),
+        AdmissionEvent::Input(InputEvent::Eof) => Ok(Some(PendingControl::Shutdown("eof"))),
         AdmissionEvent::Input(InputEvent::ReadError(message)) => {
-            Ok(Some(ActiveWait::ReadError(message)))
+            Ok(Some(PendingControl::ReadError(message)))
         },
         AdmissionEvent::Prepared(outcome) => {
             let queued_bytes = queue.bytes;
             let rejected = admission.apply_prepared(outcome, queued_bytes, outstanding);
             if !emit_queue_full(rejected)? {
-                return Ok(Some(ActiveWait::TransportClosed));
+                return Ok(Some(PendingControl::TransportClosed));
             }
             if !commit_active_admissions(admission, queue, outstanding, base_images)? {
-                return Ok(Some(ActiveWait::TransportClosed));
+                return Ok(Some(PendingControl::TransportClosed));
             }
             Ok(None)
         },
@@ -1002,13 +959,15 @@ fn handle_active_frame(
     queue: &mut PromptQueue,
     outstanding: &mut HashSet<String>,
     base_images: &[ImagePart],
-) -> anyhow::Result<Option<ActiveWait>> {
+) -> anyhow::Result<Option<PendingControl>> {
     match outcome {
         Ok(ClientFrame::Prompt(prompt)) => {
             admit_active_prompt(prompt, admission, queue, outstanding, base_images)
         },
-        Ok(ClientFrame::Interrupt { keep_queue }) => Ok(Some(ActiveWait::Interrupt { keep_queue })),
-        Ok(ClientFrame::Shutdown) => Ok(Some(ActiveWait::Shutdown("shutdown"))),
+        Ok(ClientFrame::Interrupt { keep_queue }) => {
+            Ok(Some(PendingControl::Interrupt { keep_queue }))
+        },
+        Ok(ClientFrame::Shutdown) => Ok(Some(PendingControl::Shutdown("shutdown"))),
         Err(error) => reject_active_frame(error),
     }
 }
@@ -1019,21 +978,21 @@ fn admit_active_prompt(
     queue: &mut PromptQueue,
     outstanding: &mut HashSet<String>,
     base_images: &[ImagePart],
-) -> anyhow::Result<Option<ActiveWait>> {
+) -> anyhow::Result<Option<PendingControl>> {
     if !admit_prompt_frame(prompt, admission, queue, outstanding)? {
-        return Ok(Some(ActiveWait::TransportClosed));
+        return Ok(Some(PendingControl::TransportClosed));
     }
     if !commit_active_admissions(admission, queue, outstanding, base_images)? {
-        return Ok(Some(ActiveWait::TransportClosed));
+        return Ok(Some(PendingControl::TransportClosed));
     }
     Ok(None)
 }
 
-fn reject_active_frame(error: FrameError) -> anyhow::Result<Option<ActiveWait>> {
+fn reject_active_frame(error: FrameError) -> anyhow::Result<Option<PendingControl>> {
     if reject_frame(error)? {
         Ok(None)
     } else {
-        Ok(Some(ActiveWait::TransportClosed))
+        Ok(Some(PendingControl::TransportClosed))
     }
 }
 
