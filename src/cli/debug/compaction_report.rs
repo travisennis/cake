@@ -47,7 +47,7 @@ use crate::types::compaction::{
     CompactionCause, CompactionData, CompactionEndData, CompactionStartData, CompactionStatus,
     CompactionTrigger, EffectiveCompactionStrategy, EstimateBasis, HistoricalSummaryLookup,
     MAX_CHECKPOINT_RECORD_BYTES, MAX_COMPACTION_REASON_BYTES, ModelIdentity, SummaryFailureClass,
-    SummaryUsage, bounded_compaction_reason,
+    SummaryInstructionProvenance, SummaryUsage, bounded_compaction_reason,
 };
 use crate::types::session::{
     ApiAttemptTerminalClass, SessionRecord, TurnUsageData, TurnUsagePurpose,
@@ -966,6 +966,7 @@ struct OperationReport {
     summary_target_tokens: Option<u64>,
     estimated_summary_tokens: Option<u64>,
     summary_instruction_version: Option<u32>,
+    summary_instruction_provenance: Option<SummaryInstructionProvenance>,
     elapsed_ms: Option<u64>,
     wall_elapsed_ms: Option<u64>,
     summary_time_ms: Option<u64>,
@@ -1029,6 +1030,7 @@ impl OperationBuilder {
             summary_instruction_version: checkpoint
                 .map(|checkpoint| checkpoint.summary_instruction_version)
                 .or_else(|| start.map(|start| start.summary_instruction_version)),
+            summary_instruction_provenance: merge_summary_instruction_provenance(start, checkpoint),
             elapsed_ms: end.and_then(|end| end.elapsed_ms),
             wall_elapsed_ms: wall_elapsed_ms(
                 start.map(|start| start.timestamp),
@@ -1169,6 +1171,22 @@ fn merge_summary_target(
     end.and_then(|end| end.summary_target_tokens)
         .or_else(|| start.and_then(|start| start.summary_target_tokens))
         .or_else(|| checkpoint.and_then(|checkpoint| checkpoint.summary_target_tokens))
+}
+
+fn merge_summary_instruction_provenance(
+    start: Option<&CompactionStartData>,
+    checkpoint: Option<&CompactionData>,
+) -> Option<SummaryInstructionProvenance> {
+    checkpoint
+        .and_then(|checkpoint| {
+            checkpoint
+                .summary_instruction_provenance
+                .as_deref()
+                .cloned()
+        })
+        .or_else(|| {
+            start.and_then(|start| start.summary_instruction_provenance.as_deref().cloned())
+        })
 }
 
 fn wall_elapsed_ms(start: Option<Timestamp>, end: Option<Timestamp>) -> Option<u64> {
@@ -1931,6 +1949,12 @@ fn format_operation(operation: &OperationReport, output: &mut String) {
     );
     _ = writeln!(
         output,
+        "      instructions: source={} sha256={}",
+        instruction_source_label(operation.summary_instruction_provenance.as_ref()),
+        instruction_sha256_label(operation.summary_instruction_provenance.as_ref())
+    );
+    _ = writeln!(
+        output,
         "      timing: elapsed_ms={} wall_elapsed_ms={} summary_time_ms={}",
         opt_number(operation.elapsed_ms),
         opt_number(operation.wall_elapsed_ms),
@@ -1943,6 +1967,16 @@ fn format_operation(operation: &OperationReport, output: &mut String) {
         none_text(operation.reason.as_deref())
     );
     format_summary_usage(operation.summary_usage.as_ref(), output);
+}
+
+fn instruction_source_label(provenance: Option<&SummaryInstructionProvenance>) -> &'static str {
+    provenance.map_or("unknown", |provenance| provenance.source.as_str())
+}
+
+fn instruction_sha256_label(provenance: Option<&SummaryInstructionProvenance>) -> &str {
+    provenance.map_or("unknown", |provenance| {
+        provenance.sha256().unwrap_or("none")
+    })
 }
 
 const fn failure_class_label(class: SummaryFailureClass) -> &'static str {

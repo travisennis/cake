@@ -35,7 +35,7 @@ use crate::config::settings::{CompactionStrategy, SAFETY_HEADROOM_PERCENT};
 use crate::types::compaction::{
     CompactionCause, CompactionEndData, CompactionRecoveryEvidence, CompactionStartData,
     CompactionStatus, EffectiveCompactionStrategy, EstimateBasis, ModelIdentity,
-    SummaryFailureClass, bounded_compaction_reason,
+    SummaryFailureClass, SummaryInstructionProvenance, bounded_compaction_reason,
 };
 use crate::types::{CutOffError, StreamRecord};
 
@@ -318,7 +318,11 @@ impl CompactionRun {
         u64::try_from(self.attempt_started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn start_data(&self, context_window: Option<u32>) -> CompactionStartData {
+    fn start_data(
+        &self,
+        context_window: Option<u32>,
+        summary_instruction_provenance: Option<Box<SummaryInstructionProvenance>>,
+    ) -> CompactionStartData {
         CompactionStartData {
             session_id: self.session_id.to_string(),
             task_id: self.task_id.to_string(),
@@ -334,6 +338,7 @@ impl CompactionRun {
             strategy_fallback: self.strategy_fallback,
             summary_target_tokens: self.summary_target_tokens,
             summary_instruction_version: SUMMARY_INSTRUCTION_VERSION,
+            summary_instruction_provenance,
         }
     }
 
@@ -386,7 +391,11 @@ impl PreparedCompactionRun {
     }
 
     fn start_data(&self, context_window: Option<u32>) -> CompactionStartData {
-        self.metadata.start_data(context_window)
+        let summary_instruction_provenance = Some(Box::new(
+            SummaryInstructionProvenance::from_base(self.prepared.summary_instructions.as_deref()),
+        ));
+        self.metadata
+            .start_data(context_window, summary_instruction_provenance)
     }
 
     fn into_started(self) -> (StartedCompactionRun, Box<PreparedCompaction>) {

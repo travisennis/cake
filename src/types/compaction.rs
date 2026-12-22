@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use crate::types::Timestamp;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::types::conversation::{ConversationItem, Role};
 use crate::types::session::{
@@ -270,6 +271,95 @@ impl EstimateBasis {
     }
 }
 
+/// Whether a checkpoint's base summary instructions came from Cake or a file.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SummaryInstructionSource {
+    /// The built-in base instruction for the effective strategy.
+    Builtin,
+    /// A configured `summary_instructions_file` replacement.
+    Custom,
+}
+
+impl SummaryInstructionSource {
+    /// Stable spelling used in session records and diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Builtin => "builtin",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+/// Additive provenance for the base summary instructions used by an attempt.
+///
+/// Built-in instructions carry no fingerprint; custom instructions carry the
+/// lowercase hex SHA-256 of the trimmed bytes used in the prompt. Prompt text
+/// and file paths are never stored here.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SummaryInstructionProvenance {
+    pub source: SummaryInstructionSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+impl SummaryInstructionProvenance {
+    /// Build provenance from the effective base instructions.
+    ///
+    /// `None` selects the built-in base. A custom base is trimmed before
+    /// fingerprinting so path, whitespace-only, budget, correction, and retry
+    /// differences cannot change its identity.
+    #[must_use]
+    pub fn from_base(instructions: Option<&str>) -> Self {
+        instructions.map_or(
+            Self {
+                source: SummaryInstructionSource::Builtin,
+                sha256: None,
+            },
+            |text| Self {
+                source: SummaryInstructionSource::Custom,
+                sha256: Some(hex::encode(Sha256::digest(text.trim().as_bytes()))),
+            },
+        )
+    }
+
+    /// Return the custom-instruction fingerprint when present.
+    #[must_use]
+    pub fn sha256(&self) -> Option<&str> {
+        self.sha256.as_deref()
+    }
+
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        match self.source {
+            SummaryInstructionSource::Builtin => {
+                anyhow::ensure!(
+                    self.sha256.is_none(),
+                    "Built-in summary instruction provenance must not carry a sha256"
+                );
+            },
+            SummaryInstructionSource::Custom => {
+                let Some(sha256) = self.sha256.as_deref() else {
+                    anyhow::bail!("Custom summary instruction provenance is missing its sha256");
+                };
+                anyhow::ensure!(
+                    is_lowercase_sha256(sha256),
+                    "Custom summary instruction sha256 must be 64 lowercase hexadecimal characters"
+                );
+            },
+        }
+        Ok(())
+    }
+}
+
+fn is_lowercase_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 /// Maximum bytes kept from a lifecycle failure or skip reason.
 ///
 /// Reasons are audit metadata, never provider context. Bounding them keeps a
@@ -405,6 +495,9 @@ pub struct CompactionStartData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_target_tokens: Option<u64>,
     pub summary_instruction_version: u32,
+    /// Additive provenance for the base summary instructions, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_instruction_provenance: Option<Box<SummaryInstructionProvenance>>,
 }
 
 /// Terminal metadata for one attempted compaction.
@@ -794,8 +887,14 @@ pub struct CompactionData {
     /// Complete exchanges plus pinned records, in original source order.
     pub retained: Vec<RetainedRecord>,
     pub model: ModelIdentity,
-    /// Version of the summary instruction that produced `summary`.
+    /// Version of the built-in summary instructions and request format that
+    /// produced `summary`; custom base instructions are identified by
+    /// `summary_instruction_provenance`.
     pub summary_instruction_version: u32,
+    /// Additive provenance for the base summary instructions; absent on
+    /// records written before provenance existed or by external writers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_instruction_provenance: Option<Box<SummaryInstructionProvenance>>,
     pub estimated_input: EstimatedInput,
     /// The summarizer's provider-reported usage, when it made a model call and
     /// the provider reported one.
@@ -834,6 +933,8 @@ struct CompactionDataWire {
     retained: Vec<RetainedRecord>,
     model: ModelIdentity,
     summary_instruction_version: u32,
+    #[serde(default)]
+    summary_instruction_provenance: Option<Box<SummaryInstructionProvenance>>,
     estimated_input: EstimatedInput,
     #[serde(default)]
     summary_usage: Option<SummaryUsage>,
@@ -859,6 +960,7 @@ impl From<CompactionDataWire> for CompactionData {
             retained: wire.retained,
             model: wire.model,
             summary_instruction_version: wire.summary_instruction_version,
+            summary_instruction_provenance: wire.summary_instruction_provenance,
             estimated_input: wire.estimated_input,
             summary_usage: wire.summary_usage,
             summary_time_ms: wire.summary_time_ms,
@@ -904,6 +1006,9 @@ impl CompactionData {
                 !value.trim().is_empty(),
                 "Compaction checkpoint {field} is empty"
             );
+        }
+        if let Some(provenance) = self.summary_instruction_provenance.as_deref() {
+            provenance.validate()?;
         }
         for retained in &self.retained {
             validate_retained_message(retained)?;

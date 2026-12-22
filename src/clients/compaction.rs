@@ -47,8 +47,9 @@ use crate::types::compaction::{
     CompactionCause, CompactionData, ContextProvenance, ContextSeed, ESTIMATE_MARGIN_DENOMINATOR,
     ESTIMATE_MARGIN_NUMERATOR, EffectiveCompactionStrategy, EstimateBasis, EstimatedInput,
     HistoricalSummaryLookup, MAX_CHECKPOINT_RECORD_BYTES, MessageOrigin, ModelIdentity, PinReason,
-    RetainedConversationRecord, RetainedRecord, SkillRead, SummaryFailureClass, SummaryUsage,
-    estimate_item_tokens, estimate_item_tokens_without_margin, estimate_items_tokens,
+    RetainedConversationRecord, RetainedRecord, SkillRead, SummaryFailureClass,
+    SummaryInstructionProvenance, SummaryUsage, estimate_item_tokens,
+    estimate_item_tokens_without_margin, estimate_items_tokens,
     estimate_items_tokens_without_margin, estimate_text_tokens,
     estimate_text_tokens_without_margin, historical_summary_prefix, historical_summary_record,
     historical_summary_text, project_context, prompt_context_prefix_len,
@@ -56,7 +57,9 @@ use crate::types::compaction::{
 use crate::types::session::{FunctionCallData, FunctionCallOutputData, MessageData, ReasoningData};
 use crate::types::{ConversationItem, ImagePart, ReportedUsage, Role, Usage, UsagePresence};
 
-/// Version of the summary instructions and request formats below.
+/// Version of the built-in summary instructions and request formats below.
+/// Custom base instructions keep this version and are distinguished by their
+/// provenance fingerprint.
 pub const SUMMARY_INSTRUCTION_VERSION: u32 = 7;
 
 /// Maximum serialized bytes of one summary prompt.
@@ -1278,6 +1281,9 @@ fn candidate_checkpoint(
         retained: retained.to_vec(),
         model: input.model.clone(),
         summary_instruction_version: SUMMARY_INSTRUCTION_VERSION,
+        summary_instruction_provenance: Some(Box::new(SummaryInstructionProvenance::from_base(
+            input.summary_instructions,
+        ))),
         estimated_input,
         summary_usage: None,
         summary_time_ms: None,
@@ -2066,6 +2072,9 @@ fn finalize_prepared(
         };
     }
     let retained = retained_excluding(source, input.prompt_prefix_len, retired_ranges);
+    let summary_instructions = input
+        .summary_instructions
+        .map(|instructions| instructions.trim().to_string());
     PrepareOutcome::Prepared(Box::new(PreparedCompaction {
         checkpoint_id: input.checkpoint_id.clone(),
         retained,
@@ -2082,7 +2091,7 @@ fn finalize_prepared(
         task_id: input.task_id,
         model: input.model.clone(),
         cause: input.cause,
-        summary_instructions: input.summary_instructions.map(str::to_owned),
+        summary_instructions,
         summary_lookup: input.summary_lookup.cloned(),
     }))
 }
@@ -2218,7 +2227,8 @@ impl SummaryOutputGuidance {
 /// Compose optional custom base instructions with the mandatory output rules.
 fn summary_instruction_text(base: &str, guidance: &SummaryOutputGuidance) -> String {
     let budget = guidance.budget_instruction();
-    if base.trim().is_empty() {
+    let base = base.trim();
+    if base.is_empty() {
         format!("{budget}\n\nReturn only the summary text.")
     } else {
         format!("{base}\n\n{budget}\n\nReturn only the summary text.")
@@ -3043,6 +3053,9 @@ fn build_checkpoint(
         ),
         ..prepared.estimated_input
     };
+    let summary_instruction_provenance = Some(Box::new(SummaryInstructionProvenance::from_base(
+        prepared.summary_instructions.as_deref(),
+    )));
     let checkpoint = CompactionData {
         checkpoint_version: crate::types::compaction::CHECKPOINT_VERSION,
         checkpoint_id: prepared.checkpoint_id.clone(),
@@ -3059,6 +3072,7 @@ fn build_checkpoint(
         retained: prepared.retained,
         model: prepared.model,
         summary_instruction_version: SUMMARY_INSTRUCTION_VERSION,
+        summary_instruction_provenance,
         estimated_input,
         summary_usage: usage,
         summary_time_ms: Some(summary_time_ms),

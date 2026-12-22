@@ -609,6 +609,59 @@
       "type": "string",
       "enum": ["continuation", "transcript"]
     },
+    "summary_instruction_source": {
+      "type": "string",
+      "enum": ["builtin", "custom"]
+    },
+    "summary_instruction_provenance": {
+      "type": "object",
+      "description": "Provenance of the base summary instructions used for an attempt or checkpoint. Built-in instructions carry no fingerprint; custom instructions carry the lowercase hex SHA-256 of their trimmed effective bytes. Prompt text and file paths are never included.",
+      "required": ["source"],
+      "properties": {
+        "source": {
+          "$ref": "#/$defs/summary_instruction_source"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "source": {
+                "const": "builtin"
+              }
+            },
+            "required": ["source"],
+            "additionalProperties": true
+          },
+          "then": {
+            "not": {
+              "required": ["sha256"]
+            },
+            "additionalProperties": true
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "source": {
+                "const": "custom"
+              }
+            },
+            "required": ["source"],
+            "additionalProperties": true
+          },
+          "then": {
+            "required": ["sha256"],
+            "additionalProperties": true
+          }
+        }
+      ],
+      "additionalProperties": true
+    },
     "compaction_status": {
       "type": "string",
       "enum": ["committed", "no_op", "no_fit", "failed"]
@@ -1395,7 +1448,11 @@
         },
         "summary_instruction_version": {
           "type": "integer",
-          "minimum": 1
+          "minimum": 1,
+          "description": "Built-in summary instruction version; custom base instructions retain this version and are identified by summary_instruction_provenance."
+        },
+        "summary_instruction_provenance": {
+          "$ref": "#/$defs/summary_instruction_provenance"
         },
         "estimated_input": {
           "$ref": "#/$defs/estimated_input"
@@ -1464,7 +1521,11 @@
         },
         "summary_instruction_version": {
           "type": "integer",
-          "minimum": 1
+          "minimum": 1,
+          "description": "Built-in summary instruction version; custom base instructions retain this version and are identified by summary_instruction_provenance."
+        },
+        "summary_instruction_provenance": {
+          "$ref": "#/$defs/summary_instruction_provenance"
         }
       },
       "additionalProperties": true
