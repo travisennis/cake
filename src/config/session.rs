@@ -25,7 +25,7 @@ use fs4::{FileExt, TryLockError};
 use crate::types::ProviderIdentity;
 use crate::types::compaction::{
     CompactionCause, CompactionEndData, CompactionRecoveryEvidence, CompactionStatus,
-    CompactionTrigger,
+    CompactionTrigger, SummaryFailureClass,
 };
 use crate::types::session::{SessionRecordEvent, SessionSequence};
 use crate::types::{
@@ -296,6 +296,36 @@ pub struct Session {
     pub records: Vec<SessionRecord>,
 }
 
+#[derive(Debug, Default)]
+struct RecoveryRetryLine {
+    last_before_tokens: Option<u64>,
+    transient_failures: u32,
+}
+
+impl RecoveryRetryLine {
+    const fn clear(&mut self) {
+        self.last_before_tokens = None;
+        self.transient_failures = 0;
+    }
+
+    fn update(&mut self, data: &CompactionEndData) {
+        let Some(before_tokens) = data.estimated_before_tokens else {
+            self.clear();
+            return;
+        };
+        self.last_before_tokens = Some(before_tokens);
+        let transient = data.status == CompactionStatus::Failed
+            && data
+                .failure_class
+                .is_some_and(SummaryFailureClass::is_transient);
+        self.transient_failures = if transient {
+            self.transient_failures.saturating_add(1)
+        } else {
+            0
+        };
+    }
+}
+
 impl Session {
     /// Creates a new empty session.
     ///
@@ -359,43 +389,42 @@ impl Session {
     ///
     /// A successful task whose final optional threshold attempt failed leaves
     /// a pending retry for the next task's first request. The latest
-    /// non-committed optional and mid-task threshold estimates after the newest
-    /// checkpoint feed retry suppression so repeated resume attempts do not
-    /// loop. A successful task completion clears mid-task suppression while
-    /// preserving a pending optional retry. Records carrying a compaction
-    /// cause are classified directly; older records without one retain the
-    /// task-end position heuristic.
+    /// non-committed optional and mid-task threshold estimates and consecutive
+    /// transient timeout or provider failure counts after the newest checkpoint
+    /// feed bounded increasing retry suppression so repeated resume attempts do
+    /// not loop. Non-transient outcomes reset the transient streak, a
+    /// successful task completion clears mid-task suppression while preserving
+    /// a pending optional retry, and a committed checkpoint clears all failure
+    /// history. Records carrying a compaction cause are classified directly;
+    /// older records without one retain the task-end position heuristic.
     pub fn compaction_recovery_evidence(&self) -> CompactionRecoveryEvidence {
-        let mut latest_optional = None;
-        let mut latest_mid_task = None;
+        let mut optional = RecoveryRetryLine::default();
+        let mut mid_task = RecoveryRetryLine::default();
         for (index, record) in self.records.iter().enumerate() {
             match record {
                 SessionRecord::Compaction(_) => {
-                    latest_optional = None;
-                    latest_mid_task = None;
+                    optional.clear();
+                    mid_task.clear();
                 },
                 SessionRecord::CompactionEnd(data)
                     if data.trigger == CompactionTrigger::Threshold =>
                 {
-                    self.apply_recovery_end(
-                        index,
-                        data,
-                        &mut latest_optional,
-                        &mut latest_mid_task,
-                    );
+                    self.apply_recovery_end(index, data, &mut optional, &mut mid_task);
                 },
                 SessionRecord::TaskComplete(data)
                     if matches!(data.outcome, TaskOutcome::Success { .. }) =>
                 {
-                    latest_mid_task = None;
+                    mid_task.clear();
                 },
                 _ => {},
             }
         }
         CompactionRecoveryEvidence {
             pending_optional_retry: self.pending_optional_retry(),
-            last_optional_failed_before_tokens: latest_optional,
-            last_mid_task_failed_before_tokens: latest_mid_task,
+            last_optional_failed_before_tokens: optional.last_before_tokens,
+            last_mid_task_failed_before_tokens: mid_task.last_before_tokens,
+            optional_transient_failures: optional.transient_failures,
+            mid_task_transient_failures: mid_task.transient_failures,
         }
     }
 
@@ -403,12 +432,12 @@ impl Session {
         &self,
         index: usize,
         data: &CompactionEndData,
-        latest_optional: &mut Option<u64>,
-        latest_mid_task: &mut Option<u64>,
+        optional: &mut RecoveryRetryLine,
+        mid_task: &mut RecoveryRetryLine,
     ) {
         if data.status == CompactionStatus::Committed {
-            *latest_optional = None;
-            *latest_mid_task = None;
+            optional.clear();
+            mid_task.clear();
             return;
         }
         match data.cause {
@@ -417,17 +446,17 @@ impl Session {
                     return;
                 }
                 if cause.suppresses_optional_retry() {
-                    *latest_optional = data.estimated_before_tokens;
+                    optional.update(data);
                 }
                 if cause.suppresses_mid_task_retry() {
-                    *latest_mid_task = data.estimated_before_tokens;
+                    mid_task.update(data);
                 }
             },
             None => {
                 if self.is_task_end_threshold_end(index, data) {
-                    *latest_optional = data.estimated_before_tokens;
+                    optional.update(data);
                 } else {
-                    *latest_mid_task = data.estimated_before_tokens;
+                    mid_task.update(data);
                 }
             },
         }

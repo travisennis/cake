@@ -30,9 +30,9 @@ use crate::cli::{
 use crate::clients::compaction::{
     self, BEST_EFFORT_SUMMARY_TIMEOUT_DIVISOR, MAX_OVER_BUDGET_CORRECTIONS, MAX_SAFETY_ROUNDS,
     MAX_SUMMARY_OUTPUT_TOKENS, MAX_SUMMARY_PROMPT_BYTES, MAX_SUMMARY_REQUESTS,
-    MIN_REDUCTION_DIVISOR, ProjectionDiagnosticInput, RETRY_GROWTH_DIVISOR,
-    SUMMARY_ATTEMPTS_PER_BATCH, SUMMARY_RESERVATION_BYTES, SchedulingDecisionDiagnostic,
-    retry_suppression_threshold,
+    MAX_TRANSIENT_RETRY_GROWTH_MULTIPLIER, MIN_REDUCTION_DIVISOR, ProjectionDiagnosticInput,
+    RETRY_GROWTH_DIVISOR, SUMMARY_ATTEMPTS_PER_BATCH, SUMMARY_RESERVATION_BYTES,
+    SchedulingDecisionDiagnostic, retry_growth_tokens, retry_suppression_threshold,
 };
 use crate::config::DataDir;
 use crate::config::session::Session;
@@ -417,6 +417,7 @@ struct LimitsReport {
     max_compaction_reason_bytes: usize,
     max_safety_rounds: u32,
     retry_growth_divisor: u64,
+    max_transient_retry_growth_multiplier: u64,
 }
 
 impl LimitsReport {
@@ -434,6 +435,7 @@ impl LimitsReport {
             max_compaction_reason_bytes: MAX_COMPACTION_REASON_BYTES,
             max_safety_rounds: MAX_SAFETY_ROUNDS,
             retry_growth_divisor: RETRY_GROWTH_DIVISOR,
+            max_transient_retry_growth_multiplier: MAX_TRANSIENT_RETRY_GROWTH_MULTIPLIER,
         }
     }
 }
@@ -516,7 +518,7 @@ impl BudgetLabels {
                 "full timeout ({full_timeout}s), up to {MAX_SUMMARY_REQUESTS} logical requests, {SUMMARY_ATTEMPTS_PER_BATCH} attempts per request, {MAX_OVER_BUDGET_CORRECTIONS} over-budget correction"
             ),
             best_effort: format!(
-                "best effort: half timeout ({best_effort_timeout}s), up to {MAX_SUMMARY_REQUESTS} logical requests, 1 attempt per request (no immediate timeout retry), {MAX_OVER_BUDGET_CORRECTIONS} over-budget correction"
+                "best effort (mid_task and pre_request_retry): half timeout ({best_effort_timeout}s), up to {MAX_SUMMARY_REQUESTS} logical requests, 1 attempt per request (no immediate timeout retry), {MAX_OVER_BUDGET_CORRECTIONS} over-budget correction"
             ),
         }
     }
@@ -563,8 +565,8 @@ fn scheduling_points(
             recovery_target_tokens: recovery_target(CompactionCause::TaskEnd),
             budget: budgets.full.clone(),
             strategy: "resolved effective strategy (continuation with auto fallback, or transcript)",
-            failure_decision: "failure keeps the task successful; a failed attempt arms the next-task retry and suppresses optional retries; no_op/no_fit does not arm retry",
-            retry_suppression: "a non-committed attempt suppresses optional attempts until projected input reaches before + max(soft/10, 1); optional suppression survives task completion, while successful task completion clears the mid-task suppression set by the attempt",
+            failure_decision: "failure keeps the task successful; a failed attempt arms the next-task retry and suppresses optional retries; no_op/no_fit does not arm retry; timeout/provider failures increase the retry growth streak",
+            retry_suppression: "a non-committed attempt suppresses optional attempts until projected input reaches before + growth; base growth is max(soft/10, 1), doubles after consecutive timeout/provider failures up to 4x base, and resets after a non-transient outcome; optional suppression survives task completion, while successful task completion clears mid-task suppression and its streak",
             client_continuation: "a committed checkpoint continues automatically and is used by the next request; cancellation before the checkpoint append drops the attempt",
             cancellation: "optional: cancellation can win until the durable checkpoint append begins",
         },
@@ -575,10 +577,10 @@ fn scheduling_points(
             condition: "projected input >= soft_tokens; the latch is consumed when the first request is scheduled",
             threshold_tokens: threshold(CompactionCause::PreRequestRetry),
             recovery_target_tokens: recovery_target(CompactionCause::PreRequestRetry),
-            budget: budgets.full.clone(),
+            budget: budgets.best_effort.clone(),
             strategy: "resolved effective strategy (continuation with auto fallback, or transcript)",
-            failure_decision: "a non-committed attempt suppresses optional and mid-task retries until growth; the task proceeds with full history",
-            retry_suppression: "uses the same optional suppression threshold as task_end",
+            failure_decision: "a non-committed best-effort attempt suppresses optional and mid-task retries until growth; the prior answer and pending input stay intact and the request proceeds with full history; no second compaction attempt runs on the same unchanged request",
+            retry_suppression: "uses the same optional suppression threshold as task_end, with increasing growth after consecutive timeout/provider failures and a reset after a non-transient outcome",
             client_continuation: "a committed checkpoint continues the pending request automatically with the new projection",
             cancellation: "not cancellable",
         },
@@ -591,8 +593,8 @@ fn scheduling_points(
             recovery_target_tokens: recovery_target(CompactionCause::MidTask),
             budget: budgets.best_effort.clone(),
             strategy: "resolved effective strategy (continuation with auto fallback, or transcript)",
-            failure_decision: "a recoverable failure keeps full history and lets the pending request continue below the safety limit; it suppresses mid-task retries until growth",
-            retry_suppression: "non-committed mid-task attempts suppress mid-task retries until before + max(mid_task/10, 1)",
+            failure_decision: "a recoverable failure keeps full history and lets the pending request continue below the safety limit; it suppresses mid-task retries until growth; timeout/provider failures increase the growth streak",
+            retry_suppression: "non-committed mid-task attempts suppress mid-task retries until before + growth; base growth is max(mid_task/10, 1), doubles after consecutive timeout/provider failures up to 4x base, and resets after a non-transient outcome",
             client_continuation: "a committed checkpoint continues automatically; failed/no_op/no_fit continues with unchanged context",
             cancellation: "not cancellable",
         },
@@ -606,7 +608,7 @@ fn scheduling_points(
             budget: budgets.full.clone(),
             strategy: "resolved effective strategy (continuation with auto fallback, or transcript)",
             failure_decision: "a non-committed attempt stops safely with an actionable safety-limit error; no provider request is sent and raw history is preserved",
-            retry_suppression: "safety non-commits do not update optional or mid-task suppression; at most 4 repeated safety checkpoints run per pre-request check",
+            retry_suppression: "mandatory and independent of optional/mid-task suppression and backoff; safety non-commits do not update suppression or transient streaks; at most 4 repeated safety checkpoints run per pre-request check",
             client_continuation: "repeats committed checkpoints until the projection is below safety, then continues automatically",
             cancellation: "not cancellable",
         },
@@ -620,7 +622,7 @@ fn scheduling_points(
             budget: budgets.full.clone(),
             strategy: "resolved effective strategy (continuation with auto fallback, or transcript)",
             failure_decision: "a non-committed attempt ends the invocation with the neutral context-pressure error; the provider request is not retried",
-            retry_suppression: "overflow non-commits do not update optional or mid-task suppression",
+            retry_suppression: "mandatory and independent of optional/mid-task suppression and backoff; overflow non-commits do not update suppression or transient streaks",
             client_continuation: "a committed checkpoint retries the provider request once under the recovery allowance",
             cancellation: "not cancellable",
         },
@@ -679,11 +681,16 @@ impl RecoveryHeadroomReport {
 #[derive(Debug, Serialize)]
 struct RetrySuppressionReport {
     retry_growth_divisor: u64,
+    max_transient_retry_growth_multiplier: u64,
     growth_rule: &'static str,
+    transient_failure_rule: &'static str,
+    reset_rule: &'static str,
     optional_line_tokens: Option<u64>,
     mid_task_line_tokens: Option<u64>,
     optional_growth_tokens: Option<u64>,
     mid_task_growth_tokens: Option<u64>,
+    optional_max_growth_tokens: Option<u64>,
+    mid_task_max_growth_tokens: Option<u64>,
     task_completion_clears_mid_task: bool,
     commit_clears_all: bool,
     next_task_retry: &'static str,
@@ -694,15 +701,20 @@ impl RetrySuppressionReport {
     fn build(soft: Option<u64>, mid_task: Option<u64>) -> Self {
         Self {
             retry_growth_divisor: RETRY_GROWTH_DIVISOR,
-            growth_rule: "after a non-committed line attempt at before_tokens, the line is eligible again at before_tokens + max(line_tokens / 10, 1)",
+            max_transient_retry_growth_multiplier: MAX_TRANSIENT_RETRY_GROWTH_MULTIPLIER,
+            growth_rule: "base growth is max(line_tokens / 10, 1); consecutive transient timeout/provider failures double growth up to 4x base (40% of the line), then keep the cap",
+            transient_failure_rule: "timeout and provider_error failures increase the streak; no_op, no_fit, invalid output, validation failures, and missing failure_class use base growth and reset the streak; cancellation leaves suppression unchanged; safety and overflow do not update optional or mid-task suppression",
+            reset_rule: "a committed checkpoint clears both lines and the pending retry latch; successful task completion clears mid-task suppression and its streak while preserving optional suppression and the pending latch",
             optional_line_tokens: soft,
             mid_task_line_tokens: mid_task,
             optional_growth_tokens: soft.map(growth_for),
             mid_task_growth_tokens: mid_task.map(growth_for),
+            optional_max_growth_tokens: soft.map(max_growth_for),
+            mid_task_max_growth_tokens: mid_task.map(max_growth_for),
             task_completion_clears_mid_task: true,
             commit_clears_all: true,
-            next_task_retry: "a successful task whose optional task-end attempt failed arms one optional retry before the next task's first provider request when projected input is still at or above the soft line",
-            persisted_evidence: "suppression and the pending retry latch are derived from durable compaction_end records; records without a cause use the task-end position heuristic",
+            next_task_retry: "a successful task whose optional task-end attempt failed arms one best-effort optional retry before the next task's first provider request when projected input is still at or above the soft line; the latch is consumed once and a failed retry does not run a second attempt on the same unchanged request",
+            persisted_evidence: "suppression, transient streaks, and the pending retry latch are derived from durable compaction_end records; records without a cause use the task-end position heuristic and records without a transient failure_class reset the streak",
         }
     }
 }
@@ -710,6 +722,10 @@ impl RetrySuppressionReport {
 const fn growth_for(line: u64) -> u64 {
     let growth = line / RETRY_GROWTH_DIVISOR;
     if growth == 0 { 1 } else { growth }
+}
+
+const fn max_growth_for(line: u64) -> u64 {
+    retry_growth_tokens(line, u32::MAX)
 }
 
 #[derive(Debug, Serialize)]
@@ -762,8 +778,12 @@ fn outcome_rules() -> Vec<OutcomeRule> {
             outcome: "safe stop with the neutral context-pressure error; no provider retry",
         },
         OutcomeRule {
+            situation: "consecutive timeout/provider summary failures below safety",
+            outcome: "required projection growth doubles up to 4x base; history and the pending request continue, while safety and overflow recovery remain mandatory and independent of backoff",
+        },
+        OutcomeRule {
             situation: "cancelled optional task-end summary",
-            outcome: "no checkpoint or terminal end record; the task remains successful and durable history is unchanged",
+            outcome: "no checkpoint or terminal end record; the task remains successful, durable history and suppression state are unchanged",
         },
     ]
 }
@@ -1394,6 +1414,8 @@ struct RetryStateReport {
     pending_optional_retry: bool,
     last_optional_failed_before_tokens: Option<u64>,
     last_mid_task_failed_before_tokens: Option<u64>,
+    optional_transient_failures: u32,
+    mid_task_transient_failures: u32,
     soft_tokens: Option<u64>,
     mid_task_tokens: Option<u64>,
     optional_retry_threshold_tokens: Option<u64>,
@@ -1411,24 +1433,36 @@ impl RetryStateReport {
             pending_optional_retry: evidence.pending_optional_retry,
             last_optional_failed_before_tokens: evidence.last_optional_failed_before_tokens,
             last_mid_task_failed_before_tokens: evidence.last_mid_task_failed_before_tokens,
+            optional_transient_failures: evidence.optional_transient_failures,
+            mid_task_transient_failures: evidence.mid_task_transient_failures,
             soft_tokens: soft,
             mid_task_tokens: mid_task,
             optional_retry_threshold_tokens: suppression_threshold(
                 evidence.last_optional_failed_before_tokens,
                 soft,
+                evidence.optional_transient_failures,
             ),
             mid_task_retry_threshold_tokens: suppression_threshold(
                 evidence.last_mid_task_failed_before_tokens,
                 mid_task,
+                evidence.mid_task_transient_failures,
             ),
-            retry_growth_rule: "suppressed while projected input is below before + max(line_tokens / 10, 1)",
-            next_task_retry_rule: "a pending optional retry runs once before the next task's first provider request when projected input is at or above the soft line",
+            retry_growth_rule: "suppressed while projected input is below before + max(line_tokens / 10, 1) * min(2^(streak - 1), 4); the streak counts consecutive timeout/provider failures and resets on non-transient outcomes",
+            next_task_retry_rule: "a pending optional retry runs once before the next task's first provider request with a best-effort budget when projected input is at or above the soft line; a failed retry does not trigger another attempt on the same unchanged request",
         }
     }
 }
 
-fn suppression_threshold(before: Option<u64>, line: Option<u64>) -> Option<u64> {
-    Some(retry_suppression_threshold(before?, line?))
+fn suppression_threshold(
+    before: Option<u64>,
+    line: Option<u64>,
+    transient_failures: u32,
+) -> Option<u64> {
+    Some(retry_suppression_threshold(
+        before?,
+        line?,
+        transient_failures,
+    ))
 }
 
 #[derive(Debug, Serialize)]
@@ -1724,7 +1758,7 @@ fn format_defaults_and_limits(config: &ConfigurationReport, output: &mut String)
     let limits = &config.limits;
     _ = writeln!(
         output,
-        "  limits: requests={} attempts_per_batch={} best_effort_attempts={} over_budget_corrections={} min_reduction_divisor={} summary_output_cap={} prompt_bytes={} reservation_bytes={} checkpoint_bytes={} reason_bytes={} safety_rounds={} retry_growth_divisor={}",
+        "  limits: requests={} attempts_per_batch={} best_effort_attempts={} over_budget_corrections={} min_reduction_divisor={} summary_output_cap={} prompt_bytes={} reservation_bytes={} checkpoint_bytes={} reason_bytes={} safety_rounds={} retry_growth_divisor={} max_transient_growth_multiplier={}",
         limits.max_summary_requests,
         limits.summary_attempts_per_batch,
         limits.best_effort_attempts_per_batch,
@@ -1736,7 +1770,8 @@ fn format_defaults_and_limits(config: &ConfigurationReport, output: &mut String)
         limits.max_checkpoint_record_bytes,
         limits.max_compaction_reason_bytes,
         limits.max_safety_rounds,
-        limits.retry_growth_divisor
+        limits.retry_growth_divisor,
+        limits.max_transient_retry_growth_multiplier
     );
     _ = writeln!(
         output,
@@ -1797,13 +1832,18 @@ fn format_scheduling_rules(scheduling: &SchedulingReport, output: &mut String) {
     output.push_str("\n  retry suppression and next-task retry\n");
     _ = writeln!(
         output,
-        "    optional_line={} mid_task_line={} optional_growth={} mid_task_growth={}",
+        "    optional_line={} mid_task_line={} optional_growth={} mid_task_growth={} optional_max_growth={} mid_task_max_growth={} max_transient_multiplier={}",
         opt_number(retry.optional_line_tokens),
         opt_number(retry.mid_task_line_tokens),
         opt_number(retry.optional_growth_tokens),
-        opt_number(retry.mid_task_growth_tokens)
+        opt_number(retry.mid_task_growth_tokens),
+        opt_number(retry.optional_max_growth_tokens),
+        opt_number(retry.mid_task_max_growth_tokens),
+        retry.max_transient_retry_growth_multiplier
     );
     _ = writeln!(output, "    {}", retry.growth_rule);
+    _ = writeln!(output, "    {}", retry.transient_failure_rule);
+    _ = writeln!(output, "    {}", retry.reset_rule);
     _ = writeln!(output, "    {}", retry.next_task_retry);
     _ = writeln!(output, "    {}", retry.persisted_evidence);
 
@@ -2009,6 +2049,11 @@ fn format_retry_state(retry: &RetryStateReport, output: &mut String) {
         retry.pending_optional_retry,
         opt_number(retry.last_optional_failed_before_tokens),
         opt_number(retry.last_mid_task_failed_before_tokens)
+    );
+    _ = writeln!(
+        output,
+        "    optional_transient_failures={} mid_task_transient_failures={}",
+        retry.optional_transient_failures, retry.mid_task_transient_failures
     );
     _ = writeln!(
         output,

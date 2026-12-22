@@ -5,14 +5,16 @@
 //! follow-up, before `task_complete`. The mid-task line attempts best-effort
 //! compaction before a provider request while the projection is below the
 //! derived safety limit; a recoverable failure keeps full history and lets
-//! that request continue. Best-effort mid-task summary attempts use a shorter
-//! total budget and never immediately repeat a timed-out request; mandatory
-//! safety and provider-pressure attempts keep the full budget and one bounded
-//! timeout retry. At or above the safety limit Cake must commit a checkpoint
-//! before sending and stops safely when no safe fit exists. A classified
-//! provider pressure verdict still gets one bounded `overflow` checkpoint and
-//! retry. Non-committed attempts suppress retries until meaningful projection
-//! growth or task completion without dropping history.
+//! that request continue. Best-effort mid-task and next-task optional retry
+//! summary attempts use a shorter total budget and never immediately repeat a
+//! timed-out request; mandatory safety and provider-pressure attempts keep the
+//! full budget and one bounded timeout retry. At or above the safety limit Cake
+//! must commit a checkpoint before sending and stops safely when no safe fit
+//! exists. A classified provider pressure verdict still gets one bounded
+//! `overflow` checkpoint and retry. Non-committed attempts suppress retries
+//! until meaningful projection growth or task completion without dropping
+//! history; consecutive transient timeout or provider failures increase the
+//! required growth up to a cap, while non-transient outcomes reset it.
 
 use std::time::{Duration, Instant};
 
@@ -60,8 +62,57 @@ impl TaskAnchors {
 #[derive(Debug, Default)]
 pub(super) struct CompactionRetryState {
     pending_after_task_retry: bool,
-    optional_suppressed_at: Option<u64>,
-    mid_task_suppressed_at: Option<u64>,
+    optional: RetryLineState,
+    mid_task: RetryLineState,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct RetryLineState {
+    suppressed_at: Option<u64>,
+    transient_failures: u32,
+}
+
+impl RetryLineState {
+    const fn from_evidence(
+        before_tokens: Option<u64>,
+        transient_failures: u32,
+        line_tokens: Option<u64>,
+    ) -> Self {
+        let suppressed_at = match (before_tokens, line_tokens) {
+            (Some(before), Some(line)) => Some(retry_suppression_threshold(
+                before,
+                line,
+                transient_failures,
+            )),
+            _ => None,
+        };
+        Self {
+            suppressed_at,
+            transient_failures,
+        }
+    }
+
+    const fn is_suppressed(&self, before_tokens: u64) -> bool {
+        match self.suppressed_at {
+            Some(retry_at) => before_tokens < retry_at,
+            None => false,
+        }
+    }
+
+    fn record_non_commit(&mut self, before_tokens: u64, line_tokens: Option<u64>, transient: bool) {
+        self.transient_failures = if transient {
+            self.transient_failures.saturating_add(1)
+        } else {
+            0
+        };
+        self.suppressed_at = line_tokens
+            .map(|line| retry_suppression_threshold(before_tokens, line, self.transient_failures));
+    }
+
+    const fn clear(&mut self) {
+        self.suppressed_at = None;
+        self.transient_failures = 0;
+    }
 }
 
 impl CompactionRetryState {
@@ -72,58 +123,41 @@ impl CompactionRetryState {
         mid_task_tokens: Option<u64>,
     ) {
         self.pending_after_task_retry = evidence.pending_optional_retry;
-        self.optional_suppressed_at =
-            match (evidence.last_optional_failed_before_tokens, soft_tokens) {
-                (Some(before), Some(soft)) => Some(retry_suppression_threshold(before, soft)),
-                _ => None,
-            };
-        self.mid_task_suppressed_at =
-            match (evidence.last_mid_task_failed_before_tokens, mid_task_tokens) {
-                (Some(before), Some(mid_task)) => {
-                    Some(retry_suppression_threshold(before, mid_task))
-                },
-                _ => None,
-            };
-    }
-
-    fn suppress_optional_after(&mut self, before_tokens: u64, soft_tokens: Option<u64>) {
-        self.optional_suppressed_at =
-            soft_tokens.map(|soft| retry_suppression_threshold(before_tokens, soft));
-    }
-
-    fn suppress_mid_task_after(&mut self, before_tokens: u64, mid_task_tokens: Option<u64>) {
-        self.mid_task_suppressed_at =
-            mid_task_tokens.map(|mid_task| retry_suppression_threshold(before_tokens, mid_task));
+        self.optional = RetryLineState::from_evidence(
+            evidence.last_optional_failed_before_tokens,
+            evidence.optional_transient_failures,
+            soft_tokens,
+        );
+        self.mid_task = RetryLineState::from_evidence(
+            evidence.last_mid_task_failed_before_tokens,
+            evidence.mid_task_transient_failures,
+            mid_task_tokens,
+        );
     }
 
     pub(super) const fn clear_mid_task_on_completion(&mut self) {
-        self.mid_task_suppressed_at = None;
+        self.mid_task.clear();
     }
 
     const fn clear_on_commit(&mut self) {
         self.pending_after_task_retry = false;
-        self.optional_suppressed_at = None;
-        self.mid_task_suppressed_at = None;
+        self.optional.clear();
+        self.mid_task.clear();
     }
 
     const fn is_optional_suppressed(&self, before_tokens: u64) -> bool {
-        match self.optional_suppressed_at {
-            Some(retry_at) => before_tokens < retry_at,
-            None => false,
-        }
+        self.optional.is_suppressed(before_tokens)
     }
 
     const fn is_mid_task_suppressed(&self, before_tokens: u64) -> bool {
-        match self.mid_task_suppressed_at {
-            Some(retry_at) => before_tokens < retry_at,
-            None => false,
-        }
+        self.mid_task.is_suppressed(before_tokens)
     }
 
     fn record_non_commit(
         &mut self,
         cause: CompactionCause,
         status: CompactionStatus,
+        failure_class: Option<SummaryFailureClass>,
         before_tokens: u64,
         soft_tokens: Option<u64>,
         mid_task_tokens: Option<u64>,
@@ -137,11 +171,15 @@ impl CompactionRetryState {
         if cause.clears_next_task_retry() {
             self.pending_after_task_retry = false;
         }
+        let transient = status == CompactionStatus::Failed
+            && failure_class.is_some_and(SummaryFailureClass::is_transient);
         if cause.suppresses_optional_retry() {
-            self.suppress_optional_after(before_tokens, soft_tokens);
+            self.optional
+                .record_non_commit(before_tokens, soft_tokens, transient);
         }
         if cause.suppresses_mid_task_retry() {
-            self.suppress_mid_task_after(before_tokens, mid_task_tokens);
+            self.mid_task
+                .record_non_commit(before_tokens, mid_task_tokens, transient);
         }
     }
 }
@@ -479,11 +517,11 @@ impl Agent {
     ) -> anyhow::Result<bool> {
         if *pending_optional_retry {
             *pending_optional_retry = false;
-            if self
+            if let Some(committed) = self
                 .retry_pending_optional_before_request(turn_mode, invocation, measure)
                 .await?
             {
-                return Ok(true);
+                return Ok(committed);
             }
         }
         if *mid_task_attempted {
@@ -590,7 +628,7 @@ impl Agent {
         turn_mode: TurnMode,
         invocation: &InvocationCompactionState,
         measure: PreparationMeasure,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Option<bool>> {
         let cause = CompactionCause::PreRequestRetry;
         let threshold_tokens = cause.threshold_tokens(
             measure.soft_tokens,
@@ -598,13 +636,13 @@ impl Agent {
             measure.safety_tokens,
         );
         if !cause.trigger_reached(measure.before_tokens, threshold_tokens) {
-            return Ok(false);
+            return Ok(None);
         }
         let checkpoint_id = Uuid::new_v4().to_string();
         let outcome = self
             .attempt_threshold(turn_mode, invocation, cause, checkpoint_id, None)
             .await?;
-        Ok(matches!(outcome, AttemptOutcome::Committed))
+        Ok(Some(matches!(outcome, AttemptOutcome::Committed)))
     }
 
     /// Run optional compaction after a successful task's final answer and
@@ -898,7 +936,7 @@ impl Agent {
             measure,
             attempt_started,
         );
-        self.update_retry_state(cause, status, run.before_tokens);
+        self.update_retry_state(cause, status, None, run.before_tokens);
         let reason = bounded_compaction_reason(reason);
         self.stream_record(StreamRecord::CompactionEnd(run.end_data(
             status,
@@ -913,12 +951,14 @@ impl Agent {
         &mut self,
         cause: CompactionCause,
         status: CompactionStatus,
+        failure_class: Option<SummaryFailureClass>,
         before_tokens: u64,
     ) {
         let (soft_tokens, mid_task_tokens) = self.compaction_retry_limits();
         self.compaction_retry.record_non_commit(
             cause,
             status,
+            failure_class,
             before_tokens,
             soft_tokens,
             mid_task_tokens,
@@ -1270,7 +1310,12 @@ impl Agent {
         reason: &str,
         failure_class: Option<SummaryFailureClass>,
     ) -> anyhow::Result<()> {
-        self.update_retry_state(cause, CompactionStatus::Failed, run.metadata.before_tokens);
+        self.update_retry_state(
+            cause,
+            CompactionStatus::Failed,
+            failure_class,
+            run.metadata.before_tokens,
+        );
         let end = StreamRecord::CompactionEnd(run.metadata.end_data(
             CompactionStatus::Failed,
             Some(reason.to_string()),
@@ -1315,12 +1360,15 @@ impl Agent {
     }
 }
 
-/// Best-effort mid-task attempts get half the configured summary deadline and
-/// never immediately repeat a timed-out request while history can continue
-/// below the safety limit. Every other attempt keeps the full deadline and its
-/// bounded timeout retry.
+/// Best-effort mid-task and next-task optional retry attempts get half the
+/// configured summary deadline and never immediately repeat a timed-out
+/// request while history can continue below the safety limit. Every other
+/// attempt keeps the full deadline and its bounded timeout retry.
 fn summary_budget(cause: CompactionCause, timeout: Duration) -> SummaryBudget {
-    if matches!(cause, CompactionCause::MidTask) {
+    if matches!(
+        cause,
+        CompactionCause::MidTask | CompactionCause::PreRequestRetry
+    ) {
         SummaryBudget::best_effort(timeout)
     } else {
         SummaryBudget::full(timeout)

@@ -103,12 +103,48 @@ pub const MAX_SAFETY_ROUNDS: u32 = 4;
 /// non-committed attempt before another attempt at that line is eligible.
 pub const RETRY_GROWTH_DIVISOR: u64 = 10;
 
+/// Cap on the growth multiplier after consecutive transient summary failures.
+pub const MAX_TRANSIENT_RETRY_GROWTH_MULTIPLIER: u64 = 4;
+
+/// Growth multiplier for consecutive transient timeout or provider failures.
+///
+/// The first failure uses the base growth, and each further consecutive
+/// transient failure doubles it up to [`MAX_TRANSIENT_RETRY_GROWTH_MULTIPLIER`].
+#[must_use]
+pub const fn retry_growth_multiplier(consecutive_transient_failures: u32) -> u64 {
+    let mut multiplier = 1_u64;
+    let mut remaining = consecutive_transient_failures.saturating_sub(1);
+    while remaining > 0 && multiplier < MAX_TRANSIENT_RETRY_GROWTH_MULTIPLIER {
+        multiplier = multiplier.saturating_mul(2);
+        if multiplier > MAX_TRANSIENT_RETRY_GROWTH_MULTIPLIER {
+            multiplier = MAX_TRANSIENT_RETRY_GROWTH_MULTIPLIER;
+        }
+        remaining -= 1;
+    }
+    multiplier
+}
+
+/// Projection growth required after a non-committed attempt at `line_tokens`
+/// with `before_tokens` input and the given consecutive transient failures.
+#[must_use]
+pub const fn retry_growth_tokens(line_tokens: u64, consecutive_transient_failures: u32) -> u64 {
+    let base = line_tokens / RETRY_GROWTH_DIVISOR;
+    let base = if base == 0 { 1 } else { base };
+    base.saturating_mul(retry_growth_multiplier(consecutive_transient_failures))
+}
+
 /// The projection size at which a line becomes eligible again after a
 /// non-committed attempt at `line_tokens` with `before_tokens` input.
 #[must_use]
-pub const fn retry_suppression_threshold(before_tokens: u64, line_tokens: u64) -> u64 {
-    let growth = line_tokens / RETRY_GROWTH_DIVISOR;
-    before_tokens.saturating_add(if growth == 0 { 1 } else { growth })
+pub const fn retry_suppression_threshold(
+    before_tokens: u64,
+    line_tokens: u64,
+    consecutive_transient_failures: u32,
+) -> u64 {
+    before_tokens.saturating_add(retry_growth_tokens(
+        line_tokens,
+        consecutive_transient_failures,
+    ))
 }
 
 /// A one-way cancellation channel for optional task-end compaction.

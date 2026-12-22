@@ -295,6 +295,12 @@ pub struct CompactionRecoveryEvidence {
     /// optional retry threshold attempt after the latest committed checkpoint
     /// that suppresses mid-task attempts.
     pub last_mid_task_failed_before_tokens: Option<u64>,
+    /// Consecutive transient timeout or provider failures ending at the latest
+    /// optional-line attempt; zero after a non-transient outcome.
+    pub optional_transient_failures: u32,
+    /// Consecutive transient timeout or provider failures ending at the latest
+    /// mid-task-line attempt; zero after a non-transient outcome.
+    pub mid_task_transient_failures: u32,
 }
 
 /// Terminal status of one compaction operation.
@@ -346,6 +352,17 @@ pub enum SummaryFailureClass {
     LimitExceeded,
     /// A failure outside the enumerated summary stages.
     Other,
+}
+
+impl SummaryFailureClass {
+    /// Whether this failure counts toward bounded increasing retry suppression.
+    ///
+    /// Timeouts and provider failures are transient. Rejected, invalid, or
+    /// oversized output and configuration limits are not.
+    #[must_use]
+    pub const fn is_transient(self) -> bool {
+        matches!(self, Self::Timeout | Self::ProviderError)
+    }
 }
 
 /// One attempted compaction before provider work starts.

@@ -3374,7 +3374,7 @@ impl SessionRuntime {
 impl CmdRunner for CodingAssistant {
     async fn run(&self, data_dir: &DataDir, options: &CommandRunOptions<'_>) -> anyhow::Result<()> {
         if self.command.is_some() {
-            return self.run_subcommand(data_dir, options).await;
+            return Box::pin(self.run_subcommand(data_dir, options)).await;
         }
         Box::pin(self.run_agent(data_dir, options)).await
     }
