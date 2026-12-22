@@ -47,7 +47,7 @@ use crate::config::settings::{
 };
 use crate::config::trust::{
     HookFileSource, ProjectConfigMode, ProjectConfigSnapshot, ProjectConfigUse, ProjectManifest,
-    ProjectTrustReport, TrustState,
+    ProjectPromptError, ProjectTrustReport, TrustState,
 };
 use crate::config::{
     AgentsFile, DataDir, DiagnosticLevel, HookSource, HooksLoader, ModelConfig, ModelDefinition,
@@ -1482,55 +1482,78 @@ impl CodingAssistant {
         let Some(configured) = loaded.compaction_summary_instructions_file.as_deref() else {
             return Ok(None);
         };
-        anyhow::ensure!(
-            !configured.trim().is_empty(),
-            "compaction summary_instructions_file must not be empty"
-        );
         let source = loaded
             .compaction_summary_instructions_source
             .as_ref()
             .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "compaction summary_instructions_file '{configured}' has no recorded settings origin"
-                )
+                anyhow::Error::new(ProjectPromptError::Invalid {
+                    message: format!(
+                        "compaction summary_instructions_file '{configured}' has no recorded settings origin"
+                    ),
+                })
             })?;
+        Self::ensure_compaction_summary_instructions_path(configured, source)?;
         let (path, bytes) = match source.origin {
             SettingsOrigin::Global => {
-                let Some(base) = source.base_dir() else {
-                    anyhow::bail!(
-                        "compaction summary_instructions_file '{configured}' cannot be resolved because its settings file {} has no parent directory",
-                        source.settings_path.display()
-                    );
-                };
-                let path = resolve_run_path(Path::new(configured), base);
-                let bytes = Self::read_user_prompt_file(&path)?;
-                (path, bytes)
+                Self::load_global_compaction_summary_instructions(configured, source)?
             },
-            SettingsOrigin::Project => {
-                let resolved = resolve_project_prompt_path(configured, source)?;
-                let bytes = project_manifest
-                    .read_reviewed_file(
-                        &resolved.project_root,
-                        &resolved.manifest_path,
-                        Self::MAX_COMPACTION_SUMMARY_INSTRUCTIONS_BYTES,
-                    )
-                    .map_err(|error| {
-                        anyhow::anyhow!(
-                            "Failed to load compaction summary_instructions_file '{configured}' at {}: {error}",
-                            resolved.path.display()
-                        )
-                    })?;
-                (resolved.path, bytes)
-            },
+            SettingsOrigin::Project => Self::load_project_compaction_summary_instructions(
+                configured,
+                source,
+                project_manifest,
+            )?,
         };
-        let content = String::from_utf8(bytes).map_err(|error| {
-            anyhow::anyhow!(
-                "compaction summary_instructions_file '{configured}' at {} is not valid UTF-8: {}",
-                path.display(),
-                error.utf8_error()
+        decode_compaction_summary_instructions(configured, &path, source.origin, bytes).map(Some)
+    }
+
+    fn ensure_compaction_summary_instructions_path(
+        configured: &str,
+        source: &CompactionSummaryInstructionsSource,
+    ) -> anyhow::Result<()> {
+        if !configured.trim().is_empty() {
+            return Ok(());
+        }
+        let message = "compaction summary_instructions_file must not be empty".to_string();
+        Err(if source.origin == SettingsOrigin::Project {
+            anyhow::Error::new(ProjectPromptError::Invalid { message })
+        } else {
+            anyhow::anyhow!(message)
+        })
+    }
+
+    fn load_global_compaction_summary_instructions(
+        configured: &str,
+        source: &CompactionSummaryInstructionsSource,
+    ) -> anyhow::Result<(PathBuf, Vec<u8>)> {
+        let Some(base) = source.base_dir() else {
+            anyhow::bail!(
+                "compaction summary_instructions_file '{configured}' cannot be resolved because its settings file {} has no parent directory",
+                source.settings_path.display()
+            );
+        };
+        let path = resolve_run_path(Path::new(configured), base);
+        let bytes = Self::read_user_prompt_file(&path)?;
+        Ok((path, bytes))
+    }
+
+    fn load_project_compaction_summary_instructions(
+        configured: &str,
+        source: &CompactionSummaryInstructionsSource,
+        project_manifest: &ProjectManifest,
+    ) -> Result<(PathBuf, Vec<u8>), ProjectPromptError> {
+        let resolved = resolve_project_prompt_path(configured, source)?;
+        let bytes = project_manifest
+            .read_reviewed_file(
+                &resolved.project_root,
+                &resolved.manifest_path,
+                Self::MAX_COMPACTION_SUMMARY_INSTRUCTIONS_BYTES,
             )
-        })?;
-        Ok(Some(content.trim().to_string()))
+            .map_err(|source| ProjectPromptError::Read {
+                configured: configured.to_string(),
+                path: resolved.path.clone(),
+                source,
+            })?;
+        Ok((resolved.path, bytes))
     }
 
     fn read_user_prompt_file(path: &Path) -> anyhow::Result<Vec<u8>> {
@@ -2730,52 +2753,76 @@ struct ResolvedProjectPromptPath {
 fn resolve_project_prompt_path(
     configured: &str,
     source: &CompactionSummaryInstructionsSource,
-) -> anyhow::Result<ResolvedProjectPromptPath> {
+) -> Result<ResolvedProjectPromptPath, ProjectPromptError> {
+    let invalid = |message: String| ProjectPromptError::Invalid { message };
     let Some(cake_dir) = source.base_dir() else {
-        anyhow::bail!(
+        return Err(invalid(format!(
             "compaction summary_instructions_file '{configured}' cannot be resolved because its settings file {} has no parent directory",
             source.settings_path.display()
-        );
+        )));
     };
     let Some(project_root) = cake_dir.parent() else {
-        anyhow::bail!(
+        return Err(invalid(format!(
             "compaction summary_instructions_file '{configured}' cannot be resolved because {} has no project root",
             cake_dir.display()
-        );
+        )));
     };
     let raw = Path::new(configured);
     let Some(relative_to_cake) = project_prompt_relative_path(cake_dir, raw) else {
-        anyhow::bail!(
+        return Err(invalid(format!(
             "compaction summary_instructions_file '{configured}' from project settings must resolve inside the trusted project directory {}; parent traversal and absolute paths outside it are rejected",
             cake_dir.display()
-        );
+        )));
     };
     if relative_to_cake.as_os_str().is_empty() {
-        anyhow::bail!(
+        return Err(invalid(format!(
             "compaction summary_instructions_file '{configured}' from project settings must name a file inside {}",
             cake_dir.display()
-        );
+        )));
     }
     let Ok(cake_prefix) = cake_dir.strip_prefix(project_root) else {
-        anyhow::bail!(
+        return Err(invalid(format!(
             "compaction summary_instructions_file '{configured}' cannot resolve the project root for {}",
             cake_dir.display()
-        );
+        )));
     };
     let Some(manifest_path) = cake_prefix
         .join(&relative_to_cake)
         .to_str()
         .map(str::to_owned)
     else {
-        anyhow::bail!(
+        return Err(invalid(format!(
             "compaction summary_instructions_file '{configured}' resolves to a path that is not valid UTF-8"
-        );
+        )));
     };
     Ok(ResolvedProjectPromptPath {
         project_root: project_root.to_path_buf(),
         path: cake_dir.join(relative_to_cake),
         manifest_path: manifest_path.replace('\\', "/"),
     })
+}
+
+fn decode_compaction_summary_instructions(
+    configured: &str,
+    path: &Path,
+    origin: SettingsOrigin,
+    bytes: Vec<u8>,
+) -> anyhow::Result<String> {
+    match String::from_utf8(bytes) {
+        Ok(content) => Ok(content.trim().to_string()),
+        Err(error) if origin == SettingsOrigin::Project => {
+            Err(anyhow::Error::new(ProjectPromptError::InvalidUtf8 {
+                configured: configured.to_string(),
+                path: path.to_path_buf(),
+                message: error.utf8_error().to_string(),
+            }))
+        },
+        Err(error) => Err(anyhow::anyhow!(
+            "compaction summary_instructions_file '{configured}' at {} is not valid UTF-8: {}",
+            path.display(),
+            error.utf8_error()
+        )),
+    }
 }
 
 fn project_prompt_relative_path(cake_dir: &Path, raw: &Path) -> Option<PathBuf> {

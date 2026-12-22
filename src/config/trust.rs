@@ -373,6 +373,44 @@ pub enum TrustedFileError {
     },
 }
 
+/// Failure loading a project compaction prompt after the trust decision passed.
+#[derive(Debug, thiserror::Error)]
+pub enum ProjectPromptError {
+    /// The configured prompt cannot be resolved or validated as project input.
+    #[error("{message}")]
+    Invalid {
+        /// Diagnostic explaining the rejected configuration.
+        message: String,
+    },
+    /// The reviewed prompt file could not be read or verified against the manifest.
+    #[error(
+        "Failed to load compaction summary_instructions_file '{configured}' at {}: {source}",
+        path.display()
+    )]
+    Read {
+        /// The configured settings value.
+        configured: String,
+        /// The resolved prompt path.
+        path: PathBuf,
+        /// The underlying reviewed-file failure.
+        #[source]
+        source: TrustedFileError,
+    },
+    /// The reviewed prompt file is not valid UTF-8.
+    #[error(
+        "compaction summary_instructions_file '{configured}' at {} is not valid UTF-8: {message}",
+        path.display()
+    )]
+    InvalidUtf8 {
+        /// The configured settings value.
+        configured: String,
+        /// The resolved prompt path.
+        path: PathBuf,
+        /// The UTF-8 error detail.
+        message: String,
+    },
+}
+
 /// A deterministic snapshot of every regular file under project `.cake/`.
 #[derive(Debug, Clone, Default)]
 pub struct ProjectManifest {

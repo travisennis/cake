@@ -198,15 +198,18 @@ const fn classify_schema_error(error: &crate::config::OutputSchemaError) -> u8 {
     }
 }
 
-/// Project trust, explicit configuration files, and MCP management failures.
+/// Project trust, explicit configuration files, post-trust project prompt
+/// validation, and MCP management failures.
 ///
 /// Trust and named configuration-file failures are configuration defects: the
 /// invocation cannot use the checkout until the user trusts it or selects an
 /// explicit one-run mode, and a named config file that is missing or malformed
-/// is input the user supplied. They share the settings input-error class. An
-/// MCP management failure carries its own class: invalid definitions and
-/// missing names are input errors, and file read or write failures are
-/// operational errors.
+/// is input the user supplied. They share the settings input-error class.
+/// Post-trust project prompt resolution and review failures are configuration
+/// defects as well: the selected prompt cannot be used until the project
+/// setting and reviewed file are valid. An MCP management failure carries its
+/// own class: invalid definitions and missing names are input errors, and file
+/// read or write failures are operational errors.
 fn classify_configuration_error(err: &anyhow::Error) -> Option<u8> {
     if let Some(mcp_err) = err.downcast_ref::<crate::config::mcp::McpManageError>() {
         return Some(mcp_err.exit_code());
@@ -225,6 +228,9 @@ fn classify_configuration_error(err: &anyhow::Error) -> Option<u8> {
             .is_some()
         || err
             .downcast_ref::<crate::config::trust::ProjectConfigModeError>()
+            .is_some()
+        || err
+            .downcast_ref::<crate::config::trust::ProjectPromptError>()
             .is_some()
         || err
             .downcast_ref::<crate::config::mcp::McpConfigError>()
