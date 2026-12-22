@@ -38,10 +38,11 @@ use crate::config::DataDir;
 use crate::config::session::Session;
 use crate::config::session_paths::{validate_session_parent, validate_session_target};
 use crate::config::settings::{
-    CompactionPolicy, CompactionStrategy, DEFAULT_MID_TASK_PERCENT, DEFAULT_RETAINED_TOKENS,
+    CompactionPolicy, DEFAULT_MID_TASK_PERCENT, DEFAULT_RETAINED_TOKENS,
     DEFAULT_SOFT_CEILING_TOKENS, DEFAULT_SOFT_PERCENT, DEFAULT_SUMMARY_TIMEOUT_SECS,
     DEFAULT_SUMMARY_TOKENS, LoadedSettings, ResolvedCompactionPolicy, ResolvedImagePolicy,
-    SAFETY_HEADROOM_PERCENT, SettingsLoad,
+    SAFETY_HEADROOM_PERCENT, SEPARATE_SUMMARIZER_CONTINUATION_REASON, SettingsLoad,
+    StaticStrategyResolution,
 };
 use crate::types::compaction::{
     CompactionCause, CompactionData, CompactionEndData, CompactionStartData, CompactionStatus,
@@ -336,43 +337,45 @@ struct StrategyReport {
     static_resolution: &'static str,
     strategy_fallback: bool,
     compatibility_rules: Vec<&'static str>,
+    runtime_checks: Vec<&'static str>,
 }
 
 impl StrategyReport {
     fn from(loaded: &LoadedSettings) -> Self {
         let configured = loaded.compaction.strategy;
-        let summarizer_configured = loaded.compaction_summarizer.model.is_some()
-            || loaded.compaction_summarizer.profile.is_some()
-            || loaded.compaction_summarizer.reasoning_effort.is_some();
+        let summarizer_configured = loaded.resolve_compaction_summarizer_selection().is_some();
+        let incompatibility =
+            summarizer_configured.then_some(SEPARATE_SUMMARIZER_CONTINUATION_REASON);
         let (static_resolution, strategy_fallback) =
-            static_strategy_resolution(configured, summarizer_configured);
+            match configured.resolve_static(incompatibility) {
+                StaticStrategyResolution::Transcript { fallback } => {
+                    (EffectiveCompactionStrategy::Transcript.as_str(), fallback)
+                },
+                StaticStrategyResolution::Continuation { .. } => {
+                    (EffectiveCompactionStrategy::Continuation.as_str(), false)
+                },
+                StaticStrategyResolution::Unsupported(_) => ("unsupported", false),
+            };
         Self {
             configured: configured.as_str(),
             separate_summarizer_configured: summarizer_configured,
             static_resolution,
             strategy_fallback,
             compatibility_rules: vec![
-                "separate summarizer settings (model, profile, or reasoning_effort) force transcript under auto and fail as unsupported under explicit continuation",
+                "an effective separate summarizer override (explicit model, a profile whose effective default_model is set, or reasoning_effort) forces transcript under auto and fails as unsupported under explicit continuation; a profile with no effective default_model and no reasoning_effort override leaves the conversation configuration in place",
+                "explicit continuation rejects configured model, profile, or reasoning_effort keys at settings validation, even when a profile resolves to no override",
                 "a native output-schema constraint fails continuation; auto falls back to transcript",
                 "forced tool choice (--tool-choice required) with tools fails continuation; auto falls back to transcript",
                 "continuation requires a configured context window and a live request prefix that fits the summary allowance; exceeding it fails with limit_exceeded and falls back to transcript only under auto",
                 "runtime fallback to transcript happens only for limit_exceeded; every other summary failure stays failed",
             ],
+            runtime_checks: vec![
+                "native output-schema constraints are attached per request and are not part of static configuration",
+                "forced tool choice (--tool-choice required) with tools is attached per request and is not part of static configuration",
+                "the live request prefix fit against the context window is checked at runtime",
+                "provider pressure and summary backend credentials are runtime state; diagnostics never resolve credentials",
+            ],
         }
-    }
-}
-
-const fn static_strategy_resolution(
-    configured: CompactionStrategy,
-    summarizer_configured: bool,
-) -> (&'static str, bool) {
-    let transcript = EffectiveCompactionStrategy::Transcript.as_str();
-    let continuation = EffectiveCompactionStrategy::Continuation.as_str();
-    match configured {
-        CompactionStrategy::Transcript => (transcript, false),
-        CompactionStrategy::Auto if summarizer_configured => (transcript, true),
-        CompactionStrategy::Continuation if summarizer_configured => ("unsupported", false),
-        CompactionStrategy::Auto | CompactionStrategy::Continuation => (continuation, false),
     }
 }
 
@@ -1756,6 +1759,10 @@ fn format_strategy(config: &ConfigurationReport, output: &mut String) {
     );
     for rule in &config.strategy.compatibility_rules {
         _ = writeln!(output, "    - {rule}");
+    }
+    output.push_str("  runtime checks:\n");
+    for check in &config.strategy.runtime_checks {
+        _ = writeln!(output, "    - {check}");
     }
 }
 

@@ -31,7 +31,10 @@ use crate::clients::compaction::{
     retry_suppression_threshold, summary_request_config,
 };
 use crate::clients::retry::RequestOverrides;
-use crate::config::settings::{CompactionStrategy, SAFETY_HEADROOM_PERCENT};
+use crate::config::settings::{
+    CompactionStrategy, SAFETY_HEADROOM_PERCENT, SEPARATE_SUMMARIZER_CONTINUATION_REASON,
+    StaticStrategyResolution,
+};
 use crate::types::compaction::{
     CompactionCause, CompactionEndData, CompactionRecoveryEvidence, CompactionStartData,
     CompactionStatus, EffectiveCompactionStrategy, EstimateBasis, ModelIdentity,
@@ -1241,37 +1244,30 @@ impl Agent {
         let configured = self
             .resolved_compaction_policy
             .map_or(CompactionStrategy::Auto, |policy| policy.strategy);
-        if configured == CompactionStrategy::Transcript {
-            return Ok(ResolvedSummaryStrategy {
+        let incompatibility = self.continuation_incompatibility(turn_mode);
+        match configured.resolve_static(incompatibility) {
+            StaticStrategyResolution::Transcript { fallback } => Ok(ResolvedSummaryStrategy {
                 strategy: SummaryStrategy::Transcript,
-                trace: SummaryStrategyTrace::new(EffectiveCompactionStrategy::Transcript, false),
-            });
-        }
-        if let Some(reason) = self.continuation_incompatibility(turn_mode) {
-            if configured == CompactionStrategy::Auto {
-                return Ok(ResolvedSummaryStrategy {
-                    strategy: SummaryStrategy::Transcript,
-                    trace: SummaryStrategyTrace::new(EffectiveCompactionStrategy::Transcript, true),
-                });
-            }
-            return Err(SummaryFailure::new(
+                trace: SummaryStrategyTrace::new(EffectiveCompactionStrategy::Transcript, fallback),
+            }),
+            StaticStrategyResolution::Continuation {
+                fallback_to_transcript,
+            } => Ok(ResolvedSummaryStrategy {
+                strategy: SummaryStrategy::Continuation {
+                    fallback_to_transcript,
+                },
+                trace: SummaryStrategyTrace::new(EffectiveCompactionStrategy::Continuation, false),
+            }),
+            StaticStrategyResolution::Unsupported(reason) => Err(SummaryFailure::new(
                 SummaryFailureClass::Unsupported,
                 reason,
-            ));
+            )),
         }
-        Ok(ResolvedSummaryStrategy {
-            strategy: SummaryStrategy::Continuation {
-                fallback_to_transcript: configured == CompactionStrategy::Auto,
-            },
-            trace: SummaryStrategyTrace::new(EffectiveCompactionStrategy::Continuation, false),
-        })
     }
 
     fn continuation_incompatibility(&self, turn_mode: TurnMode) -> Option<&'static str> {
         if self.compaction_summarizer_config.is_some() {
-            return Some(
-                "separate summarizer settings (model, profile, or reasoning_effort) are incompatible with continuation; remove them or set `[compaction] strategy = \"transcript\"`",
-            );
+            return Some(SEPARATE_SUMMARIZER_CONTINUATION_REASON);
         }
         if self.native_constraint_attached(turn_mode) {
             return Some(

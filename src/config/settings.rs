@@ -911,6 +911,24 @@ pub enum CompactionStrategy {
     Transcript,
 }
 
+/// How a configured compaction strategy resolves against a static
+/// continuation incompatibility, before runtime-only checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaticStrategyResolution {
+    /// Use bounded transcript summaries.
+    Transcript {
+        /// Whether `auto` avoided continuation because of the incompatibility.
+        fallback: bool,
+    },
+    /// Continue the live request.
+    Continuation {
+        /// Whether `auto` may still fall back to transcript at runtime.
+        fallback_to_transcript: bool,
+    },
+    /// Explicit `continuation` rejects the incompatibility with this reason.
+    Unsupported(&'static str),
+}
+
 impl CompactionStrategy {
     /// The serialized strategy name.
     #[must_use]
@@ -921,7 +939,40 @@ impl CompactionStrategy {
             Self::Transcript => "transcript",
         }
     }
+
+    /// Resolve this configured strategy against a static continuation
+    /// incompatibility.
+    ///
+    /// `transcript` ignores the incompatibility, `auto` falls back to
+    /// transcript, and explicit `continuation` rejects it with the supplied
+    /// reason. Runtime-only facts such as request constraints, live prefix
+    /// fit, provider pressure, and credentials are not part of this decision.
+    #[must_use]
+    pub const fn resolve_static(
+        self,
+        continuation_incompatibility: Option<&'static str>,
+    ) -> StaticStrategyResolution {
+        match self {
+            Self::Transcript => StaticStrategyResolution::Transcript { fallback: false },
+            Self::Auto => match continuation_incompatibility {
+                Some(_) => StaticStrategyResolution::Transcript { fallback: true },
+                None => StaticStrategyResolution::Continuation {
+                    fallback_to_transcript: true,
+                },
+            },
+            Self::Continuation => match continuation_incompatibility {
+                Some(reason) => StaticStrategyResolution::Unsupported(reason),
+                None => StaticStrategyResolution::Continuation {
+                    fallback_to_transcript: false,
+                },
+            },
+        }
+    }
 }
+
+/// Continuation incompatibility reported when an effective separate summarizer
+/// override applies.
+pub const SEPARATE_SUMMARIZER_CONTINUATION_REASON: &str = "an effective separate summarizer override (model, profile default_model, or reasoning_effort) is incompatible with continuation; remove it or set `[compaction] strategy = \"transcript\"`";
 
 /// TOML-facing automatic compaction overlay.
 ///
@@ -1172,6 +1223,24 @@ pub struct CompactionSummarizerSettings {
     pub profile: Option<String>,
     /// Reasoning effort override for checkpoint summaries.
     pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+/// Effective separate summarizer selection derived from configuration alone.
+///
+/// This is the pure part of [`LoadedSettings::resolve_compaction_summarizer`].
+/// It never reads credentials or resolves provider configuration, so
+/// read-only diagnostics can share it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompactionSummarizerSelection {
+    /// Reuse the conversation model with a reasoning-effort override.
+    ReasoningEffort(ReasoningEffort),
+    /// Use a configured `[[models]]` entry with an optional reasoning override.
+    Model {
+        /// `[[models]]` entry name.
+        name: String,
+        /// Optional reasoning-effort override for the selected model.
+        reasoning_effort: Option<ReasoningEffort>,
+    },
 }
 
 /// Default soft threshold percentage before the absolute ceiling applies.
@@ -1781,6 +1850,29 @@ pub struct LoadedSettings {
 }
 
 impl LoadedSettings {
+    /// Resolve the effective separate summarizer selection without resolving
+    /// credentials or provider configuration.
+    #[must_use]
+    pub fn resolve_compaction_summarizer_selection(&self) -> Option<CompactionSummarizerSelection> {
+        let selection = &self.compaction_summarizer;
+        let model_name = selection.model.as_deref().or_else(|| {
+            selection.profile.as_deref().and_then(|profile| {
+                self.profile_default_models
+                    .get(profile)
+                    .and_then(Option::as_deref)
+            })
+        });
+        if let Some(name) = model_name {
+            return Some(CompactionSummarizerSelection::Model {
+                name: name.to_string(),
+                reasoning_effort: selection.reasoning_effort,
+            });
+        }
+        selection
+            .reasoning_effort
+            .map(CompactionSummarizerSelection::ReasoningEffort)
+    }
+
     /// Resolve the separate summarizer model for automatic compaction.
     ///
     /// An explicit `[compaction] model` wins over the named profile's effective
@@ -1797,32 +1889,29 @@ impl LoadedSettings {
         &self,
         conversation: &ResolvedModelConfig,
     ) -> anyhow::Result<Option<ResolvedModelConfig>> {
-        let selection = &self.compaction_summarizer;
-        let model_name = selection.model.as_deref().or_else(|| {
-            selection.profile.as_deref().and_then(|profile| {
-                self.profile_default_models
-                    .get(profile)
-                    .and_then(Option::as_deref)
-            })
-        });
-        let Some(model_name) = model_name else {
-            let Some(effort) = selection.reasoning_effort else {
-                return Ok(None);
-            };
-            let mut config = conversation.clone();
-            config.model_config.reasoning_effort = Some(effort);
-            return Ok(Some(config));
-        };
-        let definition = self.models.get(model_name).ok_or_else(|| {
-            anyhow::anyhow!(
-                "compaction summarizer model '{model_name}' is not configured in settings.toml"
-            )
-        })?;
-        let mut config = definition.to_model_config();
-        if let Some(effort) = selection.reasoning_effort {
-            config.reasoning_effort = Some(effort);
+        match self.resolve_compaction_summarizer_selection() {
+            None => Ok(None),
+            Some(CompactionSummarizerSelection::ReasoningEffort(effort)) => {
+                let mut config = conversation.clone();
+                config.model_config.reasoning_effort = Some(effort);
+                Ok(Some(config))
+            },
+            Some(CompactionSummarizerSelection::Model {
+                name,
+                reasoning_effort,
+            }) => {
+                let definition = self.models.get(&name).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "compaction summarizer model '{name}' is not configured in settings.toml"
+                    )
+                })?;
+                let mut config = definition.to_model_config();
+                if let Some(effort) = reasoning_effort {
+                    config.reasoning_effort = Some(effort);
+                }
+                Ok(Some(ResolvedModelConfig::resolve(config)?))
+            },
         }
-        Ok(Some(ResolvedModelConfig::resolve(config)?))
     }
 
     /// Print the settings warnings to stderr, one per line, prefixed with
@@ -2134,7 +2223,7 @@ pub enum SettingsError {
     CompactionModelNotFound { name: String },
 
     #[error(
-        "[compaction] strategy = \"continuation\" cannot be combined with separate summarizer settings ({settings}); remove them or set strategy = \"transcript\" or \"auto\"."
+        "[compaction] strategy = \"continuation\" cannot be combined with configured summarizer keys ({settings}); remove them or set strategy = \"transcript\" or \"auto\"."
     )]
     CompactionStrategyConflict { settings: String },
 
