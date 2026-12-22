@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -289,6 +289,88 @@ impl TrustedFile {
             executable,
         }
     }
+
+    /// Build a manifest entry by streaming a regular file through SHA-256.
+    fn from_path(path: &Path, relative: String, executable: bool) -> Result<Self, TrustError> {
+        let mut file = fs::File::open(path).map_err(|source| TrustError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buffer).map_err(|source| TrustError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        Ok(Self {
+            path: relative,
+            sha256: hex::encode(hasher.finalize()),
+            executable,
+        })
+    }
+}
+
+/// Failure reading a project file against its reviewed manifest entry.
+#[derive(Debug, thiserror::Error)]
+pub enum TrustedFileError {
+    /// The manifest-relative path is not normalized or is not relative.
+    #[error("Project file '{path}' is not a normalized project-relative path")]
+    UnsafeRelativePath {
+        /// The rejected relative path.
+        path: String,
+    },
+    /// A filesystem component is a symlink or is not the expected kind.
+    #[error("Trusted project file '{}' is unsafe: {reason}", path.display())]
+    UnsafePath {
+        /// The offending path.
+        path: PathBuf,
+        /// What is wrong with it.
+        reason: String,
+    },
+    /// The file is not present in the reviewed manifest.
+    #[error(
+        "Project file '{path}' is not covered by the reviewed project manifest; move it under .cake and run `cake trust`"
+    )]
+    Unreviewed {
+        /// The project-relative path.
+        path: String,
+    },
+    /// The file bytes no longer match the reviewed digest.
+    #[error("Trusted project file '{path}' changed after it was reviewed; run `cake trust` again")]
+    Changed {
+        /// The project-relative path.
+        path: String,
+    },
+    /// The file is not a regular file.
+    #[error("Trusted project file '{path}' is not a regular file")]
+    NotRegular {
+        /// The project-relative path.
+        path: String,
+    },
+    /// The file exceeds the caller's byte limit.
+    #[error("Trusted project file '{path}' is {size} bytes, exceeding the {max_bytes}-byte limit")]
+    TooLarge {
+        /// The project-relative path.
+        path: String,
+        /// The observed size in bytes.
+        size: u64,
+        /// The maximum accepted size in bytes.
+        max_bytes: u64,
+    },
+    /// The file could not be inspected or read.
+    #[error("Failed to read trusted project file '{path}': {source}")]
+    Io {
+        /// The failing project-relative path.
+        path: String,
+        /// The underlying error.
+        source: io::Error,
+    },
 }
 
 /// A deterministic snapshot of every regular file under project `.cake/`.
@@ -299,6 +381,43 @@ pub struct ProjectManifest {
 }
 
 impl ProjectManifest {
+    /// Read one project-relative file and verify the exact bytes consumed
+    /// against this reviewed manifest.
+    ///
+    /// The path must be relative with no `.` or `..` components. Every
+    /// component is checked with `symlink_metadata`, the final component is
+    /// opened without following a symlink on Unix, the opened file must be
+    /// regular and at most `max_bytes`, and its SHA-256 must match the manifest
+    /// entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrustedFileError`] when the path escapes the manifest, is not
+    /// covered, traverses a symlink, is not a regular file, is too large,
+    /// changed after review, or cannot be read.
+    pub fn read_reviewed_file(
+        &self,
+        project_root: &Path,
+        relative: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, TrustedFileError> {
+        let path = validate_reviewed_project_path(project_root, relative)?;
+        let reviewed = self
+            .files
+            .iter()
+            .find(|file| file.path == relative)
+            .ok_or_else(|| TrustedFileError::Unreviewed {
+                path: relative.to_string(),
+            })?;
+        let bytes = read_reviewed_bytes(&path, relative, max_bytes)?;
+        if sha256_hex(&bytes) != reviewed.sha256 {
+            return Err(TrustedFileError::Changed {
+                path: relative.to_string(),
+            });
+        }
+        Ok(bytes)
+    }
+
     /// Compare this snapshot against a stored record.
     ///
     /// The result is sorted by path so diagnostics are stable.
@@ -347,6 +466,113 @@ impl ProjectManifest {
         changes.sort_by(|left, right| left.path.cmp(&right.path));
         changes
     }
+}
+
+fn reviewed_relative_components(
+    relative: &str,
+) -> Result<Vec<std::path::Component<'_>>, TrustedFileError> {
+    let path = Path::new(relative);
+    let components: Vec<_> = path.components().collect();
+    let valid = !path.is_absolute()
+        && !components.is_empty()
+        && components
+            .iter()
+            .all(|component| matches!(component, std::path::Component::Normal(_)));
+    if !valid {
+        return Err(TrustedFileError::UnsafeRelativePath {
+            path: relative.to_string(),
+        });
+    }
+    Ok(components)
+}
+
+fn validate_reviewed_project_path(
+    project_root: &Path,
+    relative: &str,
+) -> Result<PathBuf, TrustedFileError> {
+    let components = reviewed_relative_components(relative)?;
+    let mut current = project_root.to_path_buf();
+    let last_index = components.len().saturating_sub(1);
+    for (index, component) in components.iter().enumerate() {
+        let std::path::Component::Normal(part) = component else {
+            return Err(TrustedFileError::UnsafeRelativePath {
+                path: relative.to_string(),
+            });
+        };
+        current.push(part);
+        let metadata = fs::symlink_metadata(&current).map_err(|source| TrustedFileError::Io {
+            path: current.display().to_string(),
+            source,
+        })?;
+        if metadata.file_type().is_symlink() {
+            return Err(TrustedFileError::UnsafePath {
+                path: current,
+                reason: "path traverses a symlink".to_string(),
+            });
+        }
+        if index == last_index {
+            if !metadata.is_file() {
+                return Err(TrustedFileError::NotRegular {
+                    path: relative.to_string(),
+                });
+            }
+        } else if !metadata.is_dir() {
+            return Err(TrustedFileError::UnsafePath {
+                path: current,
+                reason: "path component is not a directory".to_string(),
+            });
+        }
+    }
+    Ok(current)
+}
+
+fn read_reviewed_bytes(
+    path: &Path,
+    relative: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, TrustedFileError> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = options.open(path).map_err(|source| TrustedFileError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    let metadata = file.metadata().map_err(|source| TrustedFileError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    if !metadata.is_file() {
+        return Err(TrustedFileError::NotRegular {
+            path: relative.to_string(),
+        });
+    }
+    if metadata.len() > max_bytes {
+        return Err(TrustedFileError::TooLarge {
+            path: relative.to_string(),
+            size: metadata.len(),
+            max_bytes,
+        });
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|source| TrustedFileError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(TrustedFileError::TooLarge {
+            path: relative.to_string(),
+            size: bytes.len() as u64,
+            max_bytes,
+        });
+    }
+    Ok(bytes)
 }
 
 /// How one file differs from the trusted snapshot.
@@ -1105,19 +1331,24 @@ fn visit_file(
             reason: "not a regular file or directory".to_string(),
         });
     }
-    let bytes = fs::read(&path).map_err(|source| TrustError::Io {
-        path: path.clone(),
-        source,
-    })?;
     let executable = is_executable(metadata);
-    let trusted = TrustedFile::from_bytes(relative.to_string(), &bytes, executable);
-    if is_hook_file(relative) {
-        scan.hook_files.push(HookFileSource { path, bytes });
-    } else if relative == ".cake/settings.toml" {
-        scan.settings_bytes = Some(bytes);
-    } else if relative == ".cake/mcp.json" {
-        scan.mcp_bytes = Some(bytes);
-    }
+    let trusted = if is_authority_file(relative) {
+        let bytes = fs::read(&path).map_err(|source| TrustError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let trusted = TrustedFile::from_bytes(relative.to_string(), &bytes, executable);
+        if is_hook_file(relative) {
+            scan.hook_files.push(HookFileSource { path, bytes });
+        } else if relative == ".cake/settings.toml" {
+            scan.settings_bytes = Some(bytes);
+        } else if relative == ".cake/mcp.json" {
+            scan.mcp_bytes = Some(bytes);
+        }
+        trusted
+    } else {
+        TrustedFile::from_path(&path, relative.to_string(), executable)?
+    };
     if relative.starts_with(".cake/tools/") {
         scan.toolbox_files.push(trusted.clone());
     }

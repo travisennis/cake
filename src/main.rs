@@ -20,7 +20,7 @@ mod time_format;
 mod types;
 
 use std::collections::{HashMap, HashSet};
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -42,10 +42,12 @@ use crate::clients::tool_search_enabled;
 use crate::clients::{Agent, SandboxPolicy, ToolContext, resolve_sandbox_policy};
 use crate::concurrency::MAX_CONCURRENT_AGENT_OPERATIONS;
 use crate::config::ResolvedModelConfig;
-use crate::config::settings::LoadedSettings;
+use crate::config::settings::{
+    CompactionSummaryInstructionsSource, LoadedSettings, SettingsOrigin,
+};
 use crate::config::trust::{
-    HookFileSource, ProjectConfigMode, ProjectConfigSnapshot, ProjectConfigUse, ProjectTrustReport,
-    TrustState,
+    HookFileSource, ProjectConfigMode, ProjectConfigSnapshot, ProjectConfigUse, ProjectManifest,
+    ProjectTrustReport, TrustState,
 };
 use crate::config::{
     AgentsFile, DataDir, DiagnosticLevel, HookSource, HooksLoader, ModelConfig, ModelDefinition,
@@ -374,6 +376,7 @@ struct RunResources {
     project_config_mode: ProjectConfigMode,
     project_hook_files: Vec<HookFileSource>,
     project_mcp_bytes: Option<Vec<u8>>,
+    project_manifest: ProjectManifest,
     agents_files: Vec<AgentsFile>,
     skill_catalog: SkillCatalog,
     tool_context: Arc<ToolContext>,
@@ -386,6 +389,10 @@ struct RunResources {
 impl CodingAssistant {
     /// Maximum size in bytes for stdin input before it is rejected.
     const MAX_STDIN_SIZE: u64 = 10 * 1024 * 1024;
+
+    /// Maximum size in bytes for a compaction summary instructions file.
+    const MAX_COMPACTION_SUMMARY_INSTRUCTIONS_BYTES: u64 =
+        crate::clients::compaction::MAX_SUMMARY_PROMPT_BYTES as u64;
 
     /// Read content from stdin if available (non-terminal).
     ///
@@ -1054,6 +1061,7 @@ impl CodingAssistant {
         let trust = load.trust;
         let project_hook_files = load.hook_files;
         let project_mcp_bytes = load.mcp_config_bytes;
+        let project_manifest = load.project_manifest;
         loaded.print_warnings();
         let agents_files = read_agents_files(current_dir);
 
@@ -1122,6 +1130,7 @@ impl CodingAssistant {
             project_config_mode,
             project_hook_files,
             project_mcp_bytes,
+            project_manifest,
             agents_files,
             skill_catalog,
             tool_context: Arc::new(tool_context),
@@ -1409,7 +1418,7 @@ impl CodingAssistant {
         loaded: &LoadedSettings,
         conversation: &ResolvedModelConfig,
         persisted: bool,
-        working_dir: &Path,
+        project_manifest: &ProjectManifest,
     ) -> anyhow::Result<Agent> {
         let mut policy = loaded.compaction;
         let summarizer =
@@ -1418,7 +1427,7 @@ impl CodingAssistant {
         if !policy.enabled {
             return Ok(agent);
         }
-        let instructions = Self::load_compaction_summary_instructions(loaded, working_dir)?;
+        let instructions = Self::load_compaction_summary_instructions(loaded, project_manifest)?;
         Ok(agent.with_compaction_summary_instructions(instructions))
     }
 
@@ -1468,7 +1477,7 @@ impl CodingAssistant {
 
     fn load_compaction_summary_instructions(
         loaded: &LoadedSettings,
-        working_dir: &Path,
+        project_manifest: &ProjectManifest,
     ) -> anyhow::Result<Option<String>> {
         let Some(configured) = loaded.compaction_summary_instructions_file.as_deref() else {
             return Ok(None);
@@ -1477,14 +1486,110 @@ impl CodingAssistant {
             !configured.trim().is_empty(),
             "compaction summary_instructions_file must not be empty"
         );
-        let path = resolve_run_path(Path::new(configured), working_dir);
-        let content = std::fs::read_to_string(&path).map_err(|error| {
+        let source = loaded
+            .compaction_summary_instructions_source
+            .as_ref()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "compaction summary_instructions_file '{configured}' has no recorded settings origin"
+                )
+            })?;
+        let (path, bytes) = match source.origin {
+            SettingsOrigin::Global => {
+                let Some(base) = source.base_dir() else {
+                    anyhow::bail!(
+                        "compaction summary_instructions_file '{configured}' cannot be resolved because its settings file {} has no parent directory",
+                        source.settings_path.display()
+                    );
+                };
+                let path = resolve_run_path(Path::new(configured), base);
+                let bytes = Self::read_user_prompt_file(&path)?;
+                (path, bytes)
+            },
+            SettingsOrigin::Project => {
+                let resolved = resolve_project_prompt_path(configured, source)?;
+                let bytes = project_manifest
+                    .read_reviewed_file(
+                        &resolved.project_root,
+                        &resolved.manifest_path,
+                        Self::MAX_COMPACTION_SUMMARY_INSTRUCTIONS_BYTES,
+                    )
+                    .map_err(|error| {
+                        anyhow::anyhow!(
+                            "Failed to load compaction summary_instructions_file '{configured}' at {}: {error}",
+                            resolved.path.display()
+                        )
+                    })?;
+                (resolved.path, bytes)
+            },
+        };
+        let content = String::from_utf8(bytes).map_err(|error| {
+            anyhow::anyhow!(
+                "compaction summary_instructions_file '{configured}' at {} is not valid UTF-8: {}",
+                path.display(),
+                error.utf8_error()
+            )
+        })?;
+        Ok(Some(content.trim().to_string()))
+    }
+
+    fn read_user_prompt_file(path: &Path) -> anyhow::Result<Vec<u8>> {
+        let max_bytes = Self::MAX_COMPACTION_SUMMARY_INSTRUCTIONS_BYTES;
+        let metadata = std::fs::metadata(path).map_err(|error| {
             anyhow::anyhow!(
                 "Failed to read compaction summary instructions file at {}: {error}",
                 path.display()
             )
         })?;
-        Ok(Some(content.trim().to_string()))
+        Self::ensure_prompt_file_metadata(path, &metadata, max_bytes)?;
+        let file = std::fs::File::open(path).map_err(|error| {
+            anyhow::anyhow!(
+                "Failed to read compaction summary instructions file at {}: {error}",
+                path.display()
+            )
+        })?;
+        let metadata = file.metadata().map_err(|error| {
+            anyhow::anyhow!(
+                "Failed to inspect compaction summary instructions file at {}: {error}",
+                path.display()
+            )
+        })?;
+        Self::ensure_prompt_file_metadata(path, &metadata, max_bytes)?;
+        let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+        file.take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "Failed to read compaction summary instructions file at {}: {error}",
+                    path.display()
+                )
+            })?;
+        anyhow::ensure!(
+            bytes.len() as u64 <= max_bytes,
+            "compaction summary instructions file at {} is {} bytes, exceeding the {max_bytes}-byte limit",
+            path.display(),
+            bytes.len()
+        );
+        Ok(bytes)
+    }
+
+    fn ensure_prompt_file_metadata(
+        path: &Path,
+        metadata: &std::fs::Metadata,
+        max_bytes: u64,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            metadata.is_file(),
+            "compaction summary instructions file at {} is not a regular file",
+            path.display()
+        );
+        anyhow::ensure!(
+            metadata.len() <= max_bytes,
+            "compaction summary instructions file at {} is {} bytes, exceeding the {max_bytes}-byte limit",
+            path.display(),
+            metadata.len()
+        );
+        Ok(())
     }
 
     fn attach_persistence(
@@ -2616,6 +2721,114 @@ fn resolve_run_path(path: &Path, base: &Path) -> PathBuf {
     }
 }
 
+struct ResolvedProjectPromptPath {
+    project_root: PathBuf,
+    path: PathBuf,
+    manifest_path: String,
+}
+
+fn resolve_project_prompt_path(
+    configured: &str,
+    source: &CompactionSummaryInstructionsSource,
+) -> anyhow::Result<ResolvedProjectPromptPath> {
+    let Some(cake_dir) = source.base_dir() else {
+        anyhow::bail!(
+            "compaction summary_instructions_file '{configured}' cannot be resolved because its settings file {} has no parent directory",
+            source.settings_path.display()
+        );
+    };
+    let Some(project_root) = cake_dir.parent() else {
+        anyhow::bail!(
+            "compaction summary_instructions_file '{configured}' cannot be resolved because {} has no project root",
+            cake_dir.display()
+        );
+    };
+    let raw = Path::new(configured);
+    let Some(relative_to_cake) = project_prompt_relative_path(cake_dir, raw) else {
+        anyhow::bail!(
+            "compaction summary_instructions_file '{configured}' from project settings must resolve inside the trusted project directory {}; parent traversal and absolute paths outside it are rejected",
+            cake_dir.display()
+        );
+    };
+    if relative_to_cake.as_os_str().is_empty() {
+        anyhow::bail!(
+            "compaction summary_instructions_file '{configured}' from project settings must name a file inside {}",
+            cake_dir.display()
+        );
+    }
+    let Ok(cake_prefix) = cake_dir.strip_prefix(project_root) else {
+        anyhow::bail!(
+            "compaction summary_instructions_file '{configured}' cannot resolve the project root for {}",
+            cake_dir.display()
+        );
+    };
+    let Some(manifest_path) = cake_prefix
+        .join(&relative_to_cake)
+        .to_str()
+        .map(str::to_owned)
+    else {
+        anyhow::bail!(
+            "compaction summary_instructions_file '{configured}' resolves to a path that is not valid UTF-8"
+        );
+    };
+    Ok(ResolvedProjectPromptPath {
+        project_root: project_root.to_path_buf(),
+        path: cake_dir.join(relative_to_cake),
+        manifest_path: manifest_path.replace('\\', "/"),
+    })
+}
+
+fn project_prompt_relative_path(cake_dir: &Path, raw: &Path) -> Option<PathBuf> {
+    let candidate = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        cake_dir.join(raw)
+    };
+    let normalized = normalize_lexical_path(&candidate);
+    if let Ok(relative) = normalized.strip_prefix(cake_dir) {
+        return Some(relative.to_path_buf());
+    }
+    if !raw.is_absolute() {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(&normalized).ok()?;
+    canonical.strip_prefix(cake_dir).ok()?;
+    lexical_suffix_for_canonical_dir(cake_dir, &normalized)
+}
+
+fn lexical_suffix_for_canonical_dir(cake_dir: &Path, normalized: &Path) -> Option<PathBuf> {
+    let mut prefix = normalized;
+    let mut suffix_parts = Vec::new();
+    loop {
+        if std::fs::canonicalize(prefix).ok().as_deref() == Some(cake_dir) {
+            let mut suffix = PathBuf::new();
+            for part in suffix_parts.iter().rev() {
+                suffix.push(part);
+            }
+            return Some(suffix);
+        }
+        let name = prefix.file_name()?.to_os_string();
+        suffix_parts.push(name);
+        prefix = prefix.parent()?;
+    }
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {},
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            },
+            _ => normalized.push(component.as_os_str()),
+        }
+    }
+    normalized
+}
+
 /// Resolve the CLI system prompt against the directory the run will read it
 /// from. An explicit empty value stays empty so it keeps its override meaning.
 fn resolve_system_prompt_path(path: &str, base: &Path) -> PathBuf {
@@ -3677,7 +3890,7 @@ impl CodingAssistant {
             &resources.loaded,
             &run_session.resolved,
             run_session.persistence.is_some(),
-            &prepared.current_dir,
+            &resources.project_manifest,
         )?;
         run_session
             .agent

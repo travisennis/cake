@@ -16,7 +16,7 @@ use crate::config::model::{
 use crate::config::skills::SkillConfig;
 use crate::config::trust::{
     AuthorityKind, AuthoritySource, ConfigLoadError, ProjectConfigMode, ProjectConfigSnapshot,
-    ProjectTrustReport,
+    ProjectManifest, ProjectTrustReport,
 };
 
 /// Skill settings loaded from settings.toml.
@@ -1767,6 +1767,9 @@ pub struct LoadedSettings {
     pub compaction_summarizer: CompactionSummarizerSettings,
     /// Configured file that replaces the built-in base summary instructions.
     pub compaction_summary_instructions_file: Option<String>,
+    /// Settings source that supplied the winning `summary_instructions_file`
+    /// value, used to anchor relative paths and trust project prompt content.
+    pub compaction_summary_instructions_source: Option<CompactionSummaryInstructionsSource>,
     /// Effective `default_model` for every named profile after profile
     /// overlays, used by `[compaction] profile`.
     pub profile_default_models: HashMap<String, Option<String>>,
@@ -1841,6 +1844,33 @@ pub enum SettingsOrigin {
     Project,
 }
 
+/// Settings source that supplied the winning compaction prompt file path.
+#[derive(Debug, Clone)]
+pub struct CompactionSummaryInstructionsSource {
+    /// Whether the winning key came from global or project settings.
+    pub origin: SettingsOrigin,
+    /// Settings file containing the winning key.
+    pub settings_path: PathBuf,
+}
+
+impl CompactionSummaryInstructionsSource {
+    fn from_source(origin: SettingsOrigin, settings_path: &Path) -> Self {
+        Self {
+            origin,
+            settings_path: settings_path.to_path_buf(),
+        }
+    }
+
+    /// Directory that relative prompt paths resolve from.
+    ///
+    /// This is `<config>/cake` for global settings and the project `.cake`
+    /// directory for project settings.
+    #[must_use]
+    pub fn base_dir(&self) -> Option<&Path> {
+        self.settings_path.parent()
+    }
+}
+
 /// One settings file read exactly once for hashing, parsing, and merging.
 #[derive(Debug, Clone)]
 pub struct SettingsSource {
@@ -1881,6 +1911,8 @@ pub struct SettingsLoad {
     pub hook_files: Vec<crate::config::trust::HookFileSource>,
     /// Exact `.cake/mcp.json` bytes validated with the same snapshot.
     pub mcp_config_bytes: Option<Vec<u8>>,
+    /// Exact project `.cake/` manifest reviewed by the trust decision.
+    pub project_manifest: ProjectManifest,
 }
 
 /// Definition of a named model in settings.toml.
@@ -2296,6 +2328,7 @@ impl SettingsLoader {
             trust,
             hook_files: snapshot.hook_files.clone(),
             mcp_config_bytes: snapshot.mcp_bytes.clone(),
+            project_manifest: snapshot.manifest.clone(),
         })
     }
 
@@ -2546,6 +2579,15 @@ impl SettingsLoader {
         Self::merge_tools_settings(settings.tools.clone(), origin, source_path, acc)?;
         acc.limits.merge(settings.limits.clone());
         acc.images.merge(settings.images.clone());
+        if settings
+            .compaction
+            .as_ref()
+            .is_some_and(|compaction| compaction.summary_instructions_file.is_some())
+        {
+            acc.compaction_summary_instructions_source = Some(
+                CompactionSummaryInstructionsSource::from_source(origin, source_path),
+            );
+        }
         acc.compaction.merge(settings.compaction.clone());
         for (name, profile) in &settings.profiles {
             acc.profiles
@@ -2868,6 +2910,7 @@ struct SettingsAccumulator {
     limits: LimitsSettingsOverlay,
     images: ImagesSettingsOverlay,
     compaction: CompactionSettingsOverlay,
+    compaction_summary_instructions_source: Option<CompactionSummaryInstructionsSource>,
     warnings: Vec<String>,
 }
 
@@ -2908,6 +2951,15 @@ impl SettingsAccumulator {
         self.apply_tools_overlay(&settings.tools, overlay)?;
         self.limits.merge(settings.limits.clone());
         self.images.merge(settings.images.clone());
+        if settings
+            .compaction
+            .as_ref()
+            .is_some_and(|compaction| compaction.summary_instructions_file.is_some())
+        {
+            self.compaction_summary_instructions_source = Some(
+                CompactionSummaryInstructionsSource::from_source(overlay.origin, &overlay.path),
+            );
+        }
         self.compaction.merge(settings.compaction.clone());
         Ok(())
     }
@@ -2957,6 +3009,7 @@ impl SettingsAccumulator {
         let compaction_summarizer = self.compaction.resolve_summarizer();
         let compaction_summary_instructions_file =
             self.compaction.summary_instructions_file.clone();
+        let compaction_summary_instructions_source = self.compaction_summary_instructions_source;
         LoadedSettings {
             gates: self.gates,
             models: self.models,
@@ -2976,6 +3029,7 @@ impl SettingsAccumulator {
             compaction_enabled_explicit,
             compaction_summarizer,
             compaction_summary_instructions_file,
+            compaction_summary_instructions_source,
             profile_default_models,
             warnings: self.warnings,
         }
