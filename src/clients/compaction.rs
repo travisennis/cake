@@ -18,6 +18,7 @@
 //! bounded overflow recovery. Preparation stays side-effect free so the
 //! trigger decision and selection cannot drift.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,6 +30,7 @@ use uuid::Uuid;
 use crate::clients::agent::{AttemptPurpose, TurnUsageSettlement};
 use crate::clients::agent_observer::HealthCallback;
 use crate::clients::agent_runner::AgentRunner;
+use crate::clients::agent_state::RecordProvenance;
 use crate::clients::backend::Backend;
 use crate::clients::image_budget::{
     ImageBudgetError, ImageBudgetPlan, ImageOwner, ImagePlanEntry, ImageSlot,
@@ -55,7 +57,9 @@ use crate::types::compaction::{
     historical_summary_text, project_context, prompt_context_prefix_len,
 };
 use crate::types::session::{FunctionCallData, FunctionCallOutputData, MessageData, ReasoningData};
-use crate::types::{ConversationItem, ImagePart, ReportedUsage, Role, Usage, UsagePresence};
+use crate::types::{
+    ConversationItem, ImagePart, ReplaySafety, ReportedUsage, Role, Usage, UsagePresence,
+};
 
 /// Version of the built-in summary instructions and request formats below.
 /// Custom base instructions keep this version and are distinguished by their
@@ -647,24 +651,41 @@ fn source_metadata_tokens(records: &[RetainedRecord]) -> u64 {
         .fold(0_u64, u64::saturating_add)
 }
 
-fn record_metadata_tokens(record: &RetainedRecord) -> u64 {
+fn replay_metadata_tokens(replay: Option<ReplaySafety>) -> u64 {
+    replay.map_or(0, |replay| {
+        estimate_text_tokens(&serde_json::to_string(&replay).unwrap_or_default())
+    })
+}
+
+/// Estimate opaque metadata tokens for one retained checkpoint record.
+pub(super) fn record_metadata_tokens(record: &RetainedRecord) -> u64 {
     match &record.record {
-        RetainedConversationRecord::FunctionCall(data) => {
-            let replay = data.replay.as_ref().map_or(0, |replay| {
-                estimate_text_tokens(&serde_json::to_string(replay).unwrap_or_default())
-            });
-            let parse_error = data
-                .arguments_parse_error
-                .as_deref()
-                .map_or(0, estimate_text_tokens);
-            replay.saturating_add(parse_error)
-        },
-        RetainedConversationRecord::FunctionCallOutput(data) => {
-            data.replay.as_ref().map_or(0, |replay| {
-                estimate_text_tokens(&serde_json::to_string(replay).unwrap_or_default())
-            })
-        },
+        RetainedConversationRecord::FunctionCall(data) => replay_metadata_tokens(data.replay)
+            .saturating_add(
+                data.arguments_parse_error
+                    .as_deref()
+                    .map_or(0, estimate_text_tokens),
+            ),
+        RetainedConversationRecord::FunctionCallOutput(data) => replay_metadata_tokens(data.replay),
         RetainedConversationRecord::Message(_) | RetainedConversationRecord::Reasoning(_) => 0,
+    }
+}
+
+/// Estimate opaque metadata tokens for one raw conversation record.
+pub(super) fn raw_source_metadata_tokens(
+    item: &ConversationItem,
+    provenance: &RecordProvenance,
+) -> u64 {
+    match item {
+        ConversationItem::FunctionCall { arguments, .. } => {
+            let parse_error = serde_json::from_str::<serde_json::Value>(arguments)
+                .err()
+                .map(|error| error.to_string());
+            replay_metadata_tokens(provenance.replay)
+                .saturating_add(parse_error.as_deref().map_or(0, estimate_text_tokens))
+        },
+        ConversationItem::FunctionCallOutput { .. } => replay_metadata_tokens(provenance.replay),
+        ConversationItem::Message { .. } | ConversationItem::Reasoning { .. } => 0,
     }
 }
 
@@ -784,32 +805,38 @@ fn request_image_slots<'a>(
 }
 
 /// One request projection after image admission.
-struct PlannedProjection {
-    items: Vec<ConversationItem>,
+struct PlannedProjection<'a> {
+    items: Cow<'a, [ConversationItem]>,
     pinned_omission: Option<String>,
 }
 
 /// Plan and apply request image admission to one projection.
-fn plan_request_projection(
-    items: &[ConversationItem],
+fn plan_request_projection<'a>(
+    items: &'a [ConversationItem],
     pinned_items: &[bool],
     policy: &ResolvedImagePolicy,
     supports_images: bool,
-) -> Result<PlannedProjection, RetainedImageFailure> {
+) -> Result<PlannedProjection<'a>, RetainedImageFailure> {
     if !supports_images {
-        let mut items = items.to_vec();
-        for item in &mut items {
+        if !items.iter().any(|item| !item_images(item).is_empty()) {
+            return Ok(PlannedProjection {
+                items: Cow::Borrowed(items),
+                pinned_omission: None,
+            });
+        }
+        let mut planned = items.to_vec();
+        for item in &mut planned {
             clear_item_images(item);
         }
         return Ok(PlannedProjection {
-            items,
+            items: Cow::Owned(planned),
             pinned_omission: None,
         });
     }
     let (slots, owners, pinned_count) = request_image_slots(items, pinned_items);
     if slots.is_empty() {
         return Ok(PlannedProjection {
-            items: items.to_vec(),
+            items: Cow::Borrowed(items),
             pinned_omission: None,
         });
     }
@@ -825,11 +852,21 @@ fn plan_request_projection(
         },
     };
     let pinned_omission = pinned_omission_reason(&slots, &plan, pinned_count);
+    let every_image_kept = plan
+        .entries
+        .iter()
+        .all(|entry| matches!(entry, ImagePlanEntry::Keep));
     drop(slots);
+    if every_image_kept {
+        return Ok(PlannedProjection {
+            items: Cow::Borrowed(items),
+            pinned_omission,
+        });
+    }
     let mut planned = items.to_vec();
     apply_plan_to_history(&mut planned, &owners, plan).map_err(RetainedImageFailure::Hard)?;
     Ok(PlannedProjection {
-        items: planned,
+        items: Cow::Owned(planned),
         pinned_omission,
     })
 }
@@ -1303,6 +1340,102 @@ pub fn measure(input: &PreparationInput<'_>) -> anyhow::Result<PreparationMeasur
     Ok(measure_with_policy(input)?.0)
 }
 
+/// Input for measuring an already projected request without rebuilding
+/// retained checkpoint records.
+pub(super) struct ProjectedMeasureInput<'a, F> {
+    pub(super) items: &'a [ConversationItem],
+    pub(super) prompt_prefix_len: usize,
+    pub(super) fixed_tokens: u64,
+    pub(super) surface: &'a MeasuredSurface,
+    pub(super) context_window: Option<u32>,
+    pub(super) measured: Option<&'a MeasuredInput>,
+    pub(super) supports_images: bool,
+    pub(super) image_policy: &'a ResolvedImagePolicy,
+    pub(super) cause: CompactionCause,
+    pub(super) policy: CompactionPolicy,
+    pub(super) metadata_tokens_from: F,
+}
+
+/// Measure the live request projection using its existing provider items.
+///
+/// Metadata tokens are read lazily from the first uncovered source index, so
+/// a valid provider measurement never triggers a full-history scan.
+///
+/// # Errors
+///
+/// Returns an error for an invalid policy or a source projection whose images
+/// cannot be planned safely.
+pub(super) fn measure_projection<F>(
+    input: ProjectedMeasureInput<'_, F>,
+) -> anyhow::Result<PreparationMeasure>
+where
+    F: Fn(usize) -> u64,
+{
+    let resolved = input.policy.validate(input.context_window)?;
+    anyhow::ensure!(
+        input.prompt_prefix_len <= input.items.len(),
+        "prompt_prefix_len {} exceeds the {} source records",
+        input.prompt_prefix_len,
+        input.items.len()
+    );
+    measure_projected_items(MeasureProjection {
+        resolved,
+        cause: input.cause,
+        prompt_prefix_len: input.prompt_prefix_len,
+        items: input.items,
+        fixed_tokens: input.fixed_tokens,
+        measured: input.measured,
+        surface: input.surface,
+        supports_images: input.supports_images,
+        image_policy: input.image_policy,
+        metadata_tokens_from: input.metadata_tokens_from,
+    })
+}
+
+struct MeasureProjection<'a, F> {
+    resolved: ResolvedCompactionPolicy,
+    cause: CompactionCause,
+    prompt_prefix_len: usize,
+    items: &'a [ConversationItem],
+    fixed_tokens: u64,
+    measured: Option<&'a MeasuredInput>,
+    surface: &'a MeasuredSurface,
+    supports_images: bool,
+    image_policy: &'a ResolvedImagePolicy,
+    metadata_tokens_from: F,
+}
+
+fn measure_projected_items<F>(input: MeasureProjection<'_, F>) -> anyhow::Result<PreparationMeasure>
+where
+    F: Fn(usize) -> u64,
+{
+    let planned =
+        plan_request_projection(input.items, &[], input.image_policy, input.supports_images)
+            .map_err(projection_failure)?;
+    let (before_tokens, basis) = estimate_before(
+        input.measured,
+        input.surface,
+        input.prompt_prefix_len,
+        planned.items.as_ref(),
+        input.fixed_tokens,
+        input.metadata_tokens_from,
+    );
+    let threshold_tokens = input.cause.threshold_tokens(
+        input.resolved.soft_tokens,
+        input.resolved.mid_task_tokens,
+        input.resolved.safety_tokens,
+    );
+    Ok(PreparationMeasure {
+        before_tokens,
+        basis,
+        soft_tokens: input.resolved.soft_tokens,
+        mid_task_tokens: input.resolved.mid_task_tokens,
+        safety_tokens: input.resolved.safety_tokens,
+        trigger_tokens: threshold_tokens,
+        trigger_reached: input.cause.trigger_reached(before_tokens, threshold_tokens),
+    })
+}
+
 fn measure_with_policy(
     input: &PreparationInput<'_>,
 ) -> anyhow::Result<(PreparationMeasure, ResolvedCompactionPolicy)> {
@@ -1314,32 +1447,22 @@ fn measure_with_policy(
         input.source.len()
     );
     let items = source_items(input.source, input.projections);
-    let planned = plan_request_projection(
-        &items,
-        &vec![false; items.len()],
-        input.image_policy,
-        input.supports_images,
-    )
-    .map_err(projection_failure)?;
     let fixed_tokens = fixed_request_tokens(&input.fixed);
-    let (before_tokens, basis) = estimate_before(input, &planned.items, fixed_tokens);
-    let threshold_tokens = input.cause.threshold_tokens(
-        resolved.soft_tokens,
-        resolved.mid_task_tokens,
-        resolved.safety_tokens,
-    );
-    Ok((
-        PreparationMeasure {
-            before_tokens,
-            basis,
-            soft_tokens: resolved.soft_tokens,
-            mid_task_tokens: resolved.mid_task_tokens,
-            safety_tokens: resolved.safety_tokens,
-            trigger_tokens: threshold_tokens,
-            trigger_reached: input.cause.trigger_reached(before_tokens, threshold_tokens),
-        },
+    let measure = measure_projected_items(MeasureProjection {
         resolved,
-    ))
+        cause: input.cause,
+        prompt_prefix_len: input.prompt_prefix_len,
+        items: &items,
+        fixed_tokens,
+        measured: input.measured.as_ref(),
+        surface: &input.surface,
+        supports_images: input.supports_images,
+        image_policy: input.image_policy,
+        metadata_tokens_from: |start| {
+            source_metadata_tokens(input.source.get(start..).unwrap_or_default())
+        },
+    })?;
+    Ok((measure, resolved))
 }
 
 fn projection_failure(failure: RetainedImageFailure) -> anyhow::Error {
@@ -1378,6 +1501,52 @@ fn below_trigger_reason(measure: PreparationMeasure) -> String {
 )]
 pub fn prepare(input: PreparationInput<'_>) -> anyhow::Result<Preparation> {
     let (measure, resolved) = measure_with_policy(&input)?;
+    prepare_with_policy(&input, measure, resolved)
+}
+
+/// Prepare using the before estimate already computed for this decision.
+///
+/// # Errors
+///
+/// Returns an error only for an invalid caller input or an invalid policy.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "preparation is one decision tree over the immutable input; a borrowed input would not change behavior"
+)]
+pub(super) fn prepare_with_before(
+    input: PreparationInput<'_>,
+    before_tokens: u64,
+    basis: EstimateBasis,
+) -> anyhow::Result<Preparation> {
+    let resolved = input.policy.validate(input.context_window)?;
+    anyhow::ensure!(
+        input.prompt_prefix_len <= input.source.len(),
+        "prompt_prefix_len {} exceeds the {} source records",
+        input.prompt_prefix_len,
+        input.source.len()
+    );
+    let threshold_tokens = input.cause.threshold_tokens(
+        resolved.soft_tokens,
+        resolved.mid_task_tokens,
+        resolved.safety_tokens,
+    );
+    let measure = PreparationMeasure {
+        before_tokens,
+        basis,
+        soft_tokens: resolved.soft_tokens,
+        mid_task_tokens: resolved.mid_task_tokens,
+        safety_tokens: resolved.safety_tokens,
+        trigger_tokens: threshold_tokens,
+        trigger_reached: input.cause.trigger_reached(before_tokens, threshold_tokens),
+    };
+    prepare_with_policy(&input, measure, resolved)
+}
+
+fn prepare_with_policy(
+    input: &PreparationInput<'_>,
+    measure: PreparationMeasure,
+    resolved: ResolvedCompactionPolicy,
+) -> anyhow::Result<Preparation> {
     if !measure.trigger_reached {
         return Ok(Preparation {
             outcome: PrepareOutcome::NoOp {
@@ -1386,7 +1555,7 @@ pub fn prepare(input: PreparationInput<'_>) -> anyhow::Result<Preparation> {
             measure,
         });
     }
-    if let Some(reason) = pin_evidence_failure(&input) {
+    if let Some(reason) = pin_evidence_failure(input) {
         return Ok(Preparation {
             outcome: PrepareOutcome::NoFit { reason },
             measure,
@@ -1401,11 +1570,11 @@ pub fn prepare(input: PreparationInput<'_>) -> anyhow::Result<Preparation> {
         });
     }
 
-    let source = apply_pins(&input)?;
+    let source = apply_pins(input)?;
     let exchanges = segment_exchanges(&source, input.prompt_prefix_len)?;
     validate_exchanges(&source, &exchanges)?;
     let items = source_items(&source, input.projections);
-    let prefix: Vec<ConversationItem> = items[..input.prompt_prefix_len].to_vec();
+    let prefix = &items[..input.prompt_prefix_len];
     let body_exchanges: Vec<Exchange> = exchanges
         .iter()
         .filter(|exchange| exchange.range.start >= input.prompt_prefix_len)
@@ -1427,10 +1596,11 @@ pub fn prepare(input: PreparationInput<'_>) -> anyhow::Result<Preparation> {
         / MIN_REDUCTION_DIVISOR;
     let bounds = SelectionBounds::new(resolved, input.cause);
     let selection = select_exchanges(
-        &input,
+        input,
         &source,
+        &items,
         &body_exchanges,
-        &prefix,
+        prefix,
         measure.before_tokens,
         minimum_reduction,
         bounds,
@@ -1439,7 +1609,7 @@ pub fn prepare(input: PreparationInput<'_>) -> anyhow::Result<Preparation> {
     Ok(Preparation {
         outcome: outcome_from_selection(
             selection,
-            &input,
+            input,
             &source,
             &body_exchanges,
             measure.before_tokens,
@@ -1492,40 +1662,50 @@ fn outcome_from_selection(
 }
 
 fn measured_basis_is_valid(
-    input: &PreparationInput<'_>,
     measured: &MeasuredInput,
+    surface: &MeasuredSurface,
+    prompt_prefix_len: usize,
     item_count: usize,
     fixed_tokens: u64,
 ) -> bool {
     measured.input_tokens > 0
         && measured.presence == UsagePresence::Complete
-        && measured.surface == input.surface
+        && measured.surface == *surface
         && measured.fixed_tokens == fixed_tokens
-        && measured.covered_item_count >= input.prompt_prefix_len
+        && measured.covered_item_count >= prompt_prefix_len
         && measured.covered_item_count <= item_count
 }
 
-fn estimate_before(
-    input: &PreparationInput<'_>,
+fn estimate_before<F>(
+    measured: Option<&MeasuredInput>,
+    surface: &MeasuredSurface,
+    prompt_prefix_len: usize,
     planned_items: &[ConversationItem],
     fixed_tokens: u64,
-) -> (u64, EstimateBasis) {
-    let full = estimate_full_request(planned_items, fixed_tokens)
-        .saturating_add(source_metadata_tokens(input.source));
-    let Some(measured) = &input.measured else {
-        return (full, EstimateBasis::ContentClass);
-    };
-    if !measured_basis_is_valid(input, measured, planned_items.len(), fixed_tokens) {
-        return (full, EstimateBasis::ContentClass);
+    metadata_tokens_from: F,
+) -> (u64, EstimateBasis)
+where
+    F: Fn(usize) -> u64,
+{
+    if let Some(measured) = measured
+        && measured_basis_is_valid(
+            measured,
+            surface,
+            prompt_prefix_len,
+            planned_items.len(),
+            fixed_tokens,
+        )
+    {
+        let appended = estimate_items_tokens(&planned_items[measured.covered_item_count..])
+            .saturating_add(metadata_tokens_from(measured.covered_item_count));
+        return (
+            measured.input_tokens.saturating_add(appended),
+            EstimateBasis::MeasuredUsage,
+        );
     }
-    let appended = estimate_items_tokens(&planned_items[measured.covered_item_count..])
-        .saturating_add(source_metadata_tokens(
-            &input.source[measured.covered_item_count..],
-        ));
-    (
-        measured.input_tokens.saturating_add(appended),
-        EstimateBasis::MeasuredUsage,
-    )
+    let full =
+        estimate_full_request(planned_items, fixed_tokens).saturating_add(metadata_tokens_from(0));
+    (full, EstimateBasis::ContentClass)
 }
 
 fn retired_indices(ranges: &[Range<usize>]) -> std::collections::HashSet<usize> {
@@ -1827,12 +2007,11 @@ struct SourceTokenCosts {
 
 impl SourceTokenCosts {
     fn new(
+        items: &[ConversationItem],
         source: &[RetainedRecord],
         prefix_len: usize,
-        projections: &[Option<Arc<str>>],
         summary_prefix_tokens: u64,
     ) -> Self {
-        let items = source_items(source, projections);
         let item_tokens: Vec<u64> = items.iter().map(estimate_item_tokens).collect();
         let image_counts: Vec<usize> = source.iter().map(record_image_count).collect();
         let prefix_tokens = item_tokens
@@ -1908,6 +2087,7 @@ impl SourceTokenCosts {
 fn select_exchanges(
     input: &PreparationInput<'_>,
     source: &[RetainedRecord],
+    items: &[ConversationItem],
     body_exchanges: &[Exchange],
     prefix: &[ConversationItem],
     before_tokens: u64,
@@ -1919,6 +2099,7 @@ fn select_exchanges(
     let first = select_with_target(
         input,
         source,
+        items,
         body_exchanges,
         prefix,
         before_tokens,
@@ -1936,6 +2117,7 @@ fn select_exchanges(
     select_with_target(
         input,
         source,
+        items,
         body_exchanges,
         prefix,
         before_tokens,
@@ -1952,6 +2134,7 @@ fn select_exchanges(
 fn select_with_target(
     input: &PreparationInput<'_>,
     source: &[RetainedRecord],
+    items: &[ConversationItem],
     body_exchanges: &[Exchange],
     prefix: &[ConversationItem],
     before_tokens: u64,
@@ -1969,9 +2152,9 @@ fn select_with_target(
     let summary_prefix_tokens =
         estimate_text_tokens(&historical_summary_prefix(input.summary_lookup));
     let mut source_costs = SourceTokenCosts::new(
+        items,
         source,
         input.prompt_prefix_len,
-        input.projections,
         summary_prefix_tokens,
     );
     let mut pinned_failure = None;

@@ -26,9 +26,9 @@ use crate::clients::backend::ToolChoice;
 use crate::clients::compaction::{
     self, AgentSummaryCaller, CompactionCancellationWatcher, ContinuationBase,
     DEFAULT_SUMMARY_TIMEOUT, FixedRequest, MAX_SAFETY_ROUNDS, Preparation, PreparationInput,
-    PreparationMeasure, PrepareOutcome, PreparedCompaction, SUMMARY_INSTRUCTION_VERSION,
-    SummaryBudget, SummaryFailure, SummaryStrategy, SummaryStrategyTrace,
-    retry_suppression_threshold, summary_request_config,
+    PreparationMeasure, PrepareOutcome, PreparedCompaction, ProjectedMeasureInput,
+    SUMMARY_INSTRUCTION_VERSION, SummaryBudget, SummaryFailure, SummaryStrategy,
+    SummaryStrategyTrace, retry_suppression_threshold, summary_request_config,
 };
 use crate::clients::retry::RequestOverrides;
 use crate::config::settings::{
@@ -57,6 +57,22 @@ impl TaskAnchors {
         Self {
             current_user_raw,
             invocation_start,
+        }
+    }
+}
+
+/// The before estimate reused by triggered preparation.
+#[derive(Debug, Clone, Copy)]
+struct BeforeEstimate {
+    before_tokens: u64,
+    basis: EstimateBasis,
+}
+
+impl BeforeEstimate {
+    const fn from_measure(measure: PreparationMeasure) -> Self {
+        Self {
+            before_tokens: measure.before_tokens,
+            basis: measure.basis,
         }
     }
 }
@@ -496,7 +512,7 @@ impl Agent {
                     .run_safety_step(
                         turn_mode,
                         invocation,
-                        measure.before_tokens,
+                        BeforeEstimate::from_measure(measure),
                         safety_tokens,
                         safety_rounds,
                     )
@@ -550,19 +566,19 @@ impl Agent {
         &mut self,
         turn_mode: TurnMode,
         invocation: &InvocationCompactionState,
-        before_tokens: u64,
+        before: BeforeEstimate,
         safety_tokens: u64,
         completed_rounds: u32,
     ) -> anyhow::Result<u32> {
         if completed_rounds >= MAX_SAFETY_ROUNDS {
             return Err(self.safety_limit_error(
-                before_tokens,
+                before.before_tokens,
                 safety_tokens,
                 "repeated safety-line checkpoints did not reduce the projected request below the safety limit",
                 invocation,
             ));
         }
-        self.enforce_safety_round(turn_mode, invocation, before_tokens, safety_tokens)
+        self.enforce_safety_round(turn_mode, invocation, before, safety_tokens)
             .await?;
         Ok(completed_rounds.saturating_add(1))
     }
@@ -571,9 +587,10 @@ impl Agent {
         &mut self,
         turn_mode: TurnMode,
         invocation: &InvocationCompactionState,
-        before_tokens: u64,
+        before: BeforeEstimate,
         safety_tokens: u64,
     ) -> anyhow::Result<()> {
+        let before_tokens = before.before_tokens;
         let checkpoint_id = Uuid::new_v4().to_string();
         let outcome = self
             .attempt_threshold(
@@ -581,6 +598,7 @@ impl Agent {
                 invocation,
                 CompactionCause::Safety,
                 checkpoint_id,
+                before,
                 None,
             )
             .await?;
@@ -622,7 +640,14 @@ impl Agent {
         }
         let checkpoint_id = Uuid::new_v4().to_string();
         let outcome = self
-            .attempt_threshold(turn_mode, invocation, cause, checkpoint_id, None)
+            .attempt_threshold(
+                turn_mode,
+                invocation,
+                cause,
+                checkpoint_id,
+                BeforeEstimate::from_measure(measure),
+                None,
+            )
             .await?;
         match outcome {
             AttemptOutcome::Committed => Ok(true),
@@ -652,7 +677,14 @@ impl Agent {
         }
         let checkpoint_id = Uuid::new_v4().to_string();
         let outcome = self
-            .attempt_threshold(turn_mode, invocation, cause, checkpoint_id, None)
+            .attempt_threshold(
+                turn_mode,
+                invocation,
+                cause,
+                checkpoint_id,
+                BeforeEstimate::from_measure(measure),
+                None,
+            )
             .await?;
         Ok(Some(matches!(outcome, AttemptOutcome::Committed)))
     }
@@ -704,6 +736,7 @@ impl Agent {
                 &invocation,
                 CompactionCause::TaskEnd,
                 checkpoint_id,
+                BeforeEstimate::from_measure(measure),
                 Some(&mut cancel),
             )
             .await?;
@@ -729,6 +762,7 @@ impl Agent {
         if !self.automatic_compaction_ready()? || self.context_window().is_none() {
             return Ok(false);
         }
+        let measure = self.measure_for_request(turn_mode, invocation, CompactionCause::Overflow)?;
         let checkpoint_id = Uuid::new_v4().to_string();
         let outcome = self
             .attempt_threshold(
@@ -736,6 +770,7 @@ impl Agent {
                 invocation,
                 CompactionCause::Overflow,
                 checkpoint_id,
+                BeforeEstimate::from_measure(measure),
                 None,
             )
             .await?;
@@ -758,6 +793,7 @@ impl Agent {
         invocation: &InvocationCompactionState,
         cause: CompactionCause,
         checkpoint_id: String,
+        before: BeforeEstimate,
         cancel: Option<&mut CompactionCancellationWatcher>,
     ) -> anyhow::Result<AttemptOutcome> {
         let attempt_started = Instant::now();
@@ -768,7 +804,7 @@ impl Agent {
             return Ok(AttemptOutcome::Cancelled);
         }
         let preparation =
-            self.prepare_for_request(turn_mode, invocation, checkpoint_id.clone(), cause)?;
+            self.prepare_for_request(turn_mode, invocation, checkpoint_id.clone(), cause, before)?;
         let measure = preparation.measure;
         match preparation.outcome {
             PrepareOutcome::NoOp { reason } => {
@@ -844,21 +880,44 @@ impl Agent {
         invocation: &InvocationCompactionState,
         checkpoint_id: String,
         cause: CompactionCause,
+        before: BeforeEstimate,
     ) -> anyhow::Result<Preparation> {
         let source = self.preparation_source(turn_mode, invocation)?;
         let input = self.preparation_input(&source, turn_mode, invocation, checkpoint_id, cause)?;
-        compaction::prepare(input)
+        compaction::prepare_with_before(input, before.before_tokens, before.basis)
     }
 
     fn measure_for_request(
-        &self,
+        &mut self,
         turn_mode: TurnMode,
         invocation: &InvocationCompactionState,
         cause: CompactionCause,
     ) -> anyhow::Result<PreparationMeasure> {
-        let source = self.preparation_source(turn_mode, invocation)?;
-        let input = self.preparation_input(&source, turn_mode, invocation, String::new(), cause)?;
-        compaction::measure(&input)
+        let Some(policy) = self.compaction_policy else {
+            anyhow::bail!("automatic compaction requires a configured policy");
+        };
+        let fixed_tokens = self.fixed_tokens_for_turn(turn_mode);
+        let project_tool_outputs = self.tool_projection_available(turn_mode);
+        let projection = self.conversation.measurement_source(
+            invocation.anchors.current_user_raw,
+            invocation.anchors.invocation_start,
+            project_tool_outputs,
+            self.summary_lookup.as_ref(),
+        )?;
+        let surface = self.request_surface(turn_mode);
+        compaction::measure_projection(ProjectedMeasureInput {
+            items: projection.items.as_ref(),
+            prompt_prefix_len: projection.prompt_prefix_len,
+            fixed_tokens,
+            surface: &surface,
+            context_window: self.context_window(),
+            measured: self.last_measurement.as_ref(),
+            supports_images: self.config.model_config.supports_images,
+            image_policy: &self.image_policy,
+            cause,
+            policy,
+            metadata_tokens_from: |start| projection.metadata_tokens_from(start),
+        })
     }
 
     fn preparation_input<'a>(

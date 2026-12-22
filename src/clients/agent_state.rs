@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 use crate::types::Timestamp;
 
-use crate::clients::compaction::{ImageConsumption, InvocationPin, InvocationPinKind};
+use crate::clients::compaction::{
+    ImageConsumption, InvocationPin, InvocationPinKind, raw_source_metadata_tokens,
+    record_metadata_tokens,
+};
 use crate::clients::tool_output::{self, ToolOutputEntry, ToolOutputProjection};
 use crate::types::compaction::prompt_context_prefix_len;
 use crate::types::compaction::{
@@ -128,6 +131,24 @@ pub(super) struct PreparationSource {
     pub(super) current_user_input: Option<usize>,
     pub(super) invocation_pins: Vec<InvocationPin>,
     pub(super) image_consumption: Vec<ImageConsumption>,
+}
+
+/// The existing request projection used for one routine compaction check.
+///
+/// The items are borrowed when no checkpoint or tool-output projection forces
+/// an owned copy. Metadata tokens stay lazy so a valid provider measurement
+/// reads only the uncovered tail.
+#[derive(Debug)]
+pub(super) struct MeasurementSource<'a> {
+    pub(super) items: Cow<'a, [ConversationItem]>,
+    pub(super) prompt_prefix_len: usize,
+    state: &'a ConversationState,
+}
+
+impl MeasurementSource<'_> {
+    pub(super) fn metadata_tokens_from(&self, start: usize) -> u64 {
+        self.state.projected_metadata_tokens_from(start)
+    }
 }
 
 /// Raw conversation items with the two side tables indexed by the same position.
@@ -559,6 +580,77 @@ impl ConversationState {
     /// [`Self::preparation_source`] without cloning records.
     pub(super) fn request_source_refs(&self) -> Vec<SourceRef> {
         self.project_source_refs()
+    }
+
+    /// The existing request projection and lazy metadata accounting for one
+    /// routine compaction check.
+    pub(super) fn measurement_source<'a>(
+        &'a self,
+        current_user_raw: usize,
+        invocation_start: usize,
+        project_tool_outputs: bool,
+        summary_lookup: Option<&HistoricalSummaryLookup>,
+    ) -> anyhow::Result<MeasurementSource<'a>> {
+        self.ensure_current_user(current_user_raw, invocation_start)?;
+        Ok(MeasurementSource {
+            items: self.request_context(project_tool_outputs, summary_lookup),
+            prompt_prefix_len: prompt_context_prefix_len(self.records.items()),
+            state: self,
+        })
+    }
+
+    fn projected_source_ref(&self, index: usize) -> Option<SourceRef> {
+        let prompt_len = prompt_context_prefix_len(self.records.items());
+        if index < prompt_len {
+            return Some(SourceRef::Prompt);
+        }
+        let mut offset = index - prompt_len;
+        let raw_start = if let Some(checkpoint) = self.checkpoint.as_ref() {
+            if offset == 0 {
+                return Some(SourceRef::Summary);
+            }
+            offset -= 1;
+            let retained_len = checkpoint.retained_len();
+            if offset < retained_len {
+                return Some(SourceRef::Retained(offset));
+            }
+            offset -= retained_len;
+            checkpoint.boundary().max(prompt_len)
+        } else {
+            prompt_len
+        };
+        let raw_index = raw_start.checked_add(offset)?;
+        (raw_index < self.records.history_len()).then_some(SourceRef::Raw(raw_index))
+    }
+
+    fn projected_metadata_tokens_from(&self, start: usize) -> u64 {
+        let mut tokens = 0_u64;
+        let mut index = start;
+        while let Some(source_ref) = self.projected_source_ref(index) {
+            tokens = tokens.saturating_add(self.source_ref_metadata_tokens(source_ref));
+            index += 1;
+        }
+        tokens
+    }
+
+    fn source_ref_metadata_tokens(&self, source_ref: SourceRef) -> u64 {
+        match source_ref {
+            SourceRef::Prompt | SourceRef::Summary => 0,
+            SourceRef::Retained(index) => self
+                .checkpoint
+                .as_ref()
+                .and_then(|checkpoint| checkpoint.retained_records().get(index))
+                .map_or(0, record_metadata_tokens),
+            SourceRef::Raw(raw_index) => {
+                let Some(item) = self.records.items().get(raw_index) else {
+                    return 0;
+                };
+                let Some(provenance) = self.records.provenance().get(raw_index) else {
+                    return 0;
+                };
+                raw_source_metadata_tokens(item, provenance)
+            },
+        }
     }
 
     /// Build the exact source checkpoint preparation may summarize and retain.
