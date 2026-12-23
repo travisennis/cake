@@ -18,6 +18,7 @@
 
 mod activation;
 mod client;
+mod failure;
 mod lazy;
 
 use std::sync::Arc;
@@ -27,8 +28,10 @@ use tracing::warn;
 
 pub use activation::McpToolState;
 pub use client::{McpClient, ToolListChangeMode};
+pub use failure::{McpConnectionFailure, McpFailureReason, McpFailureStage};
 pub use lazy::LazyMcpRuntime;
 
+use crate::clients::mcp::failure::ConnectFailure;
 use crate::config::mcp::{McpExposure, McpServerConfig, registered_tool_name};
 
 /// Protocol version used for modern per-request metadata.
@@ -105,9 +108,11 @@ impl McpServer {
     ///
     /// # Errors
     ///
-    /// Returns the server's diagnostic when the list cannot be read.
+    /// Returns a bounded diagnostic when the list cannot be read.
     pub async fn reload_tools(&mut self) -> Result<bool, String> {
-        let tools = list_tools(&self.client, &self.name).await?;
+        let tools = list_tools(&self.client, &self.name)
+            .await
+            .map_err(|failure| failure.detail)?;
         let changed = tools != self.tools;
         self.tools = tools;
         Ok(changed)
@@ -133,14 +138,14 @@ impl McpServer {
 ///
 /// # Errors
 ///
-/// Returns a human-readable diagnostic when the process cannot start, the
+/// Returns typed, bounded diagnostics when the process cannot start, the
 /// handshake fails, or the tool list cannot be read. The caller skips a server
 /// that fails; it is not a fatal run error.
 pub async fn connect_server(
     config: &McpServerConfig,
     cwd: &std::path::Path,
-) -> Result<McpServer, String> {
-    let client = McpClient::start(config, cwd)?;
+) -> Result<McpServer, McpConnectionFailure> {
+    let client = McpClient::start(config, cwd).map_err(|failure| failure.into_failure(config))?;
     match client.handshake().await {
         Ok(protocol) => {
             if let Err(error) = client.subscribe_tools_list_changed() {
@@ -163,21 +168,21 @@ pub async fn connect_server(
                         server_info,
                     })
                 },
-                Err(error) => {
+                Err(failure) => {
                     client.shutdown().await;
-                    Err(error)
+                    Err(failure.into_failure(config))
                 },
             }
         },
-        Err(error) => {
+        Err(failure) => {
             client.shutdown().await;
-            Err(error)
+            Err(failure.into_failure(config))
         },
     }
 }
 
 /// Read every page of `tools/list`.
-async fn list_tools(client: &McpClient, server: &str) -> Result<Vec<McpTool>, String> {
+async fn list_tools(client: &McpClient, server: &str) -> Result<Vec<McpTool>, ConnectFailure> {
     let mut tools = Vec::new();
     let mut cursor: Option<String> = None;
     let mut seen = std::collections::HashSet::new();
@@ -186,23 +191,17 @@ async fn list_tools(client: &McpClient, server: &str) -> Result<Vec<McpTool>, St
         let params = cursor
             .as_ref()
             .map(|cursor| serde_json::json!({ "cursor": cursor }));
-        let result = client
-            .request("tools/list", params)
-            .await
-            .map_err(|error| format!("MCP server '{server}' tools/list failed: {error}"))?;
+        let result = client.list_tools_page(params).await?;
         let entries = result
             .get("tools")
             .and_then(Value::as_array)
-            .ok_or_else(|| {
-                format!("MCP server '{server}' returned a tools/list result without a tools array")
-            })?;
+            .ok_or_else(|| tool_list_failure_detail("response did not contain a tools array"))?;
         for entry in entries {
             match parse_tool(server, entry) {
                 Some(tool) if seen.insert(tool.registered_name.clone()) => tools.push(tool),
-                Some(tool) => warn!(
+                Some(_) => warn!(
                     target: "cake",
-                    "MCP server '{server}' advertised duplicate registered tool '{}'",
-                    tool.registered_name
+                    "MCP server '{server}' advertised a duplicate registered tool; ignoring it"
                 ),
                 None => {},
             }
@@ -217,9 +216,14 @@ async fn list_tools(client: &McpClient, server: &str) -> Result<Vec<McpTool>, St
         }
     }
 
-    Err(format!(
-        "MCP server '{server}' returned more than {MAX_TOOL_PAGES} pages of tools"
-    ))
+    Err(tool_list_failure_detail(format!(
+        "returned more than {MAX_TOOL_PAGES} pages of tools"
+    )))
+}
+
+/// Bounded `tools/list` failure for a non-transport response problem.
+fn tool_list_failure_detail(detail: impl Into<String>) -> ConnectFailure {
+    ConnectFailure::tool_list(McpFailureReason::ToolListFailed, detail)
 }
 
 /// Parse one `tools/list` entry.
@@ -249,9 +253,7 @@ fn parse_tool(server: &str, entry: &Value) -> Option<McpTool> {
         Some(_) => {
             warn!(
                 target: "cake",
-                "MCP server '{}' advertised tool '{}' with a non-object inputSchema; skipping it",
-                server,
-                name
+                "MCP server '{server}' advertised a tool with a non-object inputSchema; skipping it"
             );
             return None;
         },

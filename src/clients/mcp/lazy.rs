@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use futures::StreamExt;
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::clients::mcp::{McpServer, connect_server};
+use crate::clients::mcp::{McpConnectionFailure, McpServer, connect_server};
 use crate::concurrency::MAX_CONCURRENT_AGENT_OPERATIONS;
 use crate::config::mcp::{McpServerConfig, registered_server_prefix};
 
@@ -27,7 +27,7 @@ pub enum McpConnectionState {
     /// The server is connected and can be refreshed by a tool-list change.
     Connected(Arc<McpServer>),
     /// The first connection attempt failed; this is terminal for the run.
-    Failed(String),
+    Failed(McpConnectionFailure),
 }
 
 impl McpConnectionState {
@@ -93,12 +93,13 @@ impl McpConnection {
         self.set_state(McpConnectionState::Connecting);
         let next = match connect_server(config, cwd).await {
             Ok(server) => McpConnectionState::Connected(Arc::new(server)),
-            Err(error) => {
+            Err(failure) => {
                 eprintln!(
-                    "warning: skipping deferred MCP server '{}': {error}",
-                    config.name
+                    "warning: skipping deferred MCP server '{}': {}",
+                    failure.server(),
+                    failure.detail_with_hint()
                 );
-                McpConnectionState::Failed(error)
+                McpConnectionState::Failed(failure)
             },
         };
         self.set_state(next.clone());
@@ -124,8 +125,8 @@ struct LazyMcpServer {
 pub struct LazyConnectOutcome {
     /// Every connected lazy server, in configuration order.
     pub servers: Vec<McpServer>,
-    /// Names of the selected servers that could not start.
-    pub failed: Vec<String>,
+    /// Selected servers that could not start, with bounded failure data.
+    pub failed: Vec<McpConnectionFailure>,
 }
 
 impl LazyMcpRuntime {
@@ -248,20 +249,18 @@ impl LazyMcpRuntime {
             .collect();
         let results = futures::stream::iter(targets.into_iter().map(|(config, connection)| {
             let cwd = cwd.clone();
-            async move {
-                let state = connection.ensure(&config, &cwd).await;
-                let available = matches!(state, McpConnectionState::Connected(_));
-                (config.name, available)
-            }
+            async move { connection.ensure(&config, &cwd).await }
         }))
         .buffered(MAX_CONCURRENT_AGENT_OPERATIONS)
         .collect::<Vec<_>>()
         .await;
 
         let failed = results
-            .iter()
-            .filter(|(_, connected)| !*connected)
-            .map(|(name, _)| name.clone())
+            .into_iter()
+            .filter_map(|state| match state {
+                McpConnectionState::Failed(failure) => Some(failure),
+                _ => None,
+            })
             .collect();
         LazyConnectOutcome {
             servers: self.connected_servers(),

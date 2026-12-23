@@ -7,7 +7,7 @@ use crate::cli::{
     DiagnosticCheck, DiagnosticDocument, report_failure, settings_warnings,
 };
 use crate::clients::SandboxPolicy;
-use crate::clients::mcp::connect_server;
+use crate::clients::mcp::{McpFailureReason, McpFailureStage, connect_server};
 use crate::config::blob_store::{BlobDiagnostics, SessionBlobDiagnostics};
 use crate::config::mcp::discover_mcp_servers;
 use crate::config::model::ApiType;
@@ -688,6 +688,8 @@ struct McpServerReport {
     timeout_secs: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<String>,
     status: &'static str,
     protocol_version: Option<String>,
     server_info: Option<String>,
@@ -697,6 +699,10 @@ struct McpServerReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_updates: Option<String>,
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stage: Option<McpFailureStage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<McpFailureReason>,
     tools: Vec<McpToolReport>,
 }
 
@@ -781,10 +787,11 @@ fn mcp_checks(warnings: &[String], reports: &[McpServerReport]) -> Vec<Diagnosti
         .collect();
     checks.extend(reports.iter().filter_map(|report| {
         report.error.as_ref().map(|error| {
-            DiagnosticCheck::warning(
-                CHECK_MCP_SERVER,
-                format!("MCP server '{}' failed: {error}", report.definition.name),
-            )
+            let message = report
+                .hint
+                .as_ref()
+                .map_or_else(|| error.clone(), |hint| format!("{error}. Hint: {hint}"));
+            DiagnosticCheck::warning(CHECK_MCP_SERVER, message)
         })
     }));
     checks
@@ -829,11 +836,14 @@ async fn report_server(
         env: config.env.keys().cloned().collect(),
         timeout_secs: config.timeout_secs,
         description: config.description.clone(),
+        hint: None,
         status: "failed",
         protocol_version: None,
         server_info: None,
         tool_updates: None,
         error: None,
+        stage: None,
+        reason: None,
         tools: Vec::new(),
     };
     if report.definition.exposure == crate::config::mcp::McpExposure::Hidden {
@@ -858,7 +868,12 @@ async fn report_server(
                 .collect();
             server.shutdown().await;
         },
-        Err(error) => report.error = Some(error),
+        Err(failure) => {
+            report.error = Some(failure.to_string());
+            report.stage = Some(failure.stage);
+            report.reason = Some(failure.reason);
+            report.hint = failure.hint().map(str::to_string);
+        },
     }
     report
 }
@@ -906,14 +921,28 @@ fn format_mcp_server(report: &McpServerReport, output: &mut String) {
     if let Some(info) = &report.server_info {
         _ = writeln!(output, "  server: {info}");
     }
-    if let Some(error) = &report.error {
-        _ = writeln!(output, "  error: {error}");
-    }
+    format_mcp_failure(report, output);
     if !report.tools.is_empty() {
         _ = writeln!(output, "  tools ({}):", report.tools.len());
         for tool in &report.tools {
             _ = writeln!(output, "    - {} -> {}", tool.name, tool.registered_name);
         }
+    }
+}
+
+/// Append safe failure diagnostics for one server row.
+fn format_mcp_failure(report: &McpServerReport, output: &mut String) {
+    if let Some(error) = &report.error {
+        _ = writeln!(output, "  error: {error}");
+    }
+    if let Some(stage) = report.stage {
+        _ = writeln!(output, "  stage: {}", stage.as_str());
+    }
+    if let Some(reason) = report.reason {
+        _ = writeln!(output, "  reason: {}", reason.as_str());
+    }
+    if let Some(hint) = &report.hint {
+        _ = writeln!(output, "  hint: {hint}");
     }
 }
 

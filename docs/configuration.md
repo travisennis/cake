@@ -705,6 +705,7 @@ Cake is a Model Context Protocol client over stdio. Server definitions use the e
  "command": "/usr/bin/safaridriver",
  "args": ["--mcp"],
  "description": "Safari browser automation",
+ "hint": "Enable remote automation in Safari first.",
  "exposure": "deferred"
  }
  }
@@ -719,7 +720,7 @@ Cake reads these sources in increasing precedence:
 
 Later files replace earlier servers with the same name. Relative `--mcp-config` paths resolve from the invocation directory. A missing global or project file is ignored; a missing, unreadable, or malformed `--mcp-config` file is an input error and exits `3`. A malformed auto-discovered file, an unsupported transport, and an invalid server entry produce a warning and are skipped. `--no-project-config` also ignores an explicit `--mcp-config` path inside a checkout's `.cake/` tree.
 
-A server entry supports `command` (required), `args`, `env` (additional environment variables; values are never logged), `disabled`, `timeout_secs` (per request, default 60, clamped to 1--3600), `description` (one line shown in the model's MCP server summary), and `exposure`. `exposure` is one of:
+A server entry supports `command` (required), `args`, `env` (additional environment variables; values are never logged), `disabled`, `timeout_secs` (per request, default 60, clamped to 1--3600), `description` (one line shown in the model's MCP server summary), `hint` (optional display-only remediation guidance for a human), and `exposure`. `hint` must be single-line text of at most 200 characters without control characters; an invalid hint skips the entry with the same configuration warning as other invalid fields. Cake never sends a hint to the model, executes it, derives an authentication failure from it, or starts a login flow. `exposure` is one of:
 
 - `deferred` (default): the server is not started at invocation time. The prompt shows only the server name and description, with the tools marked as loading on demand; the first `ToolSearch` that can use the server connects it and builds the searchable catalog. The prompt names the server so the model knows a search is worthwhile.
 - `direct`: every discovered tool is registered eagerly and listed with the other tools, matching the original MCP behavior.
@@ -730,7 +731,7 @@ A server entry supports `command` (required), `args`, `env` (additional environm
 Manage the user-owned global file from the CLI:
 
 ```text
-cake mcp add safari-mcp -- /usr/bin/safaridriver --mcp
+cake mcp add safari-mcp --hint "Enable remote automation first." -- /usr/bin/safaridriver --mcp
 cake mcp add fixture --description "Fixture tools" --exposure direct \
  --env FAKE_MCP_ERA=modern --timeout-secs 30 -- python3 server.py
 cake mcp list
@@ -738,9 +739,15 @@ cake mcp get safari-mcp --json
 cake mcp remove safari-mcp
 ```
 
-`add` accepts `--description TEXT` and `--exposure direct|deferred|hidden` and replaces an entry with the same name. It and `remove` edit only `<config>/cake/mcp.json`, preserve every other top-level key and server entry, and write atomically with owner-only permissions. A malformed existing file is reported and left untouched. `list` and `get` resolve the same sources a run uses, including a trusted project file, but do not start a server; they report only enabled, valid definitions, so a disabled or malformed entry is skipped exactly as a run skips it. Their output includes `description` and `exposure`. `--json` emits the diagnostic document. Output never includes environment variable values, only their names. `--url` is accepted for parity with other clients but rejected, because Cake implements only stdio transports. `cake debug mcp` connects and lists tools and reports both fields.
+`add` accepts `--description TEXT`, `--hint TEXT`, and `--exposure direct|deferred|hidden` and replaces an entry with the same name. It and `remove` edit only `<config>/cake/mcp.json`, preserve every other top-level key and server entry, and write atomically with owner-only permissions. A malformed existing file is reported and left untouched. `list` and `get` resolve the same sources a run uses, including a trusted project file, but do not start a server; they report only enabled, valid definitions, so a disabled or malformed entry is skipped exactly as a run skips it. Their output includes `description`, `hint`, and `exposure`. `--json` emits the diagnostic document. Output never includes environment variable values, only their names. `--url` is accepted for parity with other clients but rejected, because Cake implements only stdio transports. `cake debug mcp` connects and lists tools and reports these fields plus failure diagnostics.
 
-Project `.cake/mcp.json` is authority-bearing because it names an executable; it is discovered only after the project trust record matches and is skipped by `--no-project-config`. MCP servers run as trusted executables outside the Bash sandbox with Cake's ambient environment. Under `read-only`, none are started. A server that fails to start or handshake is skipped with a warning; `cake debug mcp` shows the diagnostic and the tools of the servers that did start. A deferred server's failure is reported when the first search tries to connect it, not at startup, so one broken deferred server does not delay or fail the run; a failed deferred connection is not retried for the rest of the run.
+Project `.cake/mcp.json` is authority-bearing because it names an executable; it is discovered only after the project trust record matches and is skipped by `--no-project-config`, which also applies to its `hint`. MCP servers run as trusted executables outside the Bash sandbox with Cake's ambient environment. Under `read-only`, none are started.
+
+A server that fails to spawn, handshake, or list tools is skipped without stopping the run or affecting other tools. Cake classifies the observed failure with a `stage` (`spawn`, `initialize`, `protocol`, or `tool_list`) and a bounded `reason` code (`missing_executable`, `spawn_failed`, `initialize_timeout`, `initialize_failed`, `protocol_unsupported`, `protocol_failed`, or `tool_list_failed`). One-shot runs and deferred connection attempts print a human warning on stderr with that reason and the configured `hint`, when present; `cake debug mcp` shows the same diagnostics in text and as `stage`, `reason`, `error`, and `hint` fields in `--json`. Cake never infers an authentication failure from a timeout or hint and never runs, forwards, or treats the hint as a command; repair the server or its credentials outside Cake. The model sees only the server name and stable reason code from `ToolSearch`, never the hint or child output.
+
+Servers that prompt on stdin or open a browser during initialization will hang or time out: Cake reserves stdio for JSON-RPC framing and never answers interactive prompts. Authenticate and prepare such a server in a terminal before starting Cake, and configure any noninteractive mode the server provides (for example an environment token or a no-browser option). Server stderr is drained in bounded chunks and its content is never logged, shown in diagnostics or serve frames, stored in sessions, or included in model context, because child stderr can contain credentials.
+
+A deferred server's failure is reported when the first search tries to connect it, not at startup, so one broken deferred server does not delay or fail the run. The failure stays settled for the rest of the run: repeated and concurrent `ToolSearch` calls reuse it and report the same stable reason without launching the server again. A fresh invocation tries again, so it recovers after external repair.
 
 Discovered tools are registered as `mcp__<server>__<tool>`; characters a provider function name rejects become `_`, and a name beyond the 64-character provider limit is truncated with a stable hash suffix. A `deferred` server contributes a compact `## MCP servers` prompt section instead of tool definitions. The first `ToolSearch` that can use a deferred server connects it and lists its tools; the search then ranks each catalog entry's registered name, description, and argument-schema text, returns up to five matches by default, and activates the selected definitions for the next model turn. A search with the optional `server` argument connects only that server; a search without it may connect every deferred server so no tool is missed. Each successful activation batch is appended to the session as an `mcp_tools_activated` record, so `--resume` and `--fork` restore the still-present, allowlisted tools before the first request; restoring an active tool from a deferred server connects
 that server first. A name removed from the server, hidden, or excluded by the allowlist is ignored. A later search reports already-active tools as active instead of claiming they were just loaded.
@@ -755,7 +762,7 @@ cake debug mcp --json # diagnostic document
 cake debug mcp --mcp-config./mcp.json
 ```
 
-`cake debug mcp` reports a `hidden` server without connecting, and reports `description` and `exposure` for every entry. `cake debug tools` lists the configured MCP sources and their exposure without connecting either; see [Tool inventory](#tool-inventory).
+`cake debug mcp` reports a `hidden` server without connecting, reports `description` and `exposure` for every entry, and reports failure `error`, `stage`, `reason`, and configured `hint` for servers that cannot connect. `cake debug tools` lists the configured MCP sources and their exposure without connecting either; see [Tool inventory](#tool-inventory).
 
 Safari 27 exposes its developer automation this way. Enable Develop settings and "Allow remote automation and external agents", add the `safari-mcp` entry above, and run `cake debug mcp` to confirm the connection.
 

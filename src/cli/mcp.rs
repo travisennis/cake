@@ -101,6 +101,9 @@ struct AddArgs {
     /// One-line description shown in the MCP server summary
     #[arg(long, value_name = "TEXT")]
     description: Option<String>,
+    /// Display-only remediation hint shown when the server fails to connect
+    #[arg(long, value_name = "TEXT")]
+    hint: Option<String>,
     /// Tool exposure: direct, deferred, or hidden
     #[arg(long, value_enum, default_value_t = ExposureArg::Deferred)]
     exposure: ExposureArg,
@@ -187,6 +190,7 @@ fn add_command(args: &AddArgs) -> anyhow::Result<()> {
         env: args.env.iter().cloned().collect::<BTreeMap<_, _>>(),
         timeout_secs: args.timeout_secs.unwrap_or(DEFAULT_MCP_TIMEOUT_SECS),
         description: args.description.clone(),
+        hint: args.hint.clone(),
         exposure: args.exposure.into(),
     };
     let path = global_path();
@@ -327,6 +331,8 @@ struct McpEntry {
     timeout_secs: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<String>,
 }
 
 impl From<&McpServerConfig> for McpEntry {
@@ -336,6 +342,7 @@ impl From<&McpServerConfig> for McpEntry {
             env: config.env.keys().cloned().collect(),
             timeout_secs: config.timeout_secs,
             description: config.description.clone(),
+            hint: config.hint.clone(),
         }
     }
 }
@@ -354,6 +361,9 @@ fn format_entry(entry: &McpEntry, output: &mut String) {
     }
     if let Some(description) = &entry.description {
         _ = writeln!(output, "  description: {description}");
+    }
+    if let Some(hint) = &entry.hint {
+        _ = writeln!(output, "  hint: {hint}");
     }
     _ = writeln!(output, "  exposure: {}", entry.definition.exposure.as_str());
     _ = writeln!(output, "  timeout: {}s", entry.timeout_secs);

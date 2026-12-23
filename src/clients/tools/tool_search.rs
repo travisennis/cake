@@ -4,14 +4,14 @@
 //! names and descriptions to the model, and records the selected registered
 //! names for the agent to add to its registry before the next turn.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::clients::mcp::{LazyMcpRuntime, McpToolState};
+use crate::clients::mcp::{LazyMcpRuntime, McpConnectionFailure, McpToolState};
 use crate::clients::tools::search_rank::{CaseFold, rank, tokens_of};
 use crate::clients::tools::{Tool, ToolEntry, ToolError, ToolResult, repair_json_args};
 use crate::text::bounded_description;
@@ -83,7 +83,7 @@ impl ToolSearchCatalog {
     async fn entries_for_search(
         &self,
         server: Option<&str>,
-    ) -> (Vec<ToolSearchEntry>, Vec<String>) {
+    ) -> (Vec<ToolSearchEntry>, Vec<McpConnectionFailure>) {
         let mut entries = self.entries.clone();
         let mut seen: HashSet<String> = entries
             .iter()
@@ -290,7 +290,7 @@ fn active_names(active_matches: &[&ToolSearchEntry]) -> String {
     names
 }
 
-fn no_match_message(servers: &[String], failed: &[String], query: &str) -> String {
+fn no_match_message(servers: &[String], failed: &[McpConnectionFailure], query: &str) -> String {
     if servers.is_empty() {
         return format!("No MCP tools matched '{query}'. No deferred MCP tools are available.");
     }
@@ -302,18 +302,19 @@ fn no_match_message(servers: &[String], failed: &[String], query: &str) -> Strin
     output
 }
 
-fn append_failures(output: &mut String, failed: &[String]) {
+fn append_failures(output: &mut String, failed: &[McpConnectionFailure]) {
     if failed.is_empty() {
         return;
     }
-    let mut failed = failed.to_vec();
-    failed.sort_unstable();
-    failed.dedup();
-    _ = write!(
-        output,
-        "\nDeferred MCP servers unavailable: {}.",
-        failed.join(", ")
-    );
+    let listed = failed
+        .iter()
+        .map(|failure| (failure.server().to_string(), failure.reason_code()))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|(server, reason)| format!("{server} ({reason})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    _ = write!(output, "\nDeferred MCP servers unavailable: {listed}.");
 }
 
 fn search<'a>(

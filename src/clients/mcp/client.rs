@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -17,12 +17,16 @@ use tracing::{debug, warn};
 use crate::config::mcp::McpServerConfig;
 use crate::supervisor::SupervisedChild;
 
+use crate::clients::mcp::failure::{ConnectFailure, McpFailureReason};
 use crate::clients::mcp::{LEGACY_PROTOCOL_VERSION, MODERN_PROTOCOL_VERSION};
 
 /// Bound on the `server/discover` probe. A legacy server commonly answers with
 /// a method-not-found error immediately; one that ignores the probe falls back
 /// after this wait.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Byte chunk drained from a server's stderr. Content is never retained.
+const STDERR_CHUNK_BYTES: usize = 8 * 1024;
 
 /// Bound on the legacy `initialize` request.
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -96,6 +100,65 @@ impl std::fmt::Display for RequestError {
             Self::Protocol(message) => formatter.write_str(message),
         }
     }
+}
+
+impl RequestError {
+    const fn label(&self) -> &'static str {
+        match self {
+            Self::Rpc(_) => "JSON-RPC error",
+            Self::Closed(_) => "connection closed",
+            Self::Timeout { .. } => "timeout",
+            Self::Protocol(_) => "protocol error",
+        }
+    }
+}
+
+fn spawn_failure(error: &std::io::Error) -> ConnectFailure {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => ConnectFailure::spawn(
+            McpFailureReason::MissingExecutable,
+            "configured executable was not found",
+        ),
+        std::io::ErrorKind::PermissionDenied => ConnectFailure::spawn(
+            McpFailureReason::SpawnFailed,
+            "configured executable could not be started: permission denied",
+        ),
+        _ => ConnectFailure::spawn(
+            McpFailureReason::SpawnFailed,
+            "configured executable could not be started",
+        ),
+    }
+}
+
+fn initialize_failure(error: &RequestError) -> ConnectFailure {
+    match error {
+        RequestError::Timeout { seconds, .. } => ConnectFailure::initialize(
+            McpFailureReason::InitializeTimeout,
+            format!("timed out after {seconds}s"),
+        ),
+        RequestError::Rpc(_) => ConnectFailure::initialize(
+            McpFailureReason::InitializeFailed,
+            "server returned a JSON-RPC error",
+        ),
+        RequestError::Closed(_) => ConnectFailure::initialize(
+            McpFailureReason::InitializeFailed,
+            "server closed the connection",
+        ),
+        RequestError::Protocol(_) => ConnectFailure::protocol(
+            McpFailureReason::ProtocolFailed,
+            "server returned a malformed response",
+        ),
+    }
+}
+
+fn tool_list_failure(error: &RequestError) -> ConnectFailure {
+    let detail = match error {
+        RequestError::Timeout { seconds, .. } => format!("timed out after {seconds}s"),
+        RequestError::Rpc(_) => "server returned a JSON-RPC error".to_string(),
+        RequestError::Closed(_) => "server closed the connection".to_string(),
+        RequestError::Protocol(_) => "server returned a malformed response".to_string(),
+    };
+    ConnectFailure::tool_list(McpFailureReason::ToolListFailed, detail)
 }
 
 /// Shared request/response state for one server.
@@ -259,9 +322,9 @@ impl McpClient {
     ///
     /// # Errors
     ///
-    /// Returns a diagnostic when the process cannot start or its pipes cannot
-    /// be captured.
-    pub(super) fn start(config: &McpServerConfig, cwd: &Path) -> Result<Self, String> {
+    /// Returns a typed diagnostic when the process cannot start or its pipes
+    /// cannot be captured.
+    pub(super) fn start(config: &McpServerConfig, cwd: &Path) -> Result<Self, ConnectFailure> {
         let mut command = Command::new(&config.command);
         command
             .args(&config.args)
@@ -273,21 +336,25 @@ impl McpClient {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
 
-        let mut child = SupervisedChild::spawn(command).map_err(|error| {
-            format!(
-                "MCP server '{}' failed to start '{}': {error}",
-                config.name, config.command
+        let mut child = SupervisedChild::spawn(command).map_err(|error| spawn_failure(&error))?;
+        let stdin = child.take_stdin().ok_or_else(|| {
+            ConnectFailure::spawn(
+                McpFailureReason::SpawnFailed,
+                "process did not provide stdin",
             )
         })?;
-        let stdin = child
-            .take_stdin()
-            .ok_or_else(|| format!("MCP server '{}' did not provide stdin", config.name))?;
-        let stdout = child
-            .take_stdout()
-            .ok_or_else(|| format!("MCP server '{}' did not provide stdout", config.name))?;
-        let stderr = child
-            .take_stderr()
-            .ok_or_else(|| format!("MCP server '{}' did not provide stderr", config.name))?;
+        let stdout = child.take_stdout().ok_or_else(|| {
+            ConnectFailure::spawn(
+                McpFailureReason::SpawnFailed,
+                "process did not provide stdout",
+            )
+        })?;
+        let stderr = child.take_stderr().ok_or_else(|| {
+            ConnectFailure::spawn(
+                McpFailureReason::SpawnFailed,
+                "process did not provide stderr",
+            )
+        })?;
 
         let (writer, receiver) = mpsc::unbounded_channel();
         let transport = Arc::new(Transport {
@@ -321,9 +388,9 @@ impl McpClient {
     ///
     /// # Errors
     ///
-    /// Returns a diagnostic when the server answers the probe or handshake
-    /// with an unusable result.
-    pub(super) async fn handshake(&self) -> Result<Protocol, String> {
+    /// Returns a typed diagnostic when the server answers the probe or
+    /// handshake with an unusable result.
+    pub(super) async fn handshake(&self) -> Result<Protocol, ConnectFailure> {
         match self.probe().await {
             Probe::Modern { protocol, info } => {
                 self.set_protocol(protocol.clone());
@@ -335,7 +402,7 @@ impl McpClient {
                 self.set_protocol(protocol.clone());
                 Ok(protocol)
             },
-            Probe::Failed(error) => Err(error),
+            Probe::Failed(failure) => Err(failure),
         }
     }
 
@@ -345,11 +412,30 @@ impl McpClient {
         method: &str,
         params: Option<Value>,
     ) -> Result<Value, String> {
+        self.request_typed(method, params)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Request one `tools/list` page with bounded failure classification.
+    pub(super) async fn list_tools_page(
+        &self,
+        params: Option<Value>,
+    ) -> Result<Value, ConnectFailure> {
+        self.request_typed("tools/list", params)
+            .await
+            .map_err(|error| tool_list_failure(&error))
+    }
+
+    async fn request_typed(
+        &self,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Value, RequestError> {
         let params = self.with_meta(params);
         self.transport
             .request(method, params, self.transport.timeout)
             .await
-            .map_err(|error| error.to_string())
     }
 
     /// Open the modern tool-list-change subscription.
@@ -457,7 +543,7 @@ impl McpClient {
     }
 
     /// Run the legacy `initialize` and `notifications/initialized` exchange.
-    async fn legacy_handshake(&self) -> Result<Protocol, String> {
+    async fn legacy_handshake(&self) -> Result<Protocol, ConnectFailure> {
         let params = json!({
             "protocolVersion": LEGACY_PROTOCOL_VERSION,
             "capabilities": {},
@@ -467,19 +553,26 @@ impl McpClient {
             .transport
             .request("initialize", Some(params), INITIALIZE_TIMEOUT)
             .await
-            .map_err(|error| format!("MCP server '{}' initialize failed: {error}", self.server))?;
-        let version = result
-            .get("protocolVersion")
-            .and_then(Value::as_str)
-            .unwrap_or(LEGACY_PROTOCOL_VERSION)
-            .to_string();
-        if version.as_str() >= MODERN_PROTOCOL_VERSION {
-            return Err(format!(
-                "MCP server '{}' negotiated modern protocol {version} through initialize; \
-                 this cake build supports it only through server/discover",
-                self.server
+            .map_err(|error| initialize_failure(&error))?;
+        let Some(object) = result.as_object() else {
+            return Err(ConnectFailure::protocol(
+                McpFailureReason::ProtocolFailed,
+                "initialize response is not an object",
+            ));
+        };
+        let Some(version) = object.get("protocolVersion").and_then(Value::as_str) else {
+            return Err(ConnectFailure::protocol(
+                McpFailureReason::ProtocolFailed,
+                "initialize response is missing a string protocolVersion",
+            ));
+        };
+        if version >= MODERN_PROTOCOL_VERSION {
+            return Err(ConnectFailure::protocol(
+                McpFailureReason::ProtocolUnsupported,
+                "server negotiated a modern protocol through initialize",
             ));
         }
+        let version = version.to_string();
         self.transport.notify("notifications/initialized", None);
         self.store_server_info(server_info_from(&result));
         Ok(Protocol {
@@ -552,12 +645,28 @@ enum Probe {
         info: Option<String>,
     },
     Legacy,
-    Failed(String),
+    Failed(ConnectFailure),
 }
 
 /// Interpret a successful `server/discover` result.
 fn probe_result(result: &Value) -> Probe {
-    match choose_protocol(result.get("supportedVersions").and_then(Value::as_array)) {
+    let Some(object) = result.as_object() else {
+        return Probe::Failed(ConnectFailure::protocol(
+            McpFailureReason::ProtocolFailed,
+            "server/discover response is not an object",
+        ));
+    };
+    let versions = match object.get("supportedVersions") {
+        None => None,
+        Some(Value::Array(values)) => Some(values.as_slice()),
+        Some(_) => {
+            return Probe::Failed(ConnectFailure::protocol(
+                McpFailureReason::ProtocolFailed,
+                "server/discover response has a malformed supportedVersions field",
+            ));
+        },
+    };
+    match choose_protocol(versions) {
         Ok(Some(version)) => Probe::Modern {
             protocol: Protocol {
                 version,
@@ -566,7 +675,7 @@ fn probe_result(result: &Value) -> Probe {
             info: server_info_from_discover(result),
         },
         Ok(None) => Probe::Legacy,
-        Err(error) => Probe::Failed(error),
+        Err(failure) => Probe::Failed(failure),
     }
 }
 
@@ -575,14 +684,13 @@ fn probe_unsupported(data: Option<&Value>) -> Probe {
     let versions = data
         .and_then(|data| data.get("supported"))
         .and_then(Value::as_array);
-    if versions.is_none_or(Vec::is_empty) {
-        return Probe::Failed(
-            "MCP server rejected the requested protocol version without listing supported \
-             versions"
-                .to_string(),
-        );
-    }
-    match choose_protocol(versions) {
+    let Some(versions) = versions.filter(|versions| !versions.is_empty()) else {
+        return Probe::Failed(ConnectFailure::protocol(
+            McpFailureReason::ProtocolUnsupported,
+            "server rejected the requested protocol version without listing supported versions",
+        ));
+    };
+    match choose_protocol(Some(versions.as_slice())) {
         Ok(Some(version)) => Probe::Modern {
             protocol: Protocol {
                 version,
@@ -591,7 +699,7 @@ fn probe_unsupported(data: Option<&Value>) -> Probe {
             info: None,
         },
         Ok(None) => Probe::Legacy,
-        Err(error) => Probe::Failed(error),
+        Err(failure) => Probe::Failed(failure),
     }
 }
 
@@ -601,33 +709,43 @@ fn probe_unsupported(data: Option<&Value>) -> Probe {
 /// server advertises only a legacy version, so the caller falls back to the
 /// initialize handshake. An empty or absent list after a successful discovery
 /// means the server accepted the modern probe version.
-pub(super) fn choose_protocol(versions: Option<&Vec<Value>>) -> Result<Option<String>, String> {
+pub(super) fn choose_protocol(
+    versions: Option<&[Value]>,
+) -> Result<Option<String>, ConnectFailure> {
     let Some(values) = versions else {
         return Ok(Some(MODERN_PROTOCOL_VERSION.to_string()));
     };
-    let versions: Vec<&str> = values.iter().filter_map(Value::as_str).collect();
-    if versions.is_empty() {
+    let mut advertised = Vec::with_capacity(values.len());
+    for value in values {
+        let Some(version) = value.as_str() else {
+            return Err(ConnectFailure::protocol(
+                McpFailureReason::ProtocolFailed,
+                "server advertised a malformed protocol version",
+            ));
+        };
+        advertised.push(version);
+    }
+    if advertised.is_empty() {
         return Ok(Some(MODERN_PROTOCOL_VERSION.to_string()));
     }
-    if versions.contains(&MODERN_PROTOCOL_VERSION) {
+    if advertised.contains(&MODERN_PROTOCOL_VERSION) {
         return Ok(Some(MODERN_PROTOCOL_VERSION.to_string()));
     }
-    if versions.contains(&LEGACY_PROTOCOL_VERSION) {
+    if advertised.contains(&LEGACY_PROTOCOL_VERSION) {
         return Ok(None);
     }
-    let newest = versions.iter().max().copied().unwrap_or_default();
-    if newest > MODERN_PROTOCOL_VERSION {
-        Err(format!(
-            "MCP server requires protocol {newest}, which this cake build does not support; \
-             upgrade cake"
-        ))
+    let detail = if advertised
+        .iter()
+        .any(|version| *version > MODERN_PROTOCOL_VERSION)
+    {
+        "server requires a newer MCP protocol version"
     } else {
-        Err(format!(
-            "MCP server and cake have no mutually supported protocol version; server supports \
-             {}",
-            versions.join(", ")
-        ))
-    }
+        "server and cake have no mutually supported MCP protocol version"
+    };
+    Err(ConnectFailure::protocol(
+        McpFailureReason::ProtocolUnsupported,
+        detail,
+    ))
 }
 
 fn modern_meta(version: &str) -> Value {
@@ -700,14 +818,21 @@ async fn reader_loop(transport: Arc<Transport>, stdout: tokio::process::ChildStd
     transport.close_pending().await;
 }
 
-/// Log a server's stderr without letting one line grow without bound.
-async fn stderr_loop(server: String, stderr: tokio::process::ChildStderr) {
-    let mut lines = BufReader::new(stderr).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        if !line.trim().is_empty() {
-            let bounded: String = line.chars().take(1_024).collect();
-            warn!(target: "cake", "MCP server '{server}' stderr: {bounded}");
+/// Drain a server's stderr without retaining or logging its content.
+async fn stderr_loop(server: String, mut stderr: tokio::process::ChildStderr) {
+    let mut buffer = [0_u8; STDERR_CHUNK_BYTES];
+    let mut total: u64 = 0;
+    loop {
+        match stderr.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => total = total.saturating_add(read as u64),
         }
+    }
+    if total > 0 {
+        debug!(
+            target: "cake",
+            "MCP server '{server}' wrote {total} bytes to stderr; content omitted"
+        );
     }
 }
 
@@ -791,14 +916,13 @@ fn handle_notification(transport: &Arc<Transport>, message: &Value) {
                 if accepted { "acknowledged" } else { "did not accept" }
             );
         },
-        Some(method) => {
+        _ => {
             debug!(
                 target: "cake",
-                "MCP server '{}' sent notification {method}",
+                "MCP server '{}' sent an unrecognized notification",
                 transport.server
             );
         },
-        None => {},
     }
 }
 
@@ -856,8 +980,9 @@ async fn handle_response(transport: &Arc<Transport>, message: &Value) {
             ),
             Err(error) => warn!(
                 target: "cake",
-                "MCP server '{}' subscription {id} failed: {error}",
-                transport.server
+                "MCP server '{}' subscription {id} failed: {}",
+                transport.server,
+                error.label()
             ),
         }
         return;

@@ -53,6 +53,9 @@ pub const DEFAULT_MCP_TIMEOUT_SECS: u64 = 60;
 /// Maximum timeout accepted from configuration.
 pub const MAX_MCP_TIMEOUT_SECS: u64 = 3_600;
 
+/// Maximum length of a display-only remediation hint.
+const MAX_MCP_HINT_CHARS: usize = 200;
+
 /// How a configured server's tools are exposed to the model.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -117,6 +120,8 @@ pub struct McpServerConfig {
     pub timeout_secs: u64,
     /// Optional one-line description shown in the MCP server summary.
     pub description: Option<String>,
+    /// Optional display-only remediation hint shown on a human failure.
+    pub hint: Option<String>,
     /// How this server's tools reach the model.
     pub exposure: McpExposure,
     /// File the definition came from, for diagnostics.
@@ -188,6 +193,8 @@ struct RawMcpServer {
     timeout_secs: Option<u64>,
     #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
+    hint: Option<String>,
     /// Parsed after shape validation so one bad entry does not skip the file.
     #[serde(default)]
     exposure: Option<String>,
@@ -423,6 +430,30 @@ fn resolve_server(
     }
     let exposure = parse_exposure(name, raw.exposure.as_deref(), source, warnings)?;
     let description = parse_description(name, raw.description.as_deref(), source, warnings).ok()?;
+    let hint = parse_hint(name, raw.hint.as_deref(), source, warnings).ok()?;
+    validate_transport(name, &raw, source, warnings)?;
+    let (command, args) = parse_command(name, raw.command.as_deref(), raw.args, source, warnings)?;
+    let env = parse_env(name, raw.env, source, warnings)?;
+    Some(build_server(
+        name,
+        &command,
+        args,
+        env,
+        description,
+        hint,
+        exposure,
+        raw.timeout_secs,
+        source,
+    ))
+}
+
+/// Reject unsupported remote HTTP transports with a specific warning.
+fn validate_transport(
+    name: &str,
+    raw: &RawMcpServer,
+    source: &Path,
+    warnings: &mut Vec<String>,
+) -> Option<()> {
     if raw.url.is_some() {
         warnings.push(format!(
             "ignoring MCP server '{name}' in {}: remote HTTP servers are not supported; \
@@ -441,18 +472,7 @@ fn resolve_server(
         ));
         return None;
     }
-    let (command, args) = parse_command(name, raw.command.as_deref(), raw.args, source, warnings)?;
-    let env = parse_env(name, raw.env, source, warnings)?;
-    Some(build_server(
-        name,
-        &command,
-        args,
-        env,
-        description,
-        exposure,
-        raw.timeout_secs,
-        source,
-    ))
+    Some(())
 }
 
 /// Parse the optional exposure label.
@@ -552,6 +572,33 @@ fn parse_env(
     Some(env)
 }
 
+/// Validate the optional display-only remediation hint.
+fn parse_hint(
+    name: &str,
+    value: Option<&str>,
+    source: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<Option<String>, ()> {
+    let Some(hint) = value.map(str::trim).filter(|hint| !hint.is_empty()) else {
+        return Ok(None);
+    };
+    if !valid_hint(hint) {
+        warnings.push(format!(
+            "ignoring MCP server '{name}' in {}: hint must be at most {MAX_MCP_HINT_CHARS} \
+             characters of single-line text without control characters",
+            source.display()
+        ));
+        return Err(());
+    }
+    Ok(Some(hint.to_string()))
+}
+
+/// Whether a hint obeys the single-line character bound.
+fn valid_hint(hint: &str) -> bool {
+    let hint = hint.trim();
+    hint.chars().count() <= MAX_MCP_HINT_CHARS && !hint.chars().any(char::is_control)
+}
+
 /// Apply timeout defaults and clamping.
 #[expect(
     clippy::too_many_arguments,
@@ -563,6 +610,7 @@ fn build_server(
     args: Vec<String>,
     env: BTreeMap<String, String>,
     description: Option<String>,
+    hint: Option<String>,
     exposure: McpExposure,
     timeout_secs: Option<u64>,
     source: &Path,
@@ -576,6 +624,7 @@ fn build_server(
             .unwrap_or(DEFAULT_MCP_TIMEOUT_SECS)
             .clamp(1, MAX_MCP_TIMEOUT_SECS),
         description,
+        hint,
         exposure,
         source: source.to_path_buf(),
     }
@@ -677,6 +726,8 @@ pub struct McpServerDraft {
     pub timeout_secs: u64,
     /// Optional one-line description shown in the MCP server summary.
     pub description: Option<String>,
+    /// Optional display-only remediation hint shown on a human failure.
+    pub hint: Option<String>,
     /// How the server's tools reach the model.
     pub exposure: McpExposure,
 }
@@ -703,6 +754,15 @@ pub enum McpManageError {
     #[error("invalid MCP description for '{name}': description may not contain a NUL byte")]
     InvalidDescription {
         /// The server the description belongs to.
+        name: String,
+    },
+    /// The hint is too long or contains control characters.
+    #[error(
+        "invalid MCP hint for '{name}': hint must be at most {MAX_MCP_HINT_CHARS} characters \
+         of single-line text without control characters"
+    )]
+    InvalidHint {
+        /// The server the hint belongs to.
         name: String,
     },
     /// An environment variable name is not a portable name.
@@ -771,6 +831,7 @@ impl McpManageError {
             Self::InvalidName { .. }
             | Self::InvalidCommand { .. }
             | Self::InvalidDescription { .. }
+            | Self::InvalidHint { .. }
             | Self::InvalidEnv { .. }
             | Self::InvalidTimeout { .. }
             | Self::UnsupportedUrl { .. }
@@ -838,6 +899,11 @@ fn validate_draft(draft: &McpServerDraft) -> Result<(), McpManageError> {
         .is_some_and(|description| description.contains('\0'))
     {
         return Err(McpManageError::InvalidDescription {
+            name: draft.name.clone(),
+        });
+    }
+    if draft.hint.as_deref().is_some_and(|hint| !valid_hint(hint)) {
+        return Err(McpManageError::InvalidHint {
             name: draft.name.clone(),
         });
     }
@@ -940,6 +1006,17 @@ fn server_entry(draft: &McpServerDraft) -> serde_json::Value {
         entry.insert(
             "description".to_string(),
             serde_json::Value::String(description.to_string()),
+        );
+    }
+    if let Some(hint) = draft
+        .hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|hint| !hint.is_empty())
+    {
+        entry.insert(
+            "hint".to_string(),
+            serde_json::Value::String(hint.to_string()),
         );
     }
     if draft.exposure != McpExposure::default() {

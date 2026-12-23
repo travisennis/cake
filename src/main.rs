@@ -382,8 +382,15 @@ struct RunResources {
     tool_context: Arc<ToolContext>,
     toolbox_tools: Vec<crate::config::toolbox::ToolboxTool>,
     mcp_servers: Vec<crate::clients::mcp::McpServer>,
+    mcp_failed: Vec<crate::clients::mcp::McpConnectionFailure>,
     mcp_runtime: Option<Arc<LazyMcpRuntime>>,
     tools_enabled: Option<Vec<String>>,
+}
+
+struct McpStartup {
+    servers: Vec<crate::clients::mcp::McpServer>,
+    lazy: Vec<crate::config::mcp::McpServerConfig>,
+    failed: Vec<crate::clients::mcp::McpConnectionFailure>,
 }
 
 impl CodingAssistant {
@@ -1136,6 +1143,7 @@ impl CodingAssistant {
             tool_context: Arc::new(tool_context),
             toolbox_tools: Vec::new(),
             mcp_servers: Vec::new(),
+            mcp_failed: Vec::new(),
             mcp_runtime: None,
             tools_enabled,
         })
@@ -1164,13 +1172,25 @@ impl CodingAssistant {
             &prepared.force_eager_mcp_servers,
         );
         let (toolbox_tools, mcp_result) = tokio::join!(toolbox, mcp);
-        let (mcp_servers, lazy_configs) = mcp_result?;
+        let McpStartup {
+            servers,
+            lazy,
+            failed,
+        } = mcp_result?;
         resources.toolbox_tools = toolbox_tools;
-        resources.mcp_servers = mcp_servers;
-        if !lazy_configs.is_empty() {
+        resources.mcp_servers = servers;
+        resources.mcp_failed = failed;
+        for failure in &resources.mcp_failed {
+            eprintln!(
+                "warning: skipping MCP server '{}': {}",
+                failure.server(),
+                failure.detail_with_hint()
+            );
+        }
+        if !lazy.is_empty() {
             resources.mcp_runtime = Some(Arc::new(LazyMcpRuntime::new(
                 prepared.current_dir.clone(),
-                lazy_configs,
+                lazy,
                 resources.tools_enabled.as_deref(),
             )));
         }
@@ -1190,10 +1210,7 @@ impl CodingAssistant {
         project_mcp_bytes: Option<&[u8]>,
         enabled_tools: Option<&[String]>,
         force_eager: &HashSet<String>,
-    ) -> anyhow::Result<(
-        Vec<crate::clients::mcp::McpServer>,
-        Vec<crate::config::mcp::McpServerConfig>,
-    )> {
+    ) -> anyhow::Result<McpStartup> {
         let discovery = crate::config::mcp::discover_mcp_servers(
             mcp_config_paths,
             current_dir,
@@ -1217,25 +1234,26 @@ impl CodingAssistant {
             force_eager,
         );
         let mut servers = Vec::new();
-        let connections = futures::stream::iter(eager.iter())
-            .map(|config| async move {
-                (
-                    config,
-                    crate::clients::mcp::connect_server(config, current_dir).await,
-                )
-            })
-            .buffered(MAX_CONCURRENT_AGENT_OPERATIONS)
-            .collect::<Vec<_>>()
-            .await;
-        for (config, result) in connections {
+        let mut failed = Vec::new();
+        let connections =
+            futures::stream::iter(eager.iter())
+                .map(|config| async move {
+                    crate::clients::mcp::connect_server(config, current_dir).await
+                })
+                .buffered(MAX_CONCURRENT_AGENT_OPERATIONS)
+                .collect::<Vec<_>>()
+                .await;
+        for result in connections {
             match result {
                 Ok(server) => servers.push(server),
-                Err(error) => {
-                    eprintln!("warning: skipping MCP server '{}': {error}", config.name);
-                },
+                Err(failure) => failed.push(failure),
             }
         }
-        Ok((servers, lazy))
+        Ok(McpStartup {
+            servers,
+            lazy,
+            failed,
+        })
     }
 
     fn partition_mcp_servers(
@@ -4112,7 +4130,7 @@ impl CodingAssistant {
         options: &CommandRunOptions<'_>,
     ) -> anyhow::Result<()> {
         if let Some(Commands::Serve(command)) = &self.command {
-            return self.run_serve_command(command, data_dir, options).await;
+            return Box::pin(self.run_serve_command(command, data_dir, options)).await;
         }
         self.validate_subcommand_options()?;
         let Some(command) = self.command.as_ref() else {
