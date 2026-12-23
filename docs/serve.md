@@ -9,11 +9,11 @@ cake serve --session 550e8400-e29b-41d4-a716-446655440000 --stdio
 
 The command requires `--stdio`; no other transport exists in v1. Start a fresh conversation with `--session new`. Resume an existing session by UUID. One process owns one session and its exclusive append lock for its entire lifetime, so `cake --resume <UUID>` fails while the owner runs. `cake replay <UUID>` remains read-only and available.
 
-Startup inputs are fixed for the owner's lifetime: the working directory, environment, model, profile, `--output-schema`, directory grants, tool and skill selection, MCP configuration, and hooks. The startup flags shared with one-shot runs are accepted before `serve`; `--session`, `--stdio`, `--no-tools`, `--no-skills`, `--output-schema`, and `--add-dir` are also accepted on the subcommand. Restart the owner to change any fixed input. There is no approval protocol and no in-process session reset.
+Startup inputs are fixed for the owner's lifetime: the working directory, environment, model, profile, `--output-schema`, directory grants, tool and skill selection, MCP configuration, and hooks. The startup flags shared with one-shot runs are accepted before `serve`; `--session`, `--stdio`, `--no-tools`, `--no-skills`, `--output-schema`, and `--add-dir` are also accepted on the subcommand. Restart the owner to change any fixed input. An explicit `mcp_reconnect` is the narrow exception: it retries one known failed visible enabled server with the preserved startup definition, not a re-read of configuration or the environment. There is no approval protocol and no in-process session reset.
 
 ## Transport
 
-stdout carries exactly one JSON object per line: serve control frames and the same task-scoped stream-json records a one-shot run emits. stderr carries diagnostics. Control frames are wire-only and are never written to the session file. Consumers must process records by `type`, preserve order, tolerate unknown optional fields and unknown frame types, and use prompt and task IDs for correlation.
+stdout carries exactly one JSON object per line: serve control frames and the same task-scoped stream-json records a one-shot run emits. stderr carries diagnostics. Control frames are wire-only and are never written to the session file. Consumers must process records by `type`, preserve order, tolerate unknown optional fields and unknown frame types, and use prompt and task IDs for correlation. MCP status and reconnect frames are control frames like any other and may appear while a task is running, so dispatch every line by `type` rather than assuming only stream-json records occur between `task_start` and `task_complete`.
 
 A single control frame is limited to 64 MiB (excluding its newline); a line that exceeds that ceiling is a fatal input error (`input_failed`). The owner also bounds raw stdin buffering. The frame being read, raw frames waiting to be parsed, and the raw frame currently being admitted share a 64 MiB raw-input budget and a limit of 64 live raw frames, plus the stdin reader's fixed-size read buffer. The budget is at least one maximum-size frame, so any valid frame can be read. When the byte budget or live-frame limit is full, the owner stops reading stdin and applies backpressure to the client's writes until it drains buffered input. Buffered raw frames are discarded when the owner shuts down or the transport closes.
 
@@ -24,16 +24,16 @@ The [cake-serve/1 schema](schemas/cake-serve-1.schema.json) defines the known co
 The owner emits one `ready` frame after it has resolved configuration, loaded tools, MCP servers, skills, and hooks, and acquired the session lock.
 
 ```json
-{"type":"ready","protocol":"cake-serve","version":1,"session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","resumed":false,"cwd":"/work/project","features":["prompt_queue","keep_queue","prompt_cancelled"]}
+{"type":"ready","protocol":"cake-serve","version":1,"session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","resumed":false,"cwd":"/work/project","features":["prompt_queue","keep_queue","prompt_cancelled","mcp_reconnect"]}
 ```
 
 - `session_id` is the session the owner will write.
 - `resumed` is true for `--session <UUID>` and false for `--session new`.
 - `cwd` is the session's working directory, not necessarily the process's original directory.
-- `features` lists additive capabilities. A client must ignore features it does not know and must not send a frame that needs a feature the owner omits. Known features are `prompt_queue` (the owner accepts a prompt while another is outstanding and reports it with `queued`), `keep_queue` (`interrupt.keep_queue: true` preserves accepted queued prompts), `prompt_cancelled` (the owner reports `prompt_cancelled` for an accepted prompt that never starts, including `setup_failed`), and `image_attachments` (present only when the selected model accepts image input; required to send `prompt.images`). The baseline `cake-serve/1` single-turn lifecycle --- `ready`, `prompt_accepted`, `task_start`, `task_complete`, `idle`, `serve_error`, `interrupt`, and `shutdown` --- does not require `prompt_queue`, `keep_queue`, or `prompt_cancelled` to connect; a client that does not queue prompts must not require those features to be present, but must still handle `prompt_cancelled` when the owner advertises
-  it.
+- `features` lists additive capabilities. A client must ignore features it does not know and must not send a frame that needs a feature the owner omits. Known features are `prompt_queue` (the owner accepts a prompt while another is outstanding and reports it with `queued`), `keep_queue` (`interrupt.keep_queue: true` preserves accepted queued prompts), `prompt_cancelled` (the owner reports `prompt_cancelled` for an accepted prompt that never starts, including `setup_failed`), `mcp_reconnect` (the owner accepts `mcp_reconnect` for one known failed visible enabled MCP server and always answers with one `mcp_reconnect_result`), and `image_attachments` (present only when the selected model accepts image input; required to send `prompt.images`). The baseline `cake-serve/1` single-turn lifecycle --- `ready`, `prompt_accepted`, `task_start`, `task_complete`, `idle`, `serve_error`, `interrupt`, and `shutdown` --- does not require `prompt_queue`, `keep_queue`, or `prompt_cancelled` to connect; a
+  client that does not queue prompts must not require those features to be present, but must still handle `prompt_cancelled` when the owner advertises it.
 
-After `ready`, the owner is idle. It does not emit an initial `idle` frame.
+After `ready`, the owner publishes one `mcp_server_status` frame for each visible enabled MCP server, then is idle. Publishing status never starts a deferred server. The owner does not emit an initial `idle` frame.
 
 ## Client frames
 
@@ -74,6 +74,18 @@ An invalid image is rejected before `prompt_accepted` with a nonfatal `serve_err
 ```
 
 `interrupt` cancels the active task and returns the owner to idle. It clears queued prompts unless `keep_queue` is true. Reserved admissions that were never accepted are always cancelled at the interrupt boundary; `keep_queue` applies only to already accepted queued prompts. The owner remains usable.
+
+### `mcp_reconnect`
+
+```json
+{"type":"mcp_reconnect","server":"xapi"}
+```
+
+`server` names one configured server and must match an exact visible enabled server name of 1..=32 characters from `A-Za-z0-9_-`. The frame requires the `mcp_reconnect` feature and is valid only when the owner knows the server and its current state is `unavailable`. A server the owner does not track --- unknown, hidden, a deferred server skipped by tool selection, or skipped under the read-only policy --- is rejected with `unknown_mcp_server`; a tracked server whose state is not `unavailable` is rejected with `mcp_server_not_failed`; and a server already reconnecting is rejected with `mcp_reconnect_busy`. All rejections are nonfatal `serve_error` frames with `request_type: "mcp_reconnect"`.
+
+An accepted request runs off the input loop with the server's preserved startup definition. At most one attempt per server runs at a time; attempts for different servers may run concurrently. Input remains responsive, and further requests for the same server while it runs receive `mcp_reconnect_busy` instead of queueing. The attempt uses the same probe (10 s), initialize (30 s), and per-request (`timeout_secs`) timeouts as startup. Shutdown, EOF, a signal, or a closed transport aborts in-flight attempts and stops their child processes.
+
+Every accepted request receives exactly one terminal `mcp_reconnect_result` on a healthy connection, even when the failure is unchanged; there is no client handshake and no intermediate accepted frame. Reconnect never infers authentication, runs a login command, retries a turn, replays a tool call, rewrites the prompt, or automatically retries a failed server. Configuration, environment, trust, selection, sandbox, and working directory are the fixed startup values; restart the owner to change them. A successful reconnect updates tool inventory at the next safe turn boundary using the existing registration and refresh rules, so a subsequent provider request can use the restored tools without repeating earlier model work.
 
 ### `shutdown`
 
@@ -124,13 +136,35 @@ A reserved admission cancelled before acceptance receives `prompt_cancelled` wit
 
 This is the terminal outcome for an accepted prompt that never starts, or for a reserved admission cancelled before acceptance. The reason is a human-readable string. The current set is `interrupted`, `shutdown`, `eof`, `setup_failed`, and `input_failed`; clients should tolerate additions.
 
+### `mcp_server_status`
+
+```json
+{"type":"mcp_server_status","server":"xapi","state":"unavailable","reason":"initialize_timeout","hint":"Run xurl auth login"}
+```
+
+The owner emits one status frame after `ready` for every visible enabled server and again whenever the state, reason, or hint changes. Deferred servers are reported without starting them. Hidden servers, deferred servers skipped by tool selection, and all servers under the read-only sandbox policy have no status.
+
+- `deferred`: configured but not started. A deferred server stays `deferred` until `ToolSearch` or a restored active tool starts it; a failed start reports `unavailable` and is eligible for `mcp_reconnect`.
+- `ready`: connected with a usable tool catalog.
+- `unavailable`: failed to connect, lost its connection, or failed a reconnect. `reason` is a stable safe code (`missing_executable`, `spawn_failed`, `initialize_timeout`, `initialize_failed`, `protocol_unsupported`, `protocol_failed`, `tool_list_failed`, or `connection_lost`), and `hint` is present when the server has a configured display-only hint.
+
+A failed `tools/list` refresh that keeps a usable catalog leaves the server `ready` and emits no status change; the previous tools stay registered and the next notification retries. A lost connection is observed on the transport, transitions to `unavailable` with `connection_lost` even while the owner is idle, removes that server's tools at the next safe turn boundary, and makes it eligible for `mcp_reconnect`. Status never includes server stderr or server-supplied text.
+
+### `mcp_reconnect_result`
+
+```json
+{"type":"mcp_reconnect_result","server":"xapi","state":"unavailable","reason":"initialize_timeout","hint":"Run xurl auth login"}
+```
+
+This is the terminal result for one accepted `mcp_reconnect` request, with the same `server`, `state`, `reason`, and `hint` fields as `mcp_server_status`. It is emitted exactly once even when the failure is unchanged. When the attempt changes state, the owner emits the changed `mcp_server_status` first and then this result; an unchanged failure emits only the result. A successful attempt reports `state: "ready"`; a failed attempt reports `state: "unavailable"` with its safe reason and optional hint.
+
 ### `serve_error`
 
 ```json
 {"type":"serve_error","code":"queue_full","message":"the prompt queue is full","fatal":false,"prompt_id":"p3"}
 ```
 
-`code` is a stable machine-readable string. Current codes are `invalid_json`, `invalid_frame`, `invalid_prompt`, `invalid_image`, `unsupported_frame`, `duplicate_prompt_id`, `queue_full`, `task_setup_failed`, `input_failed`, `startup_failed`, and `fatal`. `prompt_id` and `request_type` are optional. `prompt_id` is present on a rejection whenever the frame carried a syntactically valid prompt ID, including content and image validation errors; it is never echoed for an invalid ID and is absent for malformed JSON, non-object frames, or a missing or non-string `type`. `request_type` is present when a string `type` was parsed. A nonfatal error never ends the owner. A fatal error is followed by process exit; startup failures are reported this way when stdout is still writable.
+`code` is a stable machine-readable string. Current codes are `invalid_json`, `invalid_frame`, `invalid_prompt`, `invalid_image`, `unsupported_frame`, `duplicate_prompt_id`, `queue_full`, `task_setup_failed`, `input_failed`, `unknown_mcp_server`, `mcp_server_not_failed`, `mcp_reconnect_busy`, `startup_failed`, and `fatal`. `prompt_id` and `request_type` are optional. `prompt_id` is present on a rejection whenever the frame carried a syntactically valid prompt ID, including content and image validation errors; it is never echoed for an invalid ID and is absent for malformed JSON, non-object frames, or a missing or non-string `type`. `request_type` is present when a string `type` was parsed. A nonfatal error never ends the owner. A fatal error is followed by process exit; startup failures are reported this way when stdout is still writable.
 
 ## Prompt admission
 
@@ -163,7 +197,7 @@ An interrupted task, a limit failure, or another failed batch can leave a record
 - `UserPromptSubmit` and `Stop` run for every task. The `Stop` follow-up cap of one turn per task still applies.
 - `SessionEnd` runs once at process exit after the last `task_complete` and queue cancellation. Its reason is `success` for `shutdown` or EOF, `interrupted` for SIGINT or SIGTERM, and `error` for a fatal failure. The `SessionStart` and `SessionEnd` payloads carry the first and last task IDs respectively; treat them as process-scoped events, not task boundaries. A process that never started a task does not run `SessionStart` or `SessionEnd`.
 - Task IDs, hook payload task IDs, telemetry invocation IDs, task counters, permission denials, and request captures reset per task. History, activated skills, MCP connections, the prompt prefix, and the last context measurement are session-scoped and persist across tasks. A measurement survives the task boundary only while its model, tool registry revision, tool availability, and output-schema attachment still match and every covered item is still projected; checkpoint activation or an incompatible change discards it.
-- Tools and MCP connections are built once per owner. A configured server performs one handshake for the process, not one per task.
+- Tools and MCP connections are built once per owner. A configured server performs one handshake for the process, not one per task; a deferred server connects on demand and a failed connection is reused rather than retried per task. An explicit `mcp_reconnect` retries one known failed visible enabled server with its preserved startup definition and updates tool inventory at the next safe turn boundary. Reconnect never rewrites the active or queued prompt, replays a tool call, or changes configuration, environment, trust, or tool selection; restart the owner to change those.
 - Hooks are loaded once. A changed hook file requires a restart.
 
 ## Interrupt, shutdown, and failure ordering
@@ -185,7 +219,7 @@ The process exit is the lock-release boundary. A crashed owner releases the lock
 Startup and one task:
 
 ```json
-{"type":"ready","protocol":"cake-serve","version":1,"session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","resumed":false,"cwd":"/work/project","features":["prompt_queue","keep_queue","prompt_cancelled"]}
+{"type":"ready","protocol":"cake-serve","version":1,"session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","resumed":false,"cwd":"/work/project","features":["prompt_queue","keep_queue","prompt_cancelled","mcp_reconnect"]}
 {"type":"prompt","id":"p1","content":"Summarize the build failure."}
 {"type":"prompt_accepted","id":"p1"}
 {"type":"task_start","session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","task_id":"8a2b1c4d-6e7f-4a90-8b1c-2d3e4f5a6b7c","prompt_id":"p1","timestamp":"2026-12-12T12:00:00Z"}
@@ -194,10 +228,23 @@ Startup and one task:
 {"type":"idle","last_task_id":"8a2b1c4d-6e7f-4a90-8b1c-2d3e4f5a6b7c","outcome":"success"}
 ```
 
+MCP status and reconnect:
+
+```json
+{"type":"ready","protocol":"cake-serve","version":1,"session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","resumed":false,"cwd":"/work/project","features":["prompt_queue","keep_queue","prompt_cancelled","mcp_reconnect"]}
+{"type":"mcp_server_status","server":"fixture","state":"ready"}
+{"type":"mcp_server_status","server":"xapi","state":"unavailable","reason":"initialize_timeout","hint":"Run xurl auth login"}
+{"type":"mcp_reconnect","server":"xapi"}
+{"type":"mcp_server_status","server":"xapi","state":"ready"}
+{"type":"mcp_reconnect_result","server":"xapi","state":"ready"}
+```
+
+A failed reconnect whose state, reason, and hint are unchanged emits only the terminal `mcp_reconnect_result`.
+
 Image attachment (requires `image_attachments`):
 
 ```json
-{"type":"ready","protocol":"cake-serve","version":1,"session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","resumed":false,"cwd":"/work/project","features":["prompt_queue","keep_queue","prompt_cancelled","image_attachments"]}
+{"type":"ready","protocol":"cake-serve","version":1,"session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","resumed":false,"cwd":"/work/project","features":["prompt_queue","keep_queue","prompt_cancelled","mcp_reconnect","image_attachments"]}
 {"type":"prompt","id":"p6","content":"What is wrong in this screenshot?","images":[{"type":"path","path":"/work/shot.png"}]}
 {"type":"prompt_accepted","id":"p6"}
 {"type":"task_start","session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","task_id":"8a2b1c4d-6e7f-4a90-8b1c-2d3e4f5a6b7c","prompt_id":"p6","timestamp":"2026-12-12T12:05:00Z"}
@@ -256,7 +303,7 @@ Shutdown:
 Resume:
 
 ```json
-{"type":"ready","protocol":"cake-serve","version":1,"session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","resumed":true,"cwd":"/work/project","features":["prompt_queue","keep_queue","prompt_cancelled"]}
+{"type":"ready","protocol":"cake-serve","version":1,"session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","resumed":true,"cwd":"/work/project","features":["prompt_queue","keep_queue","prompt_cancelled","mcp_reconnect"]}
 ```
 
 Fatal failure:
@@ -277,7 +324,7 @@ The owner's raw-input budget is finite: once it is full, `cake serve` stops read
 - **One outstanding prompt unless queueing.** Send the next prompt only after the current one reaches a terminal outcome (`task_complete` followed by `idle`, `prompt_cancelled`, or a rejection `serve_error`). Only a client using `prompt_queue` may send a prompt while another is outstanding; it must track every ID through `prompt_accepted`, `queued`, and its terminal outcome, and bound its own pending prompts to the owner's advertised 32 prompts and 64 MiB queue budget. Stop accepting new user input when the write queue is blocked.
 - **Cancellation while a write is blocked.** Because frames share one ordered stdin pipe, an `interrupt` or `shutdown` frame behind a blocked prompt write cannot reach the owner until the write completes. To cancel while a large write is blocked, close stdin and terminate or wait for the owner process: closing the transport leaves any accepted prompt's outcome unknown, so do not automatically replay it. Otherwise let the write complete (or let the owner drain input) and then send the control frame.
 - **Bounded reads and forward compatibility.** Dispatch every stdout line by `type` first, preserve order, and tolerate unknown frame types and optional fields. Read lines with a bounded buffer large enough for the largest legal owner frame: at least the 64 MiB control-frame ceiling plus framing overhead, because an accepted image prompt can echo its base64 images in a `message` record. On an oversized line, report a transport error rather than growing memory without bound or silently truncating.
-- **Feature use.** Do not send `prompt.images` without `image_attachments`, `interrupt.keep_queue: true` without `keep_queue`, or a pipelined prompt without `prompt_queue`. A single-turn client needs only the baseline lifecycle and must still handle `prompt_cancelled` when the owner advertises it.
+- **Feature use.** Do not send `prompt.images` without `image_attachments`, `interrupt.keep_queue: true` without `keep_queue`, a pipelined prompt without `prompt_queue`, or `mcp_reconnect` without `mcp_reconnect`. Send at most one `mcp_reconnect` per server while an attempt is in flight and wait for its `mcp_reconnect_result` or a `serve_error` rejection. A single-turn client needs only the baseline lifecycle, must tolerate unknown server frames such as `mcp_server_status`, and must still handle `prompt_cancelled` when the owner advertises it.
 - **Orderly retirement.** Close stdin (EOF) or send `shutdown` and wait for the owner to exit before starting another owner or `cake --resume` on the same session, so the exclusive session lock is released. A broken transport leaves outstanding outcomes unknown; never silently replay them.
 
 ## Exit codes
@@ -288,7 +335,8 @@ The owner's raw-input budget is finite: once it is full, `cake serve` stops read
 
 ## Compatibility
 
-One-shot invocations keep their text, JSON, and stream-json behavior. Serve forces NDJSON regardless of `--output-format`; control frames never enter the session file. `task_start.prompt_id` is additive and absent in one-shot runs. A text-only prompt frame is byte-identical to the earlier protocol, and a client that never sends `images` sees no change. Image support is additive: `image_attachments` advertises it, `prompt.images` is optional, and an accepted image joins the existing `message.images` record. The stream-json record vocabulary is versioned independently from this control protocol; see [Integrations](integrations.md#stream-json) and issue #197 for the public stream schema. Admission state rules, memory budgets, and the client backpressure contract are clarifications within `cake-serve/1`; no frame shapes change.
+One-shot invocations keep their text, JSON, and stream-json behavior. Serve forces NDJSON regardless of `--output-format`; control frames never enter the session file. `task_start.prompt_id` is additive and absent in one-shot runs. A text-only prompt frame is byte-identical to the earlier protocol, and a client that never sends `images` sees no change. Image support is additive: `image_attachments` advertises it, `prompt.images` is optional, and an accepted image joins the existing `message.images` record. MCP status and explicit reconnect are additive: `mcp_reconnect` is advertised in `ready.features`, the owner publishes `mcp_server_status` after `ready`, and an accepted `mcp_reconnect` receives one `mcp_reconnect_result`. A client that ignores unknown features and frame types sees no change to the earlier protocol, and one-shot runs are unchanged. The stream-json record vocabulary is versioned independently from this control protocol; see [Integrations](integrations.md#stream-json)
+and issue #197 for the public stream schema. Admission state rules, memory budgets, and the client backpressure contract are clarifications within `cake-serve/1`; no frame shapes change.
 
 ## See also
 

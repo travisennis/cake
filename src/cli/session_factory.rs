@@ -12,7 +12,7 @@ use tracing::info;
 
 use crate::cli::context_identity;
 use crate::cli::run_mode::{RunMode, SessionPersistencePlan};
-use crate::clients::mcp::{LazyMcpRuntime, McpServer};
+use crate::clients::mcp::{McpRuntime, McpServer};
 use crate::clients::{Agent, ToolContext};
 use crate::config::provider_identity::{self, SessionProviderIdentityCheck};
 use crate::config::settings::{ResolvedImagePolicy, SkillSettings};
@@ -485,7 +485,7 @@ pub struct RunInputs<'a> {
     pub tool_context: &'a Arc<ToolContext>,
     pub toolbox_tools: &'a [ToolboxTool],
     pub mcp_servers: &'a [McpServer],
-    pub lazy_mcp: Option<&'a Arc<LazyMcpRuntime>>,
+    pub mcp_runtime: Option<&'a Arc<McpRuntime>>,
     pub tools_enabled: Option<&'a [String]>,
     pub include_runtime_context: bool,
     pub include_project_prompt: bool,
@@ -519,7 +519,7 @@ impl RunInputs<'_> {
             self.tool_context.sandbox_policy(),
             self.toolbox_tools,
             self.mcp_servers,
-            self.lazy_mcp.map(Arc::as_ref),
+            self.mcp_runtime.map(Arc::as_ref),
             self.tools_enabled,
             supports_images,
             self.include_runtime_context,
@@ -578,7 +578,7 @@ impl SessionAssembly<'_> {
         agent
             .with_toolbox_tools(self.inputs.toolbox_tools.to_vec())
             .with_mcp_servers(self.inputs.mcp_servers.to_vec())
-            .with_lazy_mcp_servers(self.inputs.lazy_mcp.cloned())
+            .with_mcp_runtime(self.inputs.mcp_runtime.cloned())
             .with_enabled_tools(self.inputs.tools_enabled)
             .with_skill_locations(skill_locations(self.inputs.skill_catalog))
             .with_image_policy(self.inputs.images)

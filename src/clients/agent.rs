@@ -19,7 +19,7 @@ use crate::clients::backend::{Backend, ToolChoice};
 use crate::clients::compaction::{
     FixedRequest, MeasuredInput, MeasuredSurface, fixed_request_tokens,
 };
-use crate::clients::mcp::{LazyMcpRuntime, McpClient, McpServer, McpTool, McpToolState};
+use crate::clients::mcp::{McpClient, McpRuntime, McpServer, McpTool, McpToolState};
 use crate::clients::tool_output::{READ_TOOL_OUTPUT_NAME, ToolOutputStore};
 use crate::clients::tools::{
     SKILL_SEARCH_NAME, SandboxPolicy, SkillSearchEntry, TOOL_SEARCH_NAME, ToolContext,
@@ -271,8 +271,8 @@ pub struct Agent {
     enabled_tool_names: Option<Vec<String>>,
     /// MCP servers and their latest advertised tool snapshots.
     mcp_servers: Vec<McpServer>,
-    /// Deferred MCP servers that connect on the first search or restored call.
-    lazy_mcp: Option<Arc<LazyMcpRuntime>>,
+    /// Visible MCP servers, deferred connections, and reconnect state.
+    mcp_runtime: Option<Arc<McpRuntime>>,
     /// Last tool-change generation observed for each connected server.
     mcp_tool_generations: HashMap<String, u64>,
     /// Deferred tool catalog and its single activation latch, shared with
@@ -414,7 +414,7 @@ impl Agent {
             tools,
             enabled_tool_names: None,
             mcp_servers: Vec::new(),
-            lazy_mcp: None,
+            mcp_runtime: None,
             mcp_tool_generations: HashMap::new(),
             mcp_tools: Arc::new(Mutex::new(McpToolState::default())),
             tool_search_installed: false,
@@ -664,18 +664,29 @@ impl Agent {
         self
     }
 
-    /// Registers deferred MCP servers that connect when a tool is needed.
+    /// Registers the runtime that owns visible MCP server connections.
     ///
-    /// A lazy server contributes its prompt row and a search surface without
-    /// starting its process. `ToolSearch` and restored active tools connect
-    /// the owning server before the next request needs it.
-    pub fn with_lazy_mcp_servers(mut self, lazy: Option<Arc<LazyMcpRuntime>>) -> Self {
+    /// A deferred server contributes its prompt row and a search surface
+    /// without starting its process. `ToolSearch` and restored active tools
+    /// connect the owning server before the next request needs it, and the
+    /// runtime publishes status and serializes explicit reconnect attempts.
+    pub fn with_mcp_runtime(mut self, runtime: Option<Arc<McpRuntime>>) -> Self {
         if self.tool_context.sandbox_policy() == SandboxPolicy::ReadOnly {
             return self;
         }
-        self.lazy_mcp = lazy;
+        self.mcp_runtime = runtime;
         self.refresh_tool_search();
         self
+    }
+
+    /// The shared MCP runtime for this run, when visible servers exist.
+    pub(crate) fn mcp_runtime(&self) -> Option<Arc<McpRuntime>> {
+        self.mcp_runtime.clone()
+    }
+
+    /// Synchronize MCP inventory from the runtime at a safe boundary.
+    pub(crate) fn sync_mcp_inventory(&mut self) {
+        self.sync_mcp_servers_from_runtime();
     }
 
     /// Register one MCP tool unless its name is already taken.
@@ -726,8 +737,11 @@ impl Agent {
                 .collect();
             (state.is_empty(), entries)
         };
-        let has_lazy = self.lazy_mcp.as_ref().is_some_and(|lazy| !lazy.is_empty());
-        if catalog_is_empty && !has_lazy {
+        let has_deferred = self
+            .mcp_runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.has_deferred_servers());
+        if catalog_is_empty && !has_deferred {
             return;
         }
         if !tool_search_enabled(self.enabled_tool_names.as_deref()) {
@@ -743,13 +757,13 @@ impl Agent {
             self.register_deferred_tools_direct();
             return;
         }
-        if entries.is_empty() && !has_lazy {
+        if entries.is_empty() && !has_deferred {
             return;
         }
         self.tools
             .push_entry(tool_search_entry(Arc::new(ToolSearchCatalog::new(
                 entries,
-                self.lazy_mcp.clone(),
+                self.mcp_runtime.clone(),
                 Arc::clone(&self.mcp_tools),
             ))));
         self.tool_search_installed = true;
@@ -797,9 +811,16 @@ impl Agent {
     /// remain usable, and the next notification tries again.
     pub(super) async fn refresh_changed_mcp_tools(&mut self) {
         self.restore_pending_mcp_tools().await;
-        self.sync_lazy_mcp_servers();
-        let changed_servers: Vec<String> = self
-            .mcp_servers
+        self.sync_mcp_servers_from_runtime();
+        let changed_servers = self.changed_mcp_servers();
+        for name in changed_servers {
+            self.refresh_changed_mcp_server(&name).await;
+        }
+        self.sync_mcp_servers_from_runtime();
+    }
+
+    fn changed_mcp_servers(&self) -> Vec<String> {
+        self.mcp_servers
             .iter()
             .filter(|server| {
                 server.tools_generation()
@@ -810,38 +831,40 @@ impl Agent {
                         .unwrap_or_default()
             })
             .map(|server| server.name.clone())
-            .collect();
+            .collect()
+    }
 
-        for name in changed_servers {
-            let Some(index) = self
-                .mcp_servers
-                .iter()
-                .position(|server| server.name == name)
-            else {
-                continue;
-            };
-            let mut server = self.mcp_servers[index].clone();
-            let observed = server.tools_generation();
-            let previous = server.tools.clone();
-            match server.reload_tools().await {
-                Ok(changed) => {
-                    if changed {
-                        self.reconcile_mcp_server_tools(&server, &previous);
-                    }
-                    if let Some(lazy) = &self.lazy_mcp {
-                        lazy.update_server(server.clone());
-                    }
-                    self.mcp_servers[index] = server;
-                },
-                Err(error) => {
+    async fn refresh_changed_mcp_server(&mut self, name: &str) {
+        let Some(index) = self
+            .mcp_servers
+            .iter()
+            .position(|server| server.name == name)
+        else {
+            return;
+        };
+        let mut server = self.mcp_servers[index].clone();
+        let observed = server.tools_generation();
+        let previous = server.tools.clone();
+        match server.reload_tools().await {
+            Ok(changed) => {
+                if changed {
+                    self.reconcile_mcp_server_tools(&server, &previous);
+                }
+                if let Some(runtime) = &self.mcp_runtime {
+                    runtime.update_server(server.clone());
+                }
+                self.mcp_servers[index] = server;
+            },
+            Err(error) => {
+                if server.client.is_connected() {
                     tracing::warn!(
                         target: "cake",
                         "MCP server '{name}' could not refresh its tool list: {error}; keeping the previous tools"
                     );
-                },
-            }
-            self.mcp_tool_generations.insert(name, observed);
+                }
+            },
         }
+        self.mcp_tool_generations.insert(name.to_string(), observed);
     }
 
     /// Apply one server's new tool snapshot to the registry and catalog.
@@ -1017,9 +1040,9 @@ impl Agent {
             return;
         }
         if self
-            .lazy_mcp
+            .mcp_runtime
             .as_ref()
-            .is_some_and(|lazy| lazy.owns_tool(&name))
+            .is_some_and(|runtime| runtime.owns_tool(&name))
         {
             self.mcp_tools
                 .lock()
@@ -1071,9 +1094,9 @@ impl Agent {
         if pending.is_empty() {
             return;
         }
-        if let Some(lazy) = self.lazy_mcp.clone() {
-            lazy.connect_for_tools(&pending).await;
-            self.sync_lazy_mcp_servers();
+        if let Some(runtime) = self.mcp_runtime.clone() {
+            runtime.connect_for_tools(&pending).await;
+            self.sync_mcp_servers_from_runtime();
         }
         for name in pending {
             if self.activate_restored_mcp_tool(&name) {
@@ -1082,11 +1105,28 @@ impl Agent {
         }
     }
 
-    fn sync_lazy_mcp_servers(&mut self) {
-        let Some(lazy) = self.lazy_mcp.clone() else {
+    fn sync_mcp_servers_from_runtime(&mut self) {
+        let Some(runtime) = self.mcp_runtime.clone() else {
             return;
         };
-        for server in lazy.connected_servers() {
+        runtime.refresh_health();
+        let connected = runtime.connected_servers();
+        let mut removed = false;
+        let mut kept = Vec::new();
+        for old in std::mem::take(&mut self.mcp_servers) {
+            let still_connected = connected
+                .iter()
+                .any(|server| server.name == old.name && Arc::ptr_eq(&server.client, &old.client));
+            if still_connected {
+                kept.push(old);
+                continue;
+            }
+            self.remove_mcp_server_tools(&old);
+            removed = true;
+        }
+        self.mcp_servers = kept;
+        let mut added = false;
+        for server in connected {
             if self
                 .mcp_servers
                 .iter()
@@ -1098,13 +1138,29 @@ impl Agent {
                 .insert(server.name.clone(), server.tools_generation());
             self.reconcile_mcp_server_tools(&server, &[]);
             self.mcp_servers.push(server);
+            added = true;
         }
+        if removed && !added {
+            self.refresh_tool_search();
+        }
+    }
+
+    fn remove_mcp_server_tools(&mut self, server: &McpServer) {
+        for tool in &server.tools {
+            self.remove_mcp_tool(&server.name, tool);
+        }
+        self.mcp_tool_generations.remove(&server.name);
+        tracing::warn!(
+            target: "cake",
+            "MCP server '{}' is unavailable; removing its tools",
+            server.name
+        );
     }
 
     /// Register tools selected by a `ToolSearch` call before the next request.
     /// A successful batch is appended to the session so resume can restore it.
     fn activate_pending_mcp_tools(&mut self) -> anyhow::Result<()> {
-        self.sync_lazy_mcp_servers();
+        self.sync_mcp_servers_from_runtime();
         let selected = self
             .mcp_tools
             .lock()

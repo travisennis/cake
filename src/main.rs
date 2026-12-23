@@ -36,7 +36,7 @@ use crate::cli::{
     SessionPersistencePlan, TurnResult, execute_persistence_plan, prepare_user_skills_dir,
 };
 use crate::clients::compaction::CompactionCancellation;
-use crate::clients::mcp::LazyMcpRuntime;
+use crate::clients::mcp::{McpRuntime, McpRuntimeEntry};
 use crate::clients::resolve_linked_worktree_dirs;
 use crate::clients::tool_search_enabled;
 use crate::clients::{Agent, SandboxPolicy, ToolContext, resolve_sandbox_policy};
@@ -382,14 +382,18 @@ struct RunResources {
     tool_context: Arc<ToolContext>,
     toolbox_tools: Vec<crate::config::toolbox::ToolboxTool>,
     mcp_servers: Vec<crate::clients::mcp::McpServer>,
-    mcp_failed: Vec<crate::clients::mcp::McpConnectionFailure>,
-    mcp_runtime: Option<Arc<LazyMcpRuntime>>,
+    mcp_runtime: Option<Arc<McpRuntime>>,
     tools_enabled: Option<Vec<String>>,
+}
+
+struct McpPlannedServer {
+    config: crate::config::mcp::McpServerConfig,
+    deferred: bool,
 }
 
 struct McpStartup {
     servers: Vec<crate::clients::mcp::McpServer>,
-    lazy: Vec<crate::config::mcp::McpServerConfig>,
+    runtime: Option<Arc<McpRuntime>>,
     failed: Vec<crate::clients::mcp::McpConnectionFailure>,
 }
 
@@ -1143,7 +1147,6 @@ impl CodingAssistant {
             tool_context: Arc::new(tool_context),
             toolbox_tools: Vec::new(),
             mcp_servers: Vec::new(),
-            mcp_failed: Vec::new(),
             mcp_runtime: None,
             tools_enabled,
         })
@@ -1174,25 +1177,18 @@ impl CodingAssistant {
         let (toolbox_tools, mcp_result) = tokio::join!(toolbox, mcp);
         let McpStartup {
             servers,
-            lazy,
+            runtime,
             failed,
         } = mcp_result?;
         resources.toolbox_tools = toolbox_tools;
         resources.mcp_servers = servers;
-        resources.mcp_failed = failed;
-        for failure in &resources.mcp_failed {
+        resources.mcp_runtime = runtime;
+        for failure in &failed {
             eprintln!(
                 "warning: skipping MCP server '{}': {}",
                 failure.server(),
                 failure.detail_with_hint()
             );
-        }
-        if !lazy.is_empty() {
-            resources.mcp_runtime = Some(Arc::new(LazyMcpRuntime::new(
-                prepared.current_dir.clone(),
-                lazy,
-                resources.tools_enabled.as_deref(),
-            )));
         }
         Ok(())
     }
@@ -1223,7 +1219,7 @@ impl CodingAssistant {
         for warning in &discovery.warnings {
             eprintln!("warning: {warning}");
         }
-        let (eager, lazy) = Self::partition_mcp_servers(
+        let planned = Self::partition_mcp_servers(
             discovery.servers,
             tool_search_enabled(enabled_tools),
             enabled_tools.is_none_or(|names| {
@@ -1233,25 +1229,58 @@ impl CodingAssistant {
             }),
             force_eager,
         );
-        let mut servers = Vec::new();
+        let connections = futures::stream::iter(
+            planned
+                .iter()
+                .enumerate()
+                .filter(|(_, server)| !server.deferred)
+                .map(|(index, plan)| {
+                    let config = plan.config.clone();
+                    async move {
+                        (
+                            index,
+                            crate::clients::mcp::connect_server(&config, current_dir).await,
+                        )
+                    }
+                }),
+        )
+        .buffered(MAX_CONCURRENT_AGENT_OPERATIONS)
+        .collect::<Vec<_>>()
+        .await;
+        let mut eager_results = vec![None; planned.len()];
+        for (index, result) in connections {
+            eager_results[index] = Some(result);
+        }
         let mut failed = Vec::new();
-        let connections =
-            futures::stream::iter(eager.iter())
-                .map(|config| async move {
-                    crate::clients::mcp::connect_server(config, current_dir).await
-                })
-                .buffered(MAX_CONCURRENT_AGENT_OPERATIONS)
-                .collect::<Vec<_>>()
-                .await;
-        for result in connections {
+        let mut entries = Vec::with_capacity(planned.len());
+        for (plan, result) in planned.into_iter().zip(eager_results) {
+            if plan.deferred {
+                entries.push(McpRuntimeEntry::deferred(plan.config));
+                continue;
+            }
+            let Some(result) = result else {
+                continue;
+            };
             match result {
-                Ok(server) => servers.push(server),
-                Err(failure) => failed.push(failure),
+                Ok(server) => entries.push(McpRuntimeEntry::connected(plan.config, server)),
+                Err(failure) => {
+                    failed.push(failure.clone());
+                    entries.push(McpRuntimeEntry::failed(plan.config, failure));
+                },
             }
         }
+        if entries.is_empty() {
+            return Ok(McpStartup {
+                servers: Vec::new(),
+                runtime: None,
+                failed,
+            });
+        }
+        let runtime = McpRuntime::new(current_dir.to_path_buf(), entries, enabled_tools);
+        let servers = runtime.connected_servers();
         Ok(McpStartup {
             servers,
-            lazy,
+            runtime: Some(Arc::new(runtime)),
             failed,
         })
     }
@@ -1261,12 +1290,8 @@ impl CodingAssistant {
         tool_search: bool,
         mcp_selected: bool,
         force_eager: &HashSet<String>,
-    ) -> (
-        Vec<crate::config::mcp::McpServerConfig>,
-        Vec<crate::config::mcp::McpServerConfig>,
-    ) {
-        let mut eager = Vec::new();
-        let mut lazy = Vec::new();
+    ) -> Vec<McpPlannedServer> {
+        let mut planned = Vec::new();
         for config in servers {
             if config.exposure == crate::config::mcp::McpExposure::Hidden {
                 continue;
@@ -1275,16 +1300,16 @@ impl CodingAssistant {
                 if !mcp_selected {
                     continue;
                 }
-                if tool_search && !force_eager.contains(&config.name) {
-                    lazy.push(config);
-                } else {
-                    eager.push(config);
-                }
+                let deferred = tool_search && !force_eager.contains(&config.name);
+                planned.push(McpPlannedServer { config, deferred });
             } else {
-                eager.push(config);
+                planned.push(McpPlannedServer {
+                    config,
+                    deferred: false,
+                });
             }
         }
-        (eager, lazy)
+        planned
     }
 
     /// Resolve `[sandbox].read_only` paths for read-only sandbox access.
@@ -3211,6 +3236,16 @@ impl SessionRuntime {
         self.agent.request_image_parts()
     }
 
+    /// The shared MCP runtime for this owner, when servers are configured.
+    pub(crate) fn mcp_runtime(&self) -> Option<Arc<McpRuntime>> {
+        self.agent.mcp_runtime()
+    }
+
+    /// Apply MCP connection and inventory changes at a safe owner boundary.
+    pub(crate) fn sync_mcp_inventory(&mut self) {
+        self.agent.sync_mcp_inventory();
+    }
+
     fn finish_task_result(
         &mut self,
         finished: anyhow::Result<TurnResult>,
@@ -3925,7 +3960,7 @@ impl CodingAssistant {
                 tool_context: &resources.tool_context,
                 toolbox_tools: &resources.toolbox_tools,
                 mcp_servers: &resources.mcp_servers,
-                lazy_mcp: resources.mcp_runtime.as_ref(),
+                mcp_runtime: resources.mcp_runtime.as_ref(),
                 tools_enabled: resources.tools_enabled.as_deref(),
                 include_runtime_context: !self.no_runtime_context,
                 include_project_prompt: resources.project_config_mode.loads_project_config(),

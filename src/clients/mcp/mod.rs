@@ -19,7 +19,7 @@
 mod activation;
 mod client;
 mod failure;
-mod lazy;
+mod runtime;
 
 use std::sync::Arc;
 
@@ -29,7 +29,10 @@ use tracing::warn;
 pub use activation::McpToolState;
 pub use client::{McpClient, ToolListChangeMode};
 pub use failure::{McpConnectionFailure, McpFailureReason, McpFailureStage};
-pub use lazy::LazyMcpRuntime;
+pub use runtime::{
+    McpReconnectError, McpReconnectOutcome, McpRuntime, McpRuntimeEntry, McpServerState,
+    McpServerStatus,
+};
 
 use crate::clients::mcp::failure::ConnectFailure;
 use crate::config::mcp::{McpExposure, McpServerConfig, registered_tool_name};

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/travisennis/cake/docs/schemas/cake-serve-1.schema.json",
   "title": "cake-serve/1 control protocol",
-  "description": "Wire schema for the cake serve NDJSON control protocol. Validate any client or server frame with #/$defs/frame. Unknown fields and unknown feature names are tolerated for additive evolution. The prompt content ceiling is expressed in characters here; the implementation also enforces 10 MiB of UTF-8 bytes. A prompt may also carry an images array: a vision-capable owner accepts absolute session-file paths, inline base64 bytes, or content-addressed blob references, validates their grants and image budgets before prompt_accepted, and rejects an invalid attachment with invalid_image. Stream-json task records are versioned independently in docs/integrations.md.",
+  "description": "Wire schema for the cake serve NDJSON control protocol. Validate any client or server frame with #/$defs/frame. Unknown fields and unknown feature names are tolerated for additive evolution. The prompt content ceiling is expressed in characters here; the implementation also enforces 10 MiB of UTF-8 bytes. A prompt may also carry an images array: a vision-capable owner accepts absolute session-file paths, inline base64 bytes, or content-addressed blob references, validates their grants and image budgets before prompt_accepted, and rejects an invalid attachment with invalid_image. Additive MCP status and explicit reconnect frames project visible enabled server state without starting deferred servers; reconnect uses the preserved startup definition and does not rewrite the prompt, replay tools, or infer authentication. Stream-json task records are versioned independently in docs/integrations.md.",
   "oneOf": [
     {
       "$ref": "#/$defs/frame"
@@ -30,10 +30,19 @@
           "$ref": "#/$defs/serve_error"
         },
         {
+          "$ref": "#/$defs/mcp_server_status"
+        },
+        {
+          "$ref": "#/$defs/mcp_reconnect_result"
+        },
+        {
           "$ref": "#/$defs/prompt"
         },
         {
           "$ref": "#/$defs/interrupt"
+        },
+        {
+          "$ref": "#/$defs/mcp_reconnect"
         },
         {
           "$ref": "#/$defs/shutdown"
@@ -80,7 +89,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Additive capability names. Known names are prompt_queue, keep_queue, prompt_cancelled, and image_attachments; image_attachments is present only when the selected model accepts image input. Unknown names must be ignored."
+          "description": "Additive capability names. Known names are prompt_queue, keep_queue, prompt_cancelled, mcp_reconnect, and image_attachments; image_attachments is present only when the selected model accepts image input. mcp_reconnect advertises explicit reconnect of one known failed visible enabled MCP server. Unknown names must be ignored."
         }
       }
     },
@@ -162,7 +171,7 @@
         },
         "code": {
           "type": "string",
-          "description": "Stable machine-readable code. Known values include invalid_json, invalid_frame, invalid_prompt, invalid_image, unsupported_frame, duplicate_prompt_id, queue_full, task_setup_failed, input_failed, and fatal. Tolerate additions."
+          "description": "Stable machine-readable code. Known values include invalid_json, invalid_frame, invalid_prompt, invalid_image, unsupported_frame, duplicate_prompt_id, queue_full, task_setup_failed, input_failed, unknown_mcp_server, mcp_server_not_failed, mcp_reconnect_busy, and fatal. Tolerate additions."
         },
         "message": {
           "type": "string"
@@ -175,6 +184,69 @@
         },
         "request_type": {
           "type": "string"
+        }
+      }
+    },
+    "mcp_server_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "description": "Configured MCP server instance name."
+    },
+    "mcp_server_state": {
+      "enum": ["deferred", "ready", "unavailable"],
+      "description": "deferred means configured but not started; ready means connected with a usable catalog; unavailable means failed to connect, lost its connection, or failed reconnect."
+    },
+    "mcp_status_reason": {
+      "type": "string",
+      "description": "Stable safe reason code when unavailable: missing_executable, spawn_failed, initialize_timeout, initialize_failed, protocol_unsupported, protocol_failed, tool_list_failed, or connection_lost. Tolerate additions."
+    },
+    "mcp_server_status": {
+      "type": "object",
+      "description": "Emitted after ready for every visible enabled server and again when its state changes. Deferred servers are reported without being started. A failed tool-list refresh that keeps a usable catalog leaves the server ready; a lost connection reports unavailable with connection_lost.",
+      "required": ["type", "server", "state"],
+      "properties": {
+        "type": {
+          "const": "mcp_server_status"
+        },
+        "server": {
+          "$ref": "#/$defs/mcp_server_name"
+        },
+        "state": {
+          "$ref": "#/$defs/mcp_server_state"
+        },
+        "reason": {
+          "$ref": "#/$defs/mcp_status_reason"
+        },
+        "hint": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Configured display-only human hint; present only when unavailable and configured."
+        }
+      }
+    },
+    "mcp_reconnect_result": {
+      "type": "object",
+      "description": "The unambiguous terminal result of one accepted mcp_reconnect request. Emitted exactly once for an accepted request, even when the failure is unchanged. A preceding mcp_server_status reports any state change.",
+      "required": ["type", "server", "state"],
+      "properties": {
+        "type": {
+          "const": "mcp_reconnect_result"
+        },
+        "server": {
+          "$ref": "#/$defs/mcp_server_name"
+        },
+        "state": {
+          "$ref": "#/$defs/mcp_server_state"
+        },
+        "reason": {
+          "$ref": "#/$defs/mcp_status_reason"
+        },
+        "hint": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Configured display-only human hint; present only when unavailable and configured."
         }
       }
     },
@@ -216,6 +288,19 @@
         "keep_queue": {
           "type": "boolean",
           "default": false
+        }
+      }
+    },
+    "mcp_reconnect": {
+      "type": "object",
+      "description": "Client request to reconnect one known failed visible enabled MCP server with the owner's fixed startup definition. Requires the mcp_reconnect feature. Rejected with a nonfatal serve_error when unknown, not failed, or busy. No client handshake is required.",
+      "required": ["type", "server"],
+      "properties": {
+        "type": {
+          "const": "mcp_reconnect"
+        },
+        "server": {
+          "$ref": "#/$defs/mcp_server_name"
         }
       }
     },

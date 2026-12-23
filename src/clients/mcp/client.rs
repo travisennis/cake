@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tracing::{debug, warn};
@@ -169,6 +169,7 @@ struct Transport {
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, RequestError>>>>,
     writer: mpsc::UnboundedSender<String>,
     closed: AtomicBool,
+    closed_tx: watch::Sender<bool>,
     /// Accepted `notifications/tools/list_changed` messages. The agent keeps
     /// its own last-observed value, so a notification that arrives during a
     /// re-list triggers one more pass instead of being lost.
@@ -196,6 +197,7 @@ impl Transport {
         let frame = request_frame(id, method, params);
         if self.writer.send(frame).is_err() {
             self.pending.lock().await.remove(&id);
+            self.mark_closed();
             return Err(RequestError::Closed(self.server.clone()));
         }
 
@@ -278,11 +280,16 @@ impl Transport {
 
     /// Fail every waiting request and stop accepting new ones.
     async fn close_pending(&self) {
-        self.closed.store(true, Ordering::SeqCst);
+        self.mark_closed();
         let mut pending = self.pending.lock().await;
         for (_, sender) in pending.drain() {
             _ = sender.send(Err(RequestError::Closed(self.server.clone())));
         }
+    }
+
+    fn mark_closed(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.closed_tx.send_modify(|closed| *closed = true);
     }
 }
 
@@ -357,6 +364,7 @@ impl McpClient {
         })?;
 
         let (writer, receiver) = mpsc::unbounded_channel();
+        let (closed_tx, _) = watch::channel(false);
         let transport = Arc::new(Transport {
             server: config.name.clone(),
             timeout: Duration::from_secs(config.timeout_secs),
@@ -364,6 +372,7 @@ impl McpClient {
             pending: Mutex::new(HashMap::new()),
             writer,
             closed: AtomicBool::new(false),
+            closed_tx,
             tools_changed: AtomicU64::new(0),
             subscriptions: std::sync::Mutex::new(HashSet::new()),
         });
@@ -515,9 +524,23 @@ impl McpClient {
         self.server_info.read().ok().and_then(|info| info.clone())
     }
 
+    /// Whether the transport still accepts requests.
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        !self.transport.closed.load(Ordering::SeqCst)
+    }
+
+    /// Resolve once the transport has closed or been shut down.
+    pub fn wait_closed(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut receiver = self.transport.closed_tx.subscribe();
+        async move {
+            drop(receiver.wait_for(|closed| *closed).await);
+        }
+    }
+
     /// Stop the process and abort its transport tasks.
     pub async fn shutdown(&self) {
-        self.transport.closed.store(true, Ordering::SeqCst);
+        self.transport.mark_closed();
         let child = self.take_child();
         if let Some(mut child) = child {
             child.terminate(SHUTDOWN_GRACE, SHUTDOWN_GRACE).await;

@@ -89,7 +89,7 @@ cake --fork <UUID> "Explore this without changing the original session"
 
 ### Serve
 
-`cake serve --session <UUID|new> --stdio` keeps one session owner alive and accepts newline-delimited `prompt`, `interrupt`, and `shutdown` frames. It holds the session lock for the process lifetime, reuses tools and MCP connections across sequential tasks, and starts a fresh conversation with `--session new`. The protocol, lifecycle, examples, and schema are in [Serve control](docs/serve.md); the session and hook contracts are in [Integrations](docs/integrations.md).
+`cake serve --session <UUID|new> --stdio` keeps one session owner alive and accepts newline-delimited `prompt`, `interrupt`, `mcp_reconnect`, and `shutdown` frames. It holds the session lock for the process lifetime, reuses tools and MCP connections across sequential tasks, publishes MCP server status, and retries one unavailable server only on explicit reconnect. It starts a fresh conversation with `--session new`. The protocol, lifecycle, examples, and schema are in [Serve control](docs/serve.md); the session and hook contracts are in [Integrations](docs/integrations.md).
 
 ### Worktrees
 

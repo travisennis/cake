@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::clients::mcp::{LazyMcpRuntime, McpConnectionFailure, McpToolState};
+use crate::clients::mcp::{McpConnectionFailure, McpRuntime, McpToolState};
 use crate::clients::tools::search_rank::{CaseFold, rank, tokens_of};
 use crate::clients::tools::{Tool, ToolEntry, ToolError, ToolResult, repair_json_args};
 use crate::text::bounded_description;
@@ -45,7 +45,7 @@ pub struct ToolSearchEntry {
 #[derive(Clone)]
 pub struct ToolSearchCatalog {
     entries: Vec<ToolSearchEntry>,
-    lazy: Option<Arc<LazyMcpRuntime>>,
+    lazy: Option<Arc<McpRuntime>>,
     tools: Arc<Mutex<McpToolState>>,
 }
 
@@ -55,7 +55,7 @@ impl ToolSearchCatalog {
     #[must_use]
     pub const fn new(
         entries: Vec<ToolSearchEntry>,
-        lazy: Option<Arc<LazyMcpRuntime>>,
+        lazy: Option<Arc<McpRuntime>>,
         tools: Arc<Mutex<McpToolState>>,
     ) -> Self {
         Self {

@@ -12,6 +12,7 @@ use anyhow::Context;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver};
+use tokio::sync::watch;
 
 use crate::ActiveTaskControl;
 use crate::InterruptListeners;
@@ -25,11 +26,14 @@ use crate::cli::serve::admission::{
     ResolvedHead, next_event,
 };
 use crate::cli::serve::ingress::{Inbound, InputReceiver};
+use crate::cli::serve::mcp::{ReconnectEvent, ServeMcp};
+use crate::clients::mcp::McpServerState;
 use crate::clients::{PromptImageSource, PromptImageValidator};
 use crate::types::ImagePart;
 
 mod admission;
 mod ingress;
+mod mcp;
 
 const PROTOCOL: &str = "cake-serve";
 const VERSION: u32 = 1;
@@ -107,6 +111,22 @@ enum ServeFrame {
         #[serde(skip_serializing_if = "Option::is_none")]
         request_type: Option<String>,
     },
+    McpServerStatus {
+        server: String,
+        state: McpServerState,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
+    },
+    McpReconnectResult {
+        server: String,
+        state: McpServerState,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
+    },
 }
 
 #[derive(Debug)]
@@ -120,6 +140,7 @@ struct PromptInput {
 enum ClientFrame {
     Prompt(PromptInput),
     Interrupt { keep_queue: bool },
+    McpReconnect { server: String },
     Shutdown,
 }
 
@@ -204,6 +225,8 @@ enum ActiveWait {
 enum IdleWait {
     Input(Inbound),
     Admission(AdmissionEvent),
+    McpStatus,
+    McpReconnect(Option<ReconnectEvent>),
     Signal,
 }
 
@@ -224,10 +247,16 @@ struct ServeLoop {
     admission: Admission,
     input_events: UnboundedReceiver<InputEvent>,
     prepared_events: Receiver<PrepareOutcome>,
+    mcp: ServeMcp,
+    mcp_events: UnboundedReceiver<ReconnectEvent>,
 }
 
 impl ServeLoop {
-    fn new(images: Arc<PromptImageValidator>) -> anyhow::Result<Self> {
+    fn new(
+        images: Arc<PromptImageValidator>,
+        mcp: ServeMcp,
+        mcp_events: UnboundedReceiver<ReconnectEvent>,
+    ) -> anyhow::Result<Self> {
         let inbound = InputReceiver::spawn();
         let (admission, input_events, prepared_events) = Admission::new(images)?;
         Ok(Self {
@@ -240,6 +269,8 @@ impl ServeLoop {
             admission,
             input_events,
             prepared_events,
+            mcp,
+            mcp_events,
         })
     }
 
@@ -256,6 +287,11 @@ impl ServeLoop {
         runtime: &mut SessionRuntime,
         prompt: QueuedPrompt,
     ) -> anyhow::Result<bool> {
+        runtime.sync_mcp_inventory();
+        if !self.mcp.sync_statuses()? {
+            runtime.shutdown_success().await;
+            return Ok(false);
+        }
         let mut base_images = runtime.request_image_parts();
         base_images.extend(prompt.images.iter().cloned());
         if !commit_active_admissions(
@@ -282,6 +318,8 @@ impl ServeLoop {
                 input_events: &mut self.input_events,
                 prepared_events: &mut self.prepared_events,
                 base_images: &base_images,
+                mcp: &mut self.mcp,
+                mcp_events: &mut self.mcp_events,
             },
         )
         .await?;
@@ -329,31 +367,84 @@ impl ServeLoop {
 
     async fn run_idle(&mut self, runtime: &mut SessionRuntime) -> anyhow::Result<bool> {
         loop {
+            if !self.sync_idle_mcp(runtime)? {
+                return self.close_idle_transport(runtime).await;
+            }
             let wait = wait_idle(
                 &self.inbound,
                 &mut self.input_events,
                 &mut self.prepared_events,
                 &mut self.signals,
+                &self.mcp,
+                &mut self.mcp_events,
             )
             .await;
-            match wait {
-                IdleWait::Input(inbound) => route_inbound(inbound, &self.admission),
-                IdleWait::Admission(event) => match self.handle_idle_event(runtime, event).await? {
-                    IdleAction::Continue => {},
-                    IdleAction::StartTask => return Ok(true),
-                    IdleAction::Exit => return Ok(false),
-                    IdleAction::TransportClosed => {
-                        runtime.shutdown_success().await;
-                        return Ok(false);
-                    },
-                },
-                IdleWait::Signal => {
-                    drop(self.cancel_reservations("interrupted"));
-                    runtime.shutdown_interrupted().await;
-                    return Err(anyhow::Error::new(Interrupted));
-                },
+            match self.handle_idle_wait(runtime, wait).await? {
+                IdleAction::Continue => {},
+                IdleAction::StartTask => return Ok(true),
+                IdleAction::Exit => return Ok(false),
+                IdleAction::TransportClosed => return self.close_idle_transport(runtime).await,
             }
         }
+    }
+
+    async fn handle_idle_wait(
+        &mut self,
+        runtime: &mut SessionRuntime,
+        wait: IdleWait,
+    ) -> anyhow::Result<IdleAction> {
+        match wait {
+            IdleWait::Input(inbound) => {
+                route_inbound(inbound, &self.admission);
+                Ok(IdleAction::Continue)
+            },
+            IdleWait::Admission(event) => self.handle_idle_event(runtime, event).await,
+            IdleWait::McpStatus => self.sync_idle_mcp_action(runtime),
+            IdleWait::McpReconnect(event) => self.handle_idle_reconnect(runtime, event),
+            IdleWait::Signal => self.interrupt_idle(runtime).await,
+        }
+    }
+
+    fn sync_idle_mcp(&mut self, runtime: &mut SessionRuntime) -> anyhow::Result<bool> {
+        runtime.sync_mcp_inventory();
+        self.mcp.sync_statuses()
+    }
+
+    fn sync_idle_mcp_action(&mut self, runtime: &mut SessionRuntime) -> anyhow::Result<IdleAction> {
+        if self.sync_idle_mcp(runtime)? {
+            Ok(IdleAction::Continue)
+        } else {
+            Ok(IdleAction::TransportClosed)
+        }
+    }
+
+    fn handle_idle_reconnect(
+        &mut self,
+        runtime: &mut SessionRuntime,
+        event: Option<ReconnectEvent>,
+    ) -> anyhow::Result<IdleAction> {
+        let Some(event) = event else {
+            return Ok(IdleAction::Continue);
+        };
+        runtime.sync_mcp_inventory();
+        if self.mcp.handle_reconnect_event(event)? {
+            Ok(IdleAction::Continue)
+        } else {
+            Ok(IdleAction::TransportClosed)
+        }
+    }
+
+    async fn close_idle_transport(&mut self, runtime: &mut SessionRuntime) -> anyhow::Result<bool> {
+        self.mcp.abort_reconnects();
+        runtime.shutdown_success().await;
+        Ok(false)
+    }
+
+    async fn interrupt_idle(&mut self, runtime: &mut SessionRuntime) -> anyhow::Result<IdleAction> {
+        self.mcp.abort_reconnects();
+        drop(self.cancel_reservations("interrupted"));
+        runtime.shutdown_interrupted().await;
+        Err(anyhow::Error::new(Interrupted))
     }
 
     async fn handle_task(
@@ -441,6 +532,7 @@ impl ServeLoop {
                 Ok(true)
             },
             PendingControl::Shutdown(reason) => {
+                self.mcp.abort_reconnects();
                 drop(self.cancel_queue(reason));
                 drop(self.cancel_reservations(reason));
                 drop(self.emit_pending_idle(idle_outcome));
@@ -448,6 +540,7 @@ impl ServeLoop {
                 Ok(false)
             },
             PendingControl::Signal => {
+                self.mcp.abort_reconnects();
                 drop(self.cancel_queue("interrupted"));
                 drop(self.cancel_reservations("interrupted"));
                 drop(self.emit_pending_idle(idle_outcome));
@@ -455,6 +548,7 @@ impl ServeLoop {
                 Err(anyhow::Error::new(Interrupted))
             },
             PendingControl::ReadError(message) => {
+                self.mcp.abort_reconnects();
                 drop(emit(&serve_error(
                     "input_failed",
                     format!("failed to read serve input: {message}"),
@@ -468,6 +562,7 @@ impl ServeLoop {
                 Err(anyhow::anyhow!("serve input failed: {message}"))
             },
             PendingControl::TransportClosed => {
+                self.mcp.abort_reconnects();
                 runtime.shutdown_success().await;
                 Ok(false)
             },
@@ -527,6 +622,7 @@ impl ServeLoop {
         prompt_id: &str,
         reason: &str,
     ) -> anyhow::Result<()> {
+        self.mcp.abort_reconnects();
         let state = runtime.finish_interrupted().await;
         if self
             .finish_cancelled(runtime, prompt_id, state, reason)
@@ -545,6 +641,7 @@ impl ServeLoop {
         runtime: &mut SessionRuntime,
         prompt_id: &str,
     ) -> anyhow::Result<bool> {
+        self.mcp.abort_reconnects();
         let state = runtime.finish_interrupted().await;
         drop(
             self.finish_cancelled(runtime, prompt_id, state, "interrupted")
@@ -563,6 +660,7 @@ impl ServeLoop {
         prompt_id: &str,
         message: &str,
     ) -> anyhow::Result<bool> {
+        self.mcp.abort_reconnects();
         drop(emit(&serve_error(
             "input_failed",
             format!("failed to read serve input: {message}"),
@@ -580,7 +678,11 @@ impl ServeLoop {
         Err(anyhow::anyhow!("serve input failed: {message}"))
     }
 
-    async fn handle_transport_closed(&self, runtime: &mut SessionRuntime) -> anyhow::Result<bool> {
+    async fn handle_transport_closed(
+        &mut self,
+        runtime: &mut SessionRuntime,
+    ) -> anyhow::Result<bool> {
+        self.mcp.abort_reconnects();
         drop(runtime.finish_interrupted().await);
         runtime.shutdown_success().await;
         Ok(false)
@@ -599,6 +701,7 @@ impl ServeLoop {
                 Ok(action)
             },
             AdmissionEvent::Input(InputEvent::Eof) => {
+                self.mcp.abort_reconnects();
                 drop(self.cancel_reservations("eof"));
                 drop(self.cancel_queue("eof"));
                 runtime.shutdown_success().await;
@@ -628,7 +731,15 @@ impl ServeLoop {
         match outcome {
             Ok(ClientFrame::Prompt(prompt)) => self.handle_idle_prompt(runtime, prompt),
             Ok(ClientFrame::Interrupt { .. }) => self.cancel_reservations_action("interrupted"),
+            Ok(ClientFrame::McpReconnect { server }) => {
+                if self.mcp.request_reconnect(&server)? {
+                    Ok(IdleAction::Continue)
+                } else {
+                    Ok(IdleAction::TransportClosed)
+                }
+            },
             Ok(ClientFrame::Shutdown) => {
+                self.mcp.abort_reconnects();
                 drop(self.cancel_reservations("shutdown"));
                 drop(self.cancel_queue("shutdown"));
                 runtime.shutdown_success().await;
@@ -718,6 +829,7 @@ impl ServeLoop {
         runtime: &mut SessionRuntime,
         message: &str,
     ) -> anyhow::Result<IdleAction> {
+        self.mcp.abort_reconnects();
         drop(emit(&serve_error(
             "input_failed",
             format!("failed to read serve input: {message}"),
@@ -775,17 +887,15 @@ impl ServeLoop {
 /// Run the serve control loop for a prepared runtime.
 pub async fn run(runtime: &mut SessionRuntime, resumed: bool) -> anyhow::Result<()> {
     let images = Arc::new(runtime.prompt_image_validator());
-    let mut state = match ServeLoop::new(images) {
+    let (mcp, mcp_events) = ServeMcp::new(runtime.mcp_runtime());
+    let mut state = match ServeLoop::new(images, mcp, mcp_events) {
         Ok(state) => state,
         Err(error) => {
             drop(emit_startup_error(&error));
             return Err(error);
         },
     };
-    let mut features = vec!["prompt_queue", "keep_queue", "prompt_cancelled"];
-    if state.admission.validator().supports_images() {
-        features.push("image_attachments");
-    }
+    let features = serve_features(state.admission.validator().supports_images());
     let ready = ServeFrame::Ready {
         protocol: PROTOCOL,
         version: VERSION,
@@ -797,7 +907,32 @@ pub async fn run(runtime: &mut SessionRuntime, resumed: bool) -> anyhow::Result<
     if !emit(&ready)? {
         return Ok(());
     }
+    if !state.mcp.sync_statuses()? {
+        return Ok(());
+    }
 
+    let result = run_serve_steps(&mut state, runtime).await;
+    state.mcp.abort_reconnects();
+    result
+}
+
+fn serve_features(supports_images: bool) -> Vec<&'static str> {
+    let mut features = vec![
+        "prompt_queue",
+        "keep_queue",
+        "prompt_cancelled",
+        "mcp_reconnect",
+    ];
+    if supports_images {
+        features.push("image_attachments");
+    }
+    features
+}
+
+async fn run_serve_steps(
+    state: &mut ServeLoop,
+    runtime: &mut SessionRuntime,
+) -> anyhow::Result<()> {
     loop {
         match state.step(runtime).await {
             Ok(true) => {},
@@ -830,6 +965,8 @@ struct ActiveInputs<'a> {
     input_events: &'a mut UnboundedReceiver<InputEvent>,
     prepared_events: &'a mut Receiver<PrepareOutcome>,
     base_images: &'a [ImagePart],
+    mcp: &'a mut ServeMcp,
+    mcp_events: &'a mut UnboundedReceiver<ReconnectEvent>,
 }
 
 async fn wait_active(
@@ -848,7 +985,13 @@ async fn wait_active(
         input_events,
         prepared_events,
         base_images,
+        mcp,
+        mcp_events,
     } = inputs;
+    if !mcp.sync_statuses()? {
+        return Ok(ActiveWait::Control(PendingControl::TransportClosed));
+    }
+    let mut status_rx = mcp.status_receiver();
     let task_control = Arc::new(ActiveTaskControl::new());
     let task = runtime.run_task(prompt_id, content, images, Arc::clone(&task_control));
     tokio::pin!(task);
@@ -862,6 +1005,16 @@ async fn wait_active(
                     None => ActiveWait::Task(state),
                 });
             }
+            event = mcp_events.recv(), if pending.is_none() => {
+                if let Some(event) = event && !mcp.handle_reconnect_event(event)? {
+                    return Ok(ActiveWait::Control(PendingControl::TransportClosed));
+                }
+            }
+            () = wait_status_change(status_rx.as_mut()), if pending.is_none() => {
+                if !mcp.sync_statuses()? {
+                    return Ok(ActiveWait::Control(PendingControl::TransportClosed));
+                }
+            }
             event = next_event(input_events, prepared_events), if pending.is_none() => {
                 if let Some(control) = handle_active_event(
                     event,
@@ -869,6 +1022,7 @@ async fn wait_active(
                     queue,
                     outstanding,
                     base_images,
+                    mcp,
                 )? {
                     admission.advance_epoch();
                     if task_control.in_optional() {
@@ -901,12 +1055,26 @@ async fn wait_idle(
     input_events: &mut UnboundedReceiver<InputEvent>,
     prepared_events: &mut Receiver<PrepareOutcome>,
     signals: &mut InterruptListeners,
+    mcp: &ServeMcp,
+    mcp_events: &mut UnboundedReceiver<ReconnectEvent>,
 ) -> IdleWait {
+    let mut status_rx = mcp.status_receiver();
     tokio::select! {
         biased;
         event = next_event(input_events, prepared_events) => IdleWait::Admission(event),
+        event = mcp_events.recv() => IdleWait::McpReconnect(event),
+        () = wait_status_change(status_rx.as_mut()) => IdleWait::McpStatus,
         frame = inbound.recv() => IdleWait::Input(frame),
         () = signals.wait() => IdleWait::Signal,
+    }
+}
+
+async fn wait_status_change(receiver: Option<&mut watch::Receiver<u64>>) {
+    match receiver {
+        Some(receiver) => {
+            drop(receiver.changed().await);
+        },
+        None => std::future::pending::<()>().await,
     }
 }
 
@@ -927,11 +1095,13 @@ fn handle_active_event(
     queue: &mut PromptQueue,
     outstanding: &mut HashSet<String>,
     base_images: &[ImagePart],
+    mcp: &mut ServeMcp,
 ) -> anyhow::Result<Option<PendingControl>> {
     match event {
         AdmissionEvent::Input(InputEvent::Parsed(parsed)) => {
             let ParsedInput { outcome, charge } = parsed;
-            let wait = handle_active_frame(outcome, admission, queue, outstanding, base_images)?;
+            let wait =
+                handle_active_frame(outcome, admission, queue, outstanding, base_images, mcp)?;
             drop(charge);
             Ok(wait)
         },
@@ -959,6 +1129,7 @@ fn handle_active_frame(
     queue: &mut PromptQueue,
     outstanding: &mut HashSet<String>,
     base_images: &[ImagePart],
+    mcp: &mut ServeMcp,
 ) -> anyhow::Result<Option<PendingControl>> {
     match outcome {
         Ok(ClientFrame::Prompt(prompt)) => {
@@ -966,6 +1137,13 @@ fn handle_active_frame(
         },
         Ok(ClientFrame::Interrupt { keep_queue }) => {
             Ok(Some(PendingControl::Interrupt { keep_queue }))
+        },
+        Ok(ClientFrame::McpReconnect { server }) => {
+            if mcp.request_reconnect(&server)? {
+                Ok(None)
+            } else {
+                Ok(Some(PendingControl::TransportClosed))
+            }
         },
         Ok(ClientFrame::Shutdown) => Ok(Some(PendingControl::Shutdown("shutdown"))),
         Err(error) => reject_active_frame(error),
@@ -1218,6 +1396,7 @@ fn parse_frame(line: &str) -> Result<ClientFrame, FrameError> {
             };
             Ok(ClientFrame::Interrupt { keep_queue })
         },
+        "mcp_reconnect" => parse_mcp_reconnect(object),
         "shutdown" => Ok(ClientFrame::Shutdown),
         other => Err(FrameError {
             code: "unsupported_frame",
@@ -1226,6 +1405,28 @@ fn parse_frame(line: &str) -> Result<ClientFrame, FrameError> {
             request_type: Some(other.to_string()),
         }),
     }
+}
+
+fn parse_mcp_reconnect(object: &serde_json::Map<String, Value>) -> Result<ClientFrame, FrameError> {
+    let Some(server) = object.get("server").and_then(Value::as_str) else {
+        return Err(FrameError {
+            code: "invalid_frame",
+            message: "mcp_reconnect frame is missing a string 'server' field".to_string(),
+            prompt_id: None,
+            request_type: Some("mcp_reconnect".to_string()),
+        });
+    };
+    if !crate::config::mcp::valid_server_name(server) {
+        return Err(FrameError {
+            code: "invalid_frame",
+            message: "mcp_reconnect.server must be a valid server name".to_string(),
+            prompt_id: None,
+            request_type: Some("mcp_reconnect".to_string()),
+        });
+    }
+    Ok(ClientFrame::McpReconnect {
+        server: server.to_string(),
+    })
 }
 
 fn parse_prompt(object: &serde_json::Map<String, Value>) -> Result<ClientFrame, FrameError> {

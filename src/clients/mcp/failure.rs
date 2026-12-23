@@ -18,6 +18,8 @@ pub enum McpFailureStage {
     Protocol,
     /// Reading the server's tool list.
     ToolList,
+    /// A previously connected server closed its transport.
+    Connection,
 }
 
 impl McpFailureStage {
@@ -29,6 +31,7 @@ impl McpFailureStage {
             Self::Initialize => "initialize",
             Self::Protocol => "protocol",
             Self::ToolList => "tool_list",
+            Self::Connection => "connection",
         }
     }
 
@@ -39,6 +42,7 @@ impl McpFailureStage {
             Self::Initialize => "initialize",
             Self::Protocol => "protocol handshake",
             Self::ToolList => "tools/list",
+            Self::Connection => "connection",
         }
     }
 }
@@ -61,6 +65,8 @@ pub enum McpFailureReason {
     ProtocolFailed,
     /// `tools/list` failed, timed out, or returned an invalid result.
     ToolListFailed,
+    /// A previously connected transport closed.
+    ConnectionLost,
 }
 
 impl McpFailureReason {
@@ -75,6 +81,7 @@ impl McpFailureReason {
             Self::ProtocolUnsupported => "protocol_unsupported",
             Self::ProtocolFailed => "protocol_failed",
             Self::ToolListFailed => "tool_list_failed",
+            Self::ConnectionLost => "connection_lost",
         }
     }
 }
@@ -109,6 +116,15 @@ impl McpConnectionFailure {
     #[must_use]
     pub const fn reason_code(&self) -> &'static str {
         self.reason.as_str()
+    }
+
+    pub(super) fn connection_lost(config: &McpServerConfig) -> Self {
+        Self {
+            config: Box::new(config.clone()),
+            stage: McpFailureStage::Connection,
+            reason: McpFailureReason::ConnectionLost,
+            detail: "server closed the connection".to_string(),
+        }
     }
 
     /// Safe detail followed by the configured hint, when present.
