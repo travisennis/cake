@@ -31,8 +31,8 @@ use crate::config::model::ResolvedModelConfig;
 use crate::config::output_schema::{OutputSchema, OutputSchemaError};
 use crate::hooks::{HookRunner, ToolHookPlan};
 use crate::session_telemetry::{
-    AgentRunnerTelemetryEvent, CompensationEventTelemetry, CompensationKind,
-    RetryScheduledTelemetry, ToolCallTelemetry,
+    AgentRunnerTelemetryEvent, CompensationEventTelemetry, CompensationKind, ProviderTermination,
+    RetryScheduledTelemetry, TerminationClassification, ToolCallTelemetry,
 };
 use crate::types::compaction::SkillRead;
 use crate::types::session::MessageData;
@@ -319,38 +319,29 @@ impl Agent {
     /// Send one prebuilt request body for exact request reuse.
     ///
     /// This path never executes tools. A returned tool call is an error, not a
-    /// dispatch, whatever `tool_choice` the captured request carries.
+    /// dispatch, whatever `tool_choice` the captured request carries. A
+    /// successful response with no final assistant message receives one
+    /// semantic continuation unless the provider reported terminal completion,
+    /// refusal, or content filtering.
     pub async fn send_reused(&mut self, request: Vec<u8>) -> anyhow::Result<String> {
-        let turn = self
-            .runner
-            .fixed_turn(&self.config, self.session_id, request)
-            .await?;
-        self.turn_count = self.turn_count.saturating_add(1);
-        if let Some(reported) = turn.usage {
-            accumulate_usage(&mut self.total_usage, Some(&reported.usage));
-            self.last_usage = Some(reported.usage);
-        }
-        if turn
-            .items
-            .iter()
-            .any(|item| matches!(item, ConversationItem::FunctionCall { .. }))
-        {
-            anyhow::bail!(
-                "Reused request returned a tool call; refusing to execute it. The request capture may be incompatible."
-            );
-        }
-        let message = turn
-            .items
-            .iter()
-            .rev()
-            .find_map(|item| match item {
-                ConversationItem::Message {
-                    role: Role::Assistant,
-                    content,
-                    ..
-                } => Some(content.clone()),
-                _ => None,
-            })
+        let first = self.run_reused_attempt(request.clone()).await?;
+        let turn = if Self::reused_assistant_text(&first).is_some() {
+            first
+        } else if Self::reuse_continuation_allowed(first.termination.as_ref()) {
+            let continuation = crate::clients::request_body::append_user_message(
+                &request,
+                self.config.model_config.api_type.as_str(),
+                SEMANTIC_RECOVERY_PROMPT,
+            )
+            .map_err(|detail| {
+                anyhow::anyhow!("Reused request could not append a semantic continuation: {detail}")
+            })?;
+            self.run_reused_attempt(continuation).await?
+        } else {
+            anyhow::bail!("Reused request returned no final assistant message");
+        };
+        let message = Self::reused_assistant_text(&turn)
+            .map(str::to_owned)
             .ok_or_else(|| anyhow::anyhow!("Reused request returned no final assistant message"))?;
         let Some(schema) = self.output_schema.clone() else {
             return Ok(message);
@@ -369,6 +360,50 @@ impl Agent {
             .into());
         }
         Ok(trimmed.to_string())
+    }
+
+    async fn run_reused_attempt(&mut self, request: Vec<u8>) -> anyhow::Result<TurnResult> {
+        let turn = self
+            .runner
+            .fixed_turn(&self.config, self.session_id, request)
+            .await?;
+        self.turn_count = self.turn_count.saturating_add(1);
+        if let Some(reported) = turn.usage {
+            accumulate_usage(&mut self.total_usage, Some(&reported.usage));
+            self.last_usage = Some(reported.usage);
+        }
+        if turn
+            .items
+            .iter()
+            .any(|item| matches!(item, ConversationItem::FunctionCall { .. }))
+        {
+            anyhow::bail!(
+                "Reused request returned a tool call; refusing to execute it. The request capture may be incompatible."
+            );
+        }
+        Ok(turn)
+    }
+
+    fn reused_assistant_text(turn: &TurnResult) -> Option<&str> {
+        turn.items.iter().rev().find_map(|item| match item {
+            ConversationItem::Message {
+                role: Role::Assistant,
+                content,
+                ..
+            } => Some(content.as_str()),
+            _ => None,
+        })
+    }
+
+    fn reuse_continuation_allowed(termination: Option<&ProviderTermination>) -> bool {
+        termination.is_none_or(|termination| {
+            matches!(
+                termination.classification,
+                TerminationClassification::Unknown
+                    | TerminationClassification::Incomplete
+                    | TerminationClassification::TokenLimit
+            )
+        })
     }
 
     /// Project the live conversation exactly as the coming turn will send it,
