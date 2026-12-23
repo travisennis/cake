@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
-use crate::config::mcp::McpServerConfig;
+use crate::config::mcp::{McpServerConfig, valid_env_name};
 use crate::supervisor::SupervisedChild;
 
 use crate::clients::mcp::failure::{ConnectFailure, McpFailureReason};
@@ -111,6 +111,35 @@ impl RequestError {
             Self::Protocol(_) => "protocol error",
         }
     }
+}
+
+fn apply_environment(
+    command: &mut Command,
+    config: &McpServerConfig,
+) -> Result<(), ConnectFailure> {
+    for (key, value) in &config.env {
+        let Some(reference) = value.strip_prefix("${") else {
+            command.env(key, value);
+            continue;
+        };
+        let name = reference
+            .strip_suffix('}')
+            .filter(|name| valid_env_name(name))
+            .ok_or_else(|| {
+                ConnectFailure::spawn(
+                    McpFailureReason::SpawnFailed,
+                    format!("invalid environment reference for {key}"),
+                )
+            })?;
+        let resolved = std::env::var_os(name).ok_or_else(|| {
+            ConnectFailure::spawn(
+                McpFailureReason::SpawnFailed,
+                format!("environment variable {name} required for {key} is unset"),
+            )
+        })?;
+        command.env(key, resolved);
+    }
+    Ok(())
 }
 
 fn spawn_failure(error: &std::io::Error) -> ConnectFailure {
@@ -333,9 +362,9 @@ impl McpClient {
     /// cannot be captured.
     pub(super) fn start(config: &McpServerConfig, cwd: &Path) -> Result<Self, ConnectFailure> {
         let mut command = Command::new(&config.command);
+        apply_environment(&mut command, config)?;
         command
             .args(&config.args)
-            .envs(&config.env)
             .env("AGENT", "cake")
             .env("AI_AGENT", "cake")
             .current_dir(cwd)

@@ -720,6 +720,22 @@ Cake reads these sources in increasing precedence:
 
 Later files replace earlier servers with the same name. Relative `--mcp-config` paths resolve from the invocation directory. A missing global or project file is ignored; a missing, unreadable, or malformed `--mcp-config` file is an input error and exits `3`. A malformed auto-discovered file, an unsupported transport, and an invalid server entry produce a warning and are skipped. `--no-project-config` also ignores an explicit `--mcp-config` path inside a checkout's `.cake/` tree.
 
+Use a whole `${NAME}` value in a server's `env` map to copy a variable from Cake's environment at launch. The key names the variable the server receives. For example, this entry renames one variable, forwards another under the same name, and sets a literal region.
+
+```json
+{
+  "env": {
+    "API_KEY": "${MY_SERVICE_API_KEY}",
+    "ACCOUNT": "${ACCOUNT}",
+    "REGION": "us-east-1"
+  }
+}
+```
+
+Values beginning with `${` are reserved for references. The name must match `[A-Za-z_][A-Za-z0-9_]*` and the closing brace must end the value. A malformed reference or unset variable prevents only that server from starting. An empty variable is set. Other values stay literal, including `Bearer ${TOKEN}`. Cake performs one lookup without shell evaluation or recursive expansion. It leaves `command` and `args` unchanged.
+
+Quote references in the shell, for example `--env 'API_KEY=${MY_SERVICE_API_KEY}'`, so `cake mcp add` stores the reference. Servers still inherit Cake's environment, including the original variable when you rename it. Only launch servers you trust.
+
 A server entry supports `command` (required), `args`, `env` (additional environment variables; values are never logged), `disabled`, `timeout_secs` (per request, default 60, clamped to 1--3600), `description` (one line shown in the model's MCP server summary), `hint` (optional display-only remediation guidance for a human), and `exposure`. `hint` must be single-line text of at most 200 characters without control characters; an invalid hint skips the entry with the same configuration warning as other invalid fields. Cake never sends a hint to the model, executes it, derives an authentication failure from it, or starts a login flow. `exposure` is one of:
 
 - `deferred` (default): the server is not started at invocation time. The prompt shows only the server name and description, with the tools marked as loading on demand; the first `ToolSearch` that can use the server connects it and builds the searchable catalog. The prompt names the server so the model knows a search is worthwhile.
