@@ -337,7 +337,7 @@ impl Agent {
             if let Some(pressure) = verdict.pressure {
                 return Err(context_pressure_error(self.session_id, pressure).into());
             }
-            if let Some(message) = Self::reused_assistant_text(&turn)
+            if let Some(message) = Self::reused_assistant_messages(&turn).next_back()
                 && !verdict.marks_incomplete()
             {
                 return Self::validate_reused_output(self.output_schema.as_deref(), message);
@@ -346,9 +346,10 @@ impl Agent {
                 anyhow::bail!("Reused request returned no final assistant message");
             }
             continuation_used = true;
-            let continuation = crate::clients::request_body::append_user_message(
+            let continuation = crate::clients::request_body::append_continuation(
                 &request,
                 self.config.model_config.api_type.as_str(),
+                Self::reused_assistant_messages(&turn),
                 SEMANTIC_RECOVERY_PROMPT,
             )
             .map_err(|detail| {
@@ -380,8 +381,8 @@ impl Agent {
         Ok(turn)
     }
 
-    fn reused_assistant_text(turn: &TurnResult) -> Option<&str> {
-        turn.items.iter().rev().find_map(|item| match item {
+    fn reused_assistant_messages(turn: &TurnResult) -> impl DoubleEndedIterator<Item = &str> {
+        turn.items.iter().filter_map(|item| match item {
             ConversationItem::Message {
                 role: Role::Assistant,
                 content,
