@@ -670,6 +670,7 @@ fn apply_stream_error_event(
         .map(|usage| map_usage(usage, response_id));
     Err(anyhow::Error::new(ResponsesStreamFailed {
         metadata,
+        retry_forbidden: false,
         reported_usage,
     }))
 }
@@ -712,6 +713,7 @@ fn apply_response_failed(event: &serde_json::Value) -> anyhow::Result<()> {
 
     Err(anyhow::Error::new(ResponsesStreamFailed {
         metadata,
+        retry_forbidden: false,
         reported_usage,
     }))
 }
@@ -733,6 +735,7 @@ fn stream_parse_error(error: anyhow::Error, accumulator: &StreamAccumulator) -> 
 /// the structured fields inform telemetry and retry policy.
 #[derive(Debug, thiserror::Error)]
 pub(super) struct ResponsesStreamFailed {
+    pub(super) retry_forbidden: bool,
     pub(super) metadata: ResponsesFailedMetadata,
     pub(super) reported_usage: Option<ReportedUsage>,
 }

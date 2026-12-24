@@ -516,6 +516,9 @@ impl Agent {
             {
                 Ok(turn) => turn,
                 Err(error) => {
+                    if provider_forbids_recovery(&error) {
+                        return Err(error);
+                    }
                     let Some(pressure) = termination::pressure_from_error(&error) else {
                         return Err(error);
                     };
@@ -1540,11 +1543,21 @@ impl Agent {
     }
 }
 
+fn provider_forbids_recovery(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::exit_code::ApiError>()
+        .is_some_and(|failure| failure.retry_forbidden)
+        || error
+            .downcast_ref::<crate::clients::responses::ResponsesStreamFailed>()
+            .is_some_and(|failure| failure.retry_forbidden)
+}
+
 fn is_native_constraint_rejection(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<crate::exit_code::ApiError>()
         .is_some_and(|api_error| {
-            api_error.status == 400
+            !api_error.retry_forbidden
+                && api_error.status == 400
                 && api_error.input_overflow.is_none()
                 && api_error.body_read_failure.is_none()
         })
@@ -1570,7 +1583,10 @@ fn is_image_rejection(error: &anyhow::Error) -> bool {
     let Some(api_error) = error.downcast_ref::<crate::exit_code::ApiError>() else {
         return false;
     };
-    if api_error.input_overflow.is_some() || api_error.body_read_failure.is_some() {
+    if api_error.retry_forbidden
+        || api_error.input_overflow.is_some()
+        || api_error.body_read_failure.is_some()
+    {
         return false;
     }
     if !matches!(api_error.status, 400 | 413 | 415 | 422) {

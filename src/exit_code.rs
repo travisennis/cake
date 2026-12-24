@@ -44,6 +44,8 @@ pub mod code {
 pub struct ApiError {
     /// The HTTP status code from the API response.
     pub status: u16,
+    /// Whether the provider explicitly prohibited another attempt.
+    pub retry_forbidden: bool,
     /// The formatted error body (model name + response text).
     pub body: String,
     /// The provider's parsed input overflow, when the failure was a genuine
