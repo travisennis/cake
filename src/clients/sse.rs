@@ -38,28 +38,23 @@ impl SseDecoder {
         chunk: &[u8],
         on_event: &mut impl FnMut(&str) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
-        self.pending.extend_from_slice(chunk);
-        loop {
-            if self.skip_lf {
-                if self.pending.is_empty() {
-                    break;
-                }
-                self.skip_lf = false;
-                if self.pending.first() == Some(&b'\n') {
-                    self.pending.drain(..1);
-                }
+        let mut line = std::mem::take(&mut self.pending);
+        let mut start = 0;
+        for (index, &byte) in chunk.iter().enumerate() {
+            if std::mem::take(&mut self.skip_lf) && byte == b'\n' {
+                start = index + 1;
+                continue;
             }
-            let Some((index, terminator)) =
-                self.pending.iter().enumerate().find_map(|(index, byte)| {
-                    matches!(byte, b'\n' | b'\r').then_some((index, *byte))
-                })
-            else {
-                break;
-            };
-            let line = self.pending.drain(..=index).collect::<Vec<_>>();
-            self.process_line(&line[..index], on_event)?;
-            self.skip_lf = terminator == b'\r';
+            if matches!(byte, b'\r' | b'\n') {
+                line.extend_from_slice(&chunk[start..index]);
+                self.process_line(&line, on_event)?;
+                line.clear();
+                self.skip_lf = byte == b'\r';
+                start = index + 1;
+            }
         }
+        line.extend_from_slice(&chunk[start..]);
+        self.pending = line;
         Ok(())
     }
 
@@ -84,7 +79,6 @@ impl SseDecoder {
         line: &[u8],
         on_event: &mut impl FnMut(&str) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() {
             return self.dispatch(on_event);
         }
