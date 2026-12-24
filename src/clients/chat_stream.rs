@@ -308,5 +308,6 @@ fn finish(accumulator: ChatStreamAccumulator) -> anyhow::Result<TurnResult> {
         response_model: chat_response.model,
         consumed_sources: Vec::new(),
         streamed_text,
+        streamed_message_ids: Vec::new(),
     })
 }

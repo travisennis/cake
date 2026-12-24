@@ -56,3 +56,9 @@ impl ProviderStreamSink for MessageDeltaSink {
         Ok(())
     }
 }
+
+impl MessageDeltaSink {
+    pub(super) fn take_ids(&mut self) -> Vec<Option<String>> {
+        std::mem::take(&mut self.ids)
+    }
+}

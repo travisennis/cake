@@ -168,6 +168,7 @@ pub(super) async fn parse_response(
         response_model: chat_response.model,
         consumed_sources: Vec::new(),
         streamed_text: false,
+        streamed_message_ids: Vec::new(),
     })
 }
 

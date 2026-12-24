@@ -213,6 +213,7 @@ fn parse_json_response(body: &[u8]) -> anyhow::Result<TurnResult> {
         response_model,
         consumed_sources: Vec::new(),
         streamed_text: false,
+        streamed_message_ids: Vec::new(),
     })
 }
 
@@ -873,6 +874,7 @@ fn finalize_stream(mut accumulator: StreamAccumulator) -> anyhow::Result<TurnRes
         response_model: api_response.model,
         consumed_sources: Vec::new(),
         streamed_text,
+        streamed_message_ids: Vec::new(),
     })
 }
 

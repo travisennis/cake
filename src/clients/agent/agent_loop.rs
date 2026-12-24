@@ -223,6 +223,7 @@ impl Agent {
                 items,
                 consumed_sources,
                 streamed_text,
+                streamed_message_ids,
                 ..
             } = turn;
 
@@ -236,7 +237,12 @@ impl Agent {
                 verdict: &verdict,
             };
             if let Some(document) = self
-                .process_turn(function_calls, turn_context, streamed_text)
+                .process_turn(
+                    function_calls,
+                    turn_context,
+                    streamed_text,
+                    &streamed_message_ids,
+                )
                 .await?
             {
                 self.refresh_request_capture();
@@ -535,7 +541,7 @@ impl Agent {
                     "Discarding a response classified as context pressure"
                 );
                 if turn.streamed_text {
-                    self.stream_message_aborted()?;
+                    self.stream_message_aborted(&turn.streamed_message_ids)?;
                 }
                 self.recover_from_context_pressure(pressure, state, compaction)
                     .await?;
@@ -628,6 +634,7 @@ impl Agent {
         function_calls: Vec<FunctionCall>,
         context: TurnContext<'_>,
         streamed_text: bool,
+        streamed_message_ids: &[Option<String>],
     ) -> anyhow::Result<Option<String>> {
         let TurnContext {
             state,
@@ -636,7 +643,13 @@ impl Agent {
             verdict,
         } = context;
         if function_calls.is_empty() {
-            return self.handle_final_message(state, provider_turn_start, verdict, streamed_text);
+            return self.handle_final_message(
+                state,
+                provider_turn_start,
+                verdict,
+                streamed_text,
+                streamed_message_ids,
+            );
         }
 
         if state.turn_mode().tools_disabled() {
@@ -655,12 +668,13 @@ impl Agent {
         provider_turn_start: usize,
         verdict: &TerminationVerdict,
         streamed_text: bool,
+        streamed_message_ids: &[Option<String>],
     ) -> anyhow::Result<Option<String>> {
         let message = self
             .conversation
             .resolve_assistant_message_from(provider_turn_start);
         if message.is_none() && streamed_text {
-            self.stream_message_aborted()?;
+            self.stream_message_aborted(streamed_message_ids)?;
         }
         if message.is_none() || verdict.marks_incomplete() {
             if state.begin_semantic_recovery(verdict) {
@@ -1415,6 +1429,9 @@ impl Agent {
                     .map(|sink| sink as &mut dyn ProviderStreamSink),
             )
             .await?;
+        if let Some(sink) = message_deltas.as_mut() {
+            turn.streamed_message_ids = sink.take_ids();
+        }
         self.record_request_measurement(
             turn.usage.as_ref(),
             history.len(),
