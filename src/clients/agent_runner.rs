@@ -654,6 +654,7 @@ impl AgentRunner {
     where
         F: FnMut(AgentRunnerTelemetryEvent),
     {
+        let retry_forbidden = retry::response_forbids_retry(response.headers());
         let parse_result = {
             let clock = in_flight.first_token.clone();
             let inner = delta_sink
@@ -752,6 +753,9 @@ impl AgentRunner {
 
         match parse_result {
             Ok(turn) => AttemptResult::Completed(turn),
+            Err(parse_error) if retry_forbidden => {
+                AttemptResult::Terminal(parse_error.into_error())
+            },
             Err(parse_error) if body_read_transport => {
                 self.schedule_transport_retry(
                     parse_error.into_error(),

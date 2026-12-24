@@ -167,7 +167,11 @@ impl ChatStreamAccumulator {
             self.content.push_str(&content);
             self.emit_content(&content, sink)?;
         }
-        if let Some(reasoning) = delta.reasoning_content.or(delta.reasoning) {
+        let reasoning = delta
+            .reasoning_content
+            .filter(|text| !text.is_empty())
+            .or_else(|| delta.reasoning.filter(|text| !text.is_empty()));
+        if let Some(reasoning) = reasoning {
             self.reasoning.push_str(&reasoning);
         }
         if let Some(refusal) = delta.refusal {
@@ -199,8 +203,12 @@ impl ChatStreamAccumulator {
                 part.id = id;
             }
             if let Some(function) = call.function {
-                if let Some(name) = function.name {
-                    part.name.push_str(&name);
+                if let Some(name) = function.name.filter(|name| !name.is_empty()) {
+                    if part.name.is_empty() || name.starts_with(&part.name) {
+                        part.name = name;
+                    } else {
+                        part.name.push_str(&name);
+                    }
                 }
                 if let Some(arguments) = function.arguments {
                     part.arguments.push_str(&arguments);

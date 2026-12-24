@@ -11,8 +11,7 @@ use crate::types::{MessageAbortedData, MessageDeltaData, StreamRecord, Timestamp
 pub(super) struct MessageDeltaSink {
     sink: StreamSink,
     task_id: String,
-    id: Option<String>,
-    emitted: bool,
+    ids: Vec<Option<String>>,
 }
 
 impl MessageDeltaSink {
@@ -20,8 +19,7 @@ impl MessageDeltaSink {
         Self {
             sink,
             task_id,
-            id: None,
-            emitted: false,
+            ids: Vec::new(),
         }
     }
 }
@@ -31,29 +29,30 @@ impl ProviderStreamSink for MessageDeltaSink {
         if delta.is_empty() {
             return Ok(());
         }
-        if self.id.as_deref() != id {
-            self.id = id.map(str::to_owned);
+        let id = id.map(str::to_owned);
+        if !self.ids.contains(&id) {
+            self.ids.push(id.clone());
         }
-        self.emitted = true;
         self.sink
             .emit(&StreamRecord::MessageDelta(MessageDeltaData {
                 task_id: self.task_id.clone(),
                 delta: delta.to_string(),
-                id: self.id.clone(),
+                id,
                 timestamp: Timestamp::now(),
             }))
     }
 
     fn abort(&mut self) -> anyhow::Result<()> {
-        if !self.emitted {
-            return Ok(());
+        let ids = std::mem::take(&mut self.ids);
+        let timestamp = Timestamp::now();
+        for id in ids {
+            self.sink
+                .emit(&StreamRecord::MessageAborted(MessageAbortedData {
+                    task_id: self.task_id.clone(),
+                    id,
+                    timestamp,
+                }))?;
         }
-        self.emitted = false;
-        self.sink
-            .emit(&StreamRecord::MessageAborted(MessageAbortedData {
-                task_id: self.task_id.clone(),
-                id: self.id.take(),
-                timestamp: Timestamp::now(),
-            }))
+        Ok(())
     }
 }
