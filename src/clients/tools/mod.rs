@@ -285,10 +285,21 @@ mod file_replace;
 mod file_replace {
     use std::path::Path;
 
+    use crate::clients::tools::file_access::RegularFile;
+
+    pub(super) struct ReadSnapshot;
+
+    impl ReadSnapshot {
+        pub(super) fn from_read(_file: &RegularFile, _content: &[u8]) -> Self {
+            Self
+        }
+    }
+
     pub(super) fn replace_file(
         target: &Path,
         _content: &[u8],
         _create_parents: bool,
+        _expected: Option<&ReadSnapshot>,
     ) -> Result<(), String> {
         Err(format!(
             "Cannot replace '{}': safe file replacement requires a supported Unix platform.",

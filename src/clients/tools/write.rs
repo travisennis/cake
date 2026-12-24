@@ -63,7 +63,7 @@ pub(super) fn execute_write(
 
     let file_existed = path.exists();
 
-    replace_file(&path, args.content.as_bytes(), true)
+    replace_file(&path, args.content.as_bytes(), true, None)
         .map_err(|e| format!("Failed to write file '{}': {e}", path.display()))?;
 
     let bytes_written = args.content.len();

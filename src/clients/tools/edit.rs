@@ -6,7 +6,7 @@ use std::path::Path;
 
 use crate::clients::tools::{
     ToolContext, contains_null_byte, decode_utf8, file_access,
-    file_replace::replace_file,
+    file_replace::{ReadSnapshot, replace_file},
     read_tracker::{ReadObservation, ReadStatus},
     repair_json_args, resolve_path_for_write_scheduling, validate_path_for_write,
 };
@@ -163,7 +163,7 @@ pub(super) fn execute_edit(
 
     let path = validate_path_for_write(tool_context, &args.path)?;
     let read_status = tool_context.read_status(&path);
-    let content = read_edit_file(&path, &tool_context.limits)?;
+    let EditFile { content, snapshot } = read_edit_file(&path, &tool_context.limits)?;
 
     let (bom, content) = strip_bom(&content);
 
@@ -199,7 +199,7 @@ pub(super) fn execute_edit(
 
     let new_content = restore_bom(new_content, bom);
 
-    replace_file(&path, new_content.as_bytes(), false)
+    replace_file(&path, new_content.as_bytes(), false, Some(&snapshot))
         .map_err(|e| format!("Failed to write file '{}': {e}", path.display()))?;
     tool_context.record_edit(&path);
 
@@ -230,6 +230,11 @@ pub(super) fn execute_edit(
     })
 }
 
+struct EditFile {
+    content: String,
+    snapshot: ReadSnapshot,
+}
+
 fn validate_edit_count(edits: &[Edit]) -> Result<(), String> {
     if edits.is_empty() {
         return Err("No edits provided. At least one edit is required.".to_string());
@@ -249,11 +254,13 @@ fn validate_edit_count(edits: &[Edit]) -> Result<(), String> {
 fn read_edit_file(
     path: &Path,
     limits: &crate::config::settings::ToolLimits,
-) -> Result<String, String> {
+) -> Result<EditFile, String> {
     let file = file_access::open_regular_file(path)?;
     validate_edit_metadata(path, &file.metadata, limits.edit_max_file_bytes)?;
     let file_bytes = read_edit_bytes(path, &file.file, limits.edit_max_file_bytes)?;
-    validate_edit_bytes(path, &file_bytes)
+    let content = validate_edit_bytes(path, &file_bytes)?;
+    let snapshot = ReadSnapshot::from_read(&file, &file_bytes);
+    Ok(EditFile { content, snapshot })
 }
 
 fn validate_edit_metadata(

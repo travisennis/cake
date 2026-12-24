@@ -218,6 +218,10 @@ impl ParentDirectory {
         self.open_target_for_write()
     }
 
+    pub(super) fn open_regular_file_for_read(&self) -> io::Result<RegularFile> {
+        self.open_target_as_regular(libc::O_RDONLY)
+    }
+
     pub(super) fn create_new_file(&self, name: &str) -> io::Result<File> {
         self.create_entry(name)
     }
@@ -317,8 +321,12 @@ impl ParentDirectory {
     }
 
     fn open_target_for_write(&self) -> io::Result<RegularFile> {
+        self.open_target_as_regular(libc::O_WRONLY)
+    }
+
+    fn open_target_as_regular(&self, access: libc::c_int) -> io::Result<RegularFile> {
         let name = os_str_cstring(&self.target_name)?;
-        let file = open_at_no_follow(&self.directory, &name, libc::O_WRONLY)?;
+        let file = open_at_no_follow(&self.directory, &name, access)?;
         let metadata = file.metadata()?;
         if metadata.is_file() {
             Ok(RegularFile { file, metadata })
