@@ -148,6 +148,14 @@ impl ProviderAttemptError {
         self.0.responses_failed.as_deref()
     }
 
+    pub(super) fn into_nonretryable_error(self) -> anyhow::Error {
+        let mut error = self.into_error();
+        if let Some(failed) = error.downcast_mut::<ResponsesStreamFailed>() {
+            failed.retry_forbidden = true;
+        }
+        error
+    }
+
     pub(super) fn into_error(self) -> anyhow::Error {
         self.0.error
     }

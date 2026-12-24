@@ -756,13 +756,7 @@ impl AgentRunner {
         match parse_result {
             Ok(turn) => AttemptResult::Completed(turn),
             Err(parse_error) if retry_forbidden => {
-                let mut error = parse_error.into_error();
-                if let Some(failed) =
-                    error.downcast_mut::<crate::clients::responses::ResponsesStreamFailed>()
-                {
-                    failed.retry_forbidden = true;
-                }
-                AttemptResult::Terminal(error)
+                AttemptResult::Terminal(parse_error.into_nonretryable_error())
             },
             Err(parse_error) if body_read_transport => {
                 self.schedule_transport_retry(
