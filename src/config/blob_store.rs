@@ -1267,6 +1267,7 @@ pub fn blob_diagnostics(sessions_dir: &Path) -> anyhow::Result<BlobDiagnostics> 
 /// What one scan of a session file found, even when parsing stopped early.
 struct SessionReferenceScan {
     referenced: BTreeSet<ContentId>,
+    text_references: BTreeSet<ContentId>,
     error: Option<String>,
     complete: bool,
 }
@@ -1275,6 +1276,7 @@ impl SessionReferenceScan {
     const fn new() -> Self {
         Self {
             referenced: BTreeSet::new(),
+            text_references: BTreeSet::new(),
             error: None,
             complete: true,
         }
@@ -1451,9 +1453,12 @@ fn collect_record_content_ids(
     line_number: usize,
     scan: &mut SessionReferenceScan,
 ) {
-    for value in record.content_ids() {
-        match ContentId::parse(value) {
+    for reference in record.content_references() {
+        match ContentId::parse(reference.id) {
             Ok(id) => {
+                if reference.output_text {
+                    scan.text_references.insert(id.clone());
+                }
                 scan.referenced.insert(id);
             },
             Err(error) => scan.fail(format!(
@@ -1568,7 +1573,8 @@ fn diagnose_session_blobs(
     }
 
     if report.directory_error.is_none() {
-        let (missing, corrupt) = reference_problems(blob_dir, &scan.referenced, &files);
+        let (missing, corrupt) =
+            reference_problems(blob_dir, &scan.referenced, &scan.text_references, &files);
         report.missing_references = missing;
         report.corrupt_references = corrupt;
     }
@@ -1601,6 +1607,7 @@ fn apply_blob_inventory(
 fn reference_problems(
     blob_dir: &Path,
     referenced: &BTreeSet<ContentId>,
+    text_references: &BTreeSet<ContentId>,
     files: &[BlobFile],
 ) -> (Vec<MissingBlobReference>, Vec<CorruptBlobReference>) {
     let seen = files
@@ -1620,8 +1627,7 @@ fn reference_problems(
     let corrupt = seen
         .into_iter()
         .filter_map(|id| {
-            store
-                .read_verified(id)
+            verify_reference(&store, blob_dir, id, text_references.contains(id))
                 .err()
                 .map(|error| CorruptBlobReference {
                     digest: id.to_string(),
@@ -1631,6 +1637,24 @@ fn reference_problems(
         })
         .collect();
     (missing, corrupt)
+}
+
+fn verify_reference(
+    store: &BlobStore,
+    blob_dir: &Path,
+    id: &ContentId,
+    output_text: bool,
+) -> anyhow::Result<()> {
+    let bytes = store.read_verified(id)?;
+    if output_text {
+        std::str::from_utf8(&bytes).map_err(|error| {
+            anyhow::anyhow!(
+                "blob '{id}' at '{}' is not valid UTF-8: {error}",
+                blob_dir.join(id.as_str()).display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 fn sort_reference_problems(report: &mut SessionBlobDiagnostics) {
