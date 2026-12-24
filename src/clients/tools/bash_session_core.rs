@@ -280,14 +280,13 @@ impl SessionRegistry {
         Ok(id)
     }
 
-    /// Transfer a spawned child and its sandbox resources to the registry.
+    /// Transfer a spawned child to the registry.
     /// The worker holds only a weak reference back to the registry, so dropping
     /// the final context aborts every live worker and kills its process group.
     pub fn attach_process(
         &self,
         id: &str,
         child: SupervisedChild,
-        sandbox_guard: Option<super::sandbox::SandboxGuard>,
         hard_wall: Duration,
     ) -> Result<(), String> {
         let group = child.group();
@@ -309,7 +308,7 @@ impl SessionRegistry {
         let registry = Arc::downgrade(&self.0);
         let id_owned = id.to_owned();
         let worker = tokio::spawn(async move {
-            run_process(child, sandbox_guard, registry, id_owned, deadline, kill_rx).await;
+            run_process(child, registry, id_owned, deadline, kill_rx).await;
         });
         session.phase = SessionPhase::Running(RunningSession {
             abort: worker.abort_handle(),
@@ -541,7 +540,6 @@ impl SessionRegistry {
 
 async fn run_process(
     mut child: SupervisedChild,
-    sandbox_guard: Option<super::sandbox::SandboxGuard>,
     registry: std::sync::Weak<Mutex<RegistryInner>>,
     id: String,
     deadline: Instant,
@@ -577,7 +575,6 @@ async fn run_process(
         drop(tokio::time::timeout(CAPTURE_DRAIN_TIMEOUT, &mut capture).await);
         capture.abort();
     }
-    drop(sandbox_guard);
     if let Some(inner) = registry.upgrade() {
         SessionRegistry(inner).finish(&id, status, termination, Instant::now());
     }

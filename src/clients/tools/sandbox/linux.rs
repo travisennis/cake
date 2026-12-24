@@ -7,7 +7,7 @@
 //! `CommandExt::pre_exec` only to restrict the child process after `fork()` and
 //! before `exec()`.
 
-use crate::clients::tools::sandbox::{SandboxConfig, SandboxGuard, SandboxStrategy};
+use crate::clients::tools::sandbox::{SandboxConfig, SandboxStrategy};
 
 #[derive(Debug, PartialEq, Eq)]
 enum EnforcementFailure {
@@ -137,7 +137,7 @@ impl SandboxStrategy for LandlockSandbox {
         &self,
         command: &mut tokio::process::Command,
         config: &SandboxConfig,
-    ) -> Result<SandboxGuard, String> {
+    ) -> Result<(), String> {
         let mut ruleset = Some(Self::prepare_ruleset(config)?);
         // SAFETY: all path lookup, allocation, error formatting, ruleset
         // creation, and rule insertion happened above in the parent. After
@@ -154,6 +154,6 @@ impl SandboxStrategy for LandlockSandbox {
             });
         }
 
-        Ok(SandboxGuard::empty())
+        Ok(())
     }
 }

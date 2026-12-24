@@ -6,14 +6,12 @@
 //! explicitly allowed.
 
 use crate::clients::tools::sandbox::{
-    SCM_READ_PREFIXES, SandboxConfig, SandboxGuard, SandboxPolicy, SandboxStrategy,
+    SCM_READ_PREFIXES, SandboxConfig, SandboxPolicy, SandboxStrategy,
 };
-use crate::clients::tools::secure_temp_dir::secure_temp_dir;
 use std::ffi::{OsStr, OsString};
-use std::io::Write;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Output, Stdio};
+use std::process::{ExitStatus, Stdio};
 use std::sync::OnceLock;
 
 /// macOS sandbox strategy using sandbox-exec
@@ -45,54 +43,13 @@ impl MacOsSandbox {
     }
 
     fn probe_can_apply_profile() -> SandboxProfileProbe {
-        let tmp_dir = match secure_temp_dir() {
-            Ok(dir) => dir,
-            Err(e) => {
-                let failure = format!("failed to create sandbox profile probe directory: {e}");
-                tracing::warn!("{failure}");
-                return SandboxProfileProbe::unavailable(failure);
-            },
-        };
-        Self::probe_can_apply_profile_in(tmp_dir, |profile_path| {
-            std::process::Command::new("/usr/bin/sandbox-exec")
-                .arg("-f")
-                .arg(profile_path)
-                .arg("/bin/echo")
-                .arg("cake-sandbox-probe")
-                .output()
-        })
-    }
-
-    fn probe_can_apply_profile_in(
-        tmp_dir: &Path,
-        run_probe: impl FnOnce(&Path) -> std::io::Result<Output>,
-    ) -> SandboxProfileProbe {
-        if let Err(e) = std::fs::create_dir_all(tmp_dir) {
-            let failure = format!("failed to create sandbox profile probe directory: {e}");
-            tracing::warn!("{failure}");
-            return SandboxProfileProbe::unavailable(failure);
-        }
-
-        let mut temp_file = match tempfile::Builder::new()
-            .prefix("cake_sandbox_probe_")
-            .suffix(".sb")
-            .tempfile_in(tmp_dir)
+        match std::process::Command::new("/usr/bin/sandbox-exec")
+            .arg("-p")
+            .arg("(version 1)\n(allow default)\n")
+            .arg("/bin/echo")
+            .arg("cake-sandbox-probe")
+            .output()
         {
-            Ok(file) => file,
-            Err(e) => {
-                let failure = format!("failed to create sandbox profile probe file: {e}");
-                tracing::warn!("{failure}");
-                return SandboxProfileProbe::unavailable(failure);
-            },
-        };
-
-        if let Err(e) = temp_file.write_all(b"(version 1)\n(allow default)\n") {
-            let failure = format!("failed to write sandbox profile probe file: {e}");
-            tracing::warn!("{failure}");
-            return SandboxProfileProbe::unavailable(failure);
-        }
-
-        match run_probe(temp_file.path()) {
             Ok(output) if output.status.success() => SandboxProfileProbe::available(),
             Ok(output) => {
                 let failure =
@@ -273,7 +230,7 @@ impl MacOsSandbox {
         profile.blank();
     }
 
-    /// Generate a deny-default sandbox profile (.sb file content) from the configuration.
+    /// Generate a deny-default Seatbelt profile from the configuration.
     pub(super) fn generate_profile(config: &SandboxConfig) -> String {
         let mut profile = SeatbeltProfileBuilder::new();
         profile.version(1);
@@ -379,29 +336,6 @@ impl MacOsSandbox {
             profile.allow_subpath(permissions, path);
         }
     }
-
-    /// Write the profile to a temp file and return its path
-    fn write_profile_to_temp(profile: &str) -> Result<tempfile::NamedTempFile, String> {
-        let tmp_dir = secure_temp_dir()
-            .map_err(|e| format!("Failed to create sandbox profile directory: {e}"))?;
-
-        let mut temp_file = tempfile::Builder::new()
-            .prefix("cake_sandbox_")
-            .suffix(".sb")
-            .tempfile_in(tmp_dir)
-            .map_err(|e| format!("Failed to create sandbox profile temp file: {e}"))?;
-
-        temp_file
-            .write_all(profile.as_bytes())
-            .map_err(|e| format!("Failed to write sandbox profile: {e}"))?;
-
-        tracing::debug!(
-            "Generated sandbox profile at: {}",
-            temp_file.path().display()
-        );
-
-        Ok(temp_file)
-    }
 }
 
 #[derive(Debug)]
@@ -431,12 +365,9 @@ impl SandboxStrategy for MacOsSandbox {
         &self,
         command: &mut tokio::process::Command,
         config: &SandboxConfig,
-    ) -> Result<SandboxGuard, String> {
+    ) -> Result<(), String> {
         let profile = config.profile();
         tracing::debug!("Generated sandbox profile:\n{profile}");
-
-        let temp_file = Self::write_profile_to_temp(profile)?;
-        let profile_path = temp_file.path().to_path_buf();
 
         let original_args: Vec<String> = command
             .as_std()
@@ -452,7 +383,7 @@ impl SandboxStrategy for MacOsSandbox {
 
         *command = tokio::process::Command::new("/usr/bin/sandbox-exec");
 
-        command.arg("-f").arg(&profile_path);
+        command.arg("-p").arg(profile);
 
         command.arg("bash");
         for arg in original_args {
@@ -478,7 +409,7 @@ impl SandboxStrategy for MacOsSandbox {
 
         tracing::debug!("Sandboxed command configured with deny-default profile");
 
-        Ok(SandboxGuard::new(temp_file))
+        Ok(())
     }
 }
 

@@ -1010,45 +1010,17 @@ fn dedup_vec(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
     paths
 }
 
-/// Guard returned by [`SandboxStrategy::apply`] that keeps sandbox resources
-/// (e.g., temporary Seatbelt profile files on macOS) alive for the duration
-/// of command execution. When the guard is dropped, any held resources are
-/// cleaned up deterministically.
-pub(super) struct SandboxGuard {
-    _inner: Option<Box<dyn std::any::Any + Send>>,
-}
-
-impl SandboxGuard {
-    /// Create an empty guard (no cleanup needed).
-    #[cfg(target_os = "linux")]
-    pub(super) const fn empty() -> Self {
-        Self { _inner: None }
-    }
-
-    /// Create a guard that owns a cleanup resource.
-    #[cfg(target_os = "macos")]
-    pub(super) fn new<T: Send + 'static>(resource: T) -> Self {
-        Self {
-            _inner: Some(Box::new(resource)),
-        }
-    }
-}
-
 /// Platform-specific sandbox strategy trait
 pub(super) trait SandboxStrategy: Send + Sync {
     /// Wrap the given Command with sandbox restrictions.
     ///
-    /// Returns a [`SandboxGuard`] that must be kept alive for the duration
-    /// of command execution so any cleanup resources (e.g., temp profile
-    /// files on macOS) are not removed prematurely.
-    ///
-    /// On macOS: replace the command with `sandbox-exec -f <profile> bash -c <cmd>`
+    /// On macOS: replace the command with `sandbox-exec -p <profile> bash -c <cmd>`
     /// On Linux: apply Landlock rules before spawning
     fn apply(
         &self,
         command: &mut tokio::process::Command,
         config: &SandboxConfig,
-    ) -> Result<SandboxGuard, String>;
+    ) -> Result<(), String>;
 }
 
 /// Detect the appropriate sandbox strategy for the current platform.
