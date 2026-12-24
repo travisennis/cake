@@ -60,8 +60,7 @@ impl RealDirectory {
 
     pub(super) fn open_subdirectory(&self, name: &str) -> io::Result<Self> {
         let name = str_cstring(name)?;
-        let directory =
-            open_at_no_follow(&self.directory, &name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+        let directory = open_directory_at(&self.directory, &name)?;
         Ok(Self { directory })
     }
 
@@ -427,6 +426,41 @@ fn split_target_path(target: &Path) -> Result<(PathBuf, OsString), String> {
     Ok((parent_path, target_name))
 }
 
+#[cfg(all(unix, target_os = "linux"))]
+const SEARCH_DIRECTORY_ACCESS: libc::c_int = libc::O_PATH | libc::O_DIRECTORY;
+#[cfg(all(unix, target_os = "macos"))]
+const SEARCH_DIRECTORY_ACCESS: libc::c_int = libc::O_SEARCH | libc::O_DIRECTORY;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+const SEARCH_DIRECTORY_ACCESS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY;
+
+/// Open a directory for searching without requiring directory listing access.
+#[cfg(unix)]
+fn open_directory_at(directory: &File, name: &CString) -> io::Result<File> {
+    let next = open_at_no_follow(directory, name, SEARCH_DIRECTORY_ACCESS)?;
+    ensure_directory(next)
+}
+
+/// Open `/` with the same search-only access used for walked components.
+#[cfg(unix)]
+fn open_root_directory() -> io::Result<File> {
+    let root = os_str_cstring(OsStr::new("/"))?;
+    let directory = open_at_fd(libc::AT_FDCWD, &root, SEARCH_DIRECTORY_ACCESS)?;
+    ensure_directory(directory)
+}
+
+/// Reject a search-only descriptor that resolved to a symlink or non-directory.
+#[cfg(unix)]
+fn ensure_directory(directory: File) -> io::Result<File> {
+    if directory.metadata()?.is_dir() {
+        Ok(directory)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path component is not a directory",
+        ))
+    }
+}
+
 #[cfg(unix)]
 fn open_directory_without_symlinks(path: &Path, create_missing: bool) -> io::Result<File> {
     let relative = path.strip_prefix("/").map_err(|error| {
@@ -435,7 +469,7 @@ fn open_directory_without_symlinks(path: &Path, create_missing: bool) -> io::Res
             format!("safe directory opens require a canonical absolute path: {error}"),
         )
     })?;
-    let mut directory = File::open("/")?;
+    let mut directory = open_root_directory()?;
     for component in relative.components() {
         let std::path::Component::Normal(name) = component else {
             return Err(io::Error::new(
@@ -444,7 +478,7 @@ fn open_directory_without_symlinks(path: &Path, create_missing: bool) -> io::Res
             ));
         };
         let name = os_str_cstring(name)?;
-        let next = match open_at_no_follow(&directory, &name, libc::O_RDONLY | libc::O_DIRECTORY) {
+        let next = match open_directory_at(&directory, &name) {
             Ok(next) => next,
             Err(error) if error.kind() == io::ErrorKind::NotFound && create_missing => {
                 create_directory_at(&directory, &name)?
@@ -466,7 +500,7 @@ fn create_directory_at(directory: &File, name: &CString) -> io::Result<File> {
             return Err(error);
         }
     }
-    open_at_no_follow(directory, name, libc::O_RDONLY | libc::O_DIRECTORY)
+    open_directory_at(directory, name)
 }
 
 #[cfg(unix)]
@@ -519,7 +553,7 @@ fn open_without_symlinks(path: &Path) -> io::Result<File> {
             format!("safe file opens require a canonical absolute path: {error}"),
         )
     })?;
-    let mut directory = File::open("/")?;
+    let mut directory = open_root_directory()?;
     let mut components = relative.components().peekable();
     while let Some(component) = components.next() {
         let std::path::Component::Normal(name) = component else {
@@ -529,22 +563,27 @@ fn open_without_symlinks(path: &Path) -> io::Result<File> {
             ));
         };
         let name = os_str_cstring(name)?;
-        let access = if components.peek().is_some() {
-            libc::O_RDONLY | libc::O_DIRECTORY
+        directory = if components.peek().is_some() {
+            open_directory_at(&directory, &name)?
         } else {
-            libc::O_RDONLY
+            open_at_no_follow(&directory, &name, libc::O_RDONLY)?
         };
-        directory = open_at_no_follow(&directory, &name, access)?;
     }
     Ok(directory)
 }
 
 #[cfg(unix)]
 fn open_at_no_follow(directory: &File, name: &CString, access: libc::c_int) -> io::Result<File> {
+    open_at_fd(directory.as_raw_fd(), name, access)
+}
+
+#[cfg(unix)]
+fn open_at_fd(directory_fd: libc::c_int, name: &CString, access: libc::c_int) -> io::Result<File> {
     let flags = access | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    // SAFETY: `directory` owns a live descriptor, `name` is NUL-terminated,
-    // and no creation flag is set, so openat does not require a mode.
-    let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
+    // SAFETY: `directory_fd` is a live directory descriptor or `AT_FDCWD`,
+    // `name` is NUL-terminated, and no creation flag is set, so openat does
+    // not require a mode.
+    let fd = unsafe { libc::openat(directory_fd, name.as_ptr(), flags) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
