@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, BufWriter, Seek, Write},
+    io::{BufRead, BufReader, BufWriter, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
@@ -900,11 +900,13 @@ fn ensure_appendable_format(file: &File, path: &Path) -> anyhow::Result<()> {
 /// read. This runs under the writer lock, before the append handle is used, and
 /// it touches only the unterminated final line:
 ///
-/// - A [`FileTail::CompleteObject`] lost only its terminating newline, so the
-///   newline is appended and the record is kept.
-/// - A [`FileTail::Partial`] or [`FileTail::PartialUtf8`] is an incomplete
-///   fragment and is truncated. The latter is the shape left when the writer
-///   stopped inside a multibyte character.
+/// - A [`FileTail::CompleteObject`] that decodes as a current session record
+///   lost only its terminating newline, so the newline is appended and the
+///   record is kept.
+/// - A [`FileTail::Partial`], [`FileTail::PartialUtf8`], or complete JSON
+///   object that is not a current session record is an incomplete fragment and
+///   is truncated. The `PartialUtf8` shape is left when the writer stopped
+///   inside a multibyte character.
 ///
 /// Complete records are never modified, and a [`FileTail::AtBoundary`] leaves
 /// the file byte-for-byte unchanged. A malformed line that is terminated by a
@@ -924,7 +926,10 @@ fn repair_partial_tail(file: &File, path: &Path) -> anyhow::Result<()> {
     let mut handle = file;
     match tail {
         FileTail::AtBoundary => Ok(()),
-        FileTail::CompleteObject { .. } => {
+        FileTail::CompleteObject { len: tail_len } => {
+            if !complete_tail_is_session_record(file, len, tail_len, path)? {
+                return truncate_incomplete_tail(file, path, len, tail_len);
+            }
             tracing::warn!(
                 "Session file {} ends with a complete record missing its trailing newline; terminating the record",
                 path.display()
@@ -934,22 +939,57 @@ fn repair_partial_tail(file: &File, path: &Path) -> anyhow::Result<()> {
                 .with_context(|| format!("Failed to repair session file: {}", path.display()))
         },
         FileTail::Partial { len: tail_len } | FileTail::PartialUtf8 { len: tail_len } => {
-            if tail_len == len {
-                anyhow::bail!(
-                    "Session file {} has no complete record to recover; the first record was never written",
-                    path.display()
-                );
-            }
-
-            tracing::warn!(
-                "Truncating {tail_len} incomplete byte(s) from the final record of session file {}",
-                path.display()
-            );
-            handle
-                .set_len(len - tail_len)
-                .with_context(|| format!("Failed to repair session file: {}", path.display()))
+            truncate_incomplete_tail(file, path, len, tail_len)
         },
     }
+}
+
+/// Check whether an unterminated complete JSON object is a decodable session
+/// record rather than an ignored final fragment.
+fn complete_tail_is_session_record(
+    file: &File,
+    len: u64,
+    tail_len: u64,
+    path: &Path,
+) -> anyhow::Result<bool> {
+    let offset = len.checked_sub(tail_len).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Session file {} tail length {tail_len} exceeds file length {len}",
+            path.display()
+        )
+    })?;
+    let size = usize::try_from(tail_len)
+        .with_context(|| format!("Session file {} tail is too large", path.display()))?;
+    let mut bytes = vec![0; size];
+    let mut handle = file;
+    handle
+        .seek(std::io::SeekFrom::Start(offset))
+        .with_context(|| format!("Failed to read session file: {}", path.display()))?;
+    handle
+        .read_exact(&mut bytes)
+        .with_context(|| format!("Failed to read session file: {}", path.display()))?;
+    Ok(serde_json::from_slice::<SessionRecord>(&bytes).is_ok())
+}
+
+fn truncate_incomplete_tail(
+    file: &File,
+    path: &Path,
+    len: u64,
+    tail_len: u64,
+) -> anyhow::Result<()> {
+    if tail_len == len {
+        anyhow::bail!(
+            "Session file {} has no complete record to recover; the first record was never written",
+            path.display()
+        );
+    }
+
+    tracing::warn!(
+        "Truncating {tail_len} incomplete byte(s) from the final record of session file {}",
+        path.display()
+    );
+    file.set_len(len - tail_len)
+        .with_context(|| format!("Failed to repair session file: {}", path.display()))
 }
 
 fn header_error(error: HeaderError, path: &Path) -> anyhow::Error {
