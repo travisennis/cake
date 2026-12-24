@@ -62,6 +62,29 @@ pub use tools::{SandboxPolicy, resolve_linked_worktree_dirs, resolve_sandbox_pol
 /// each registry entry and queried per call (#277).
 pub use tools::repair_json_args;
 
+/// Whether a typed agent failure's `Display` may embed provider or model text.
+///
+/// Type identity lets exit-code classification settle these failures before
+/// message-pattern fallback so an untrusted payload cannot change the code.
+pub fn is_external_text_failure(cause: &(dyn std::error::Error + 'static)) -> bool {
+    cause
+        .downcast_ref::<crate::types::LimitExceededError>()
+        .is_some()
+        || cause.downcast_ref::<crate::types::CutOffError>().is_some()
+        || cause
+            .downcast_ref::<backend::ProviderStreamError>()
+            .is_some()
+        || cause
+            .downcast_ref::<backend::ResponseDecodeError>()
+            .is_some()
+        || cause
+            .downcast_ref::<backend::ResponseParseError>()
+            .is_some()
+        || cause
+            .downcast_ref::<responses::ResponsesStreamFailed>()
+            .is_some()
+}
+
 /// Return a provider-error detail that is safe for telemetry and other
 /// out-of-band sinks.
 ///

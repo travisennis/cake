@@ -68,7 +68,10 @@ fn stream_error(error: &serde_json::Value) -> anyhow::Error {
         .get("message")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("provider returned a streaming error");
-    anyhow::anyhow!("Chat Completions stream error: {message}")
+    crate::clients::backend::ProviderStreamError::new(format!(
+        "Chat Completions stream error: {message}"
+    ))
+    .into()
 }
 
 #[derive(Default)]

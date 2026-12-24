@@ -293,6 +293,10 @@ const fn classify_gate_class(class: &crate::gates::protocol::GateErrorClass) -> 
 }
 
 fn classify_error_cause(cause: &(dyn std::error::Error + 'static)) -> Option<u8> {
+    if crate::clients::is_external_text_failure(cause) {
+        return Some(code::AGENT_ERROR);
+    }
+
     if let Some(req_err) = cause.downcast_ref::<reqwest::Error>()
         && is_reqwest_api_error(req_err)
     {
