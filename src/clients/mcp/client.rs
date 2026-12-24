@@ -221,12 +221,17 @@ impl Transport {
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
-        self.pending.lock().await.insert(id, sender);
+        {
+            let mut pending = self.pending.lock().await;
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(RequestError::Closed(self.server.clone()));
+            }
+            pending.insert(id, sender);
+        }
 
         let frame = request_frame(id, method, params);
         if self.writer.send(frame).is_err() {
-            self.pending.lock().await.remove(&id);
-            self.mark_closed();
+            self.close_pending().await;
             return Err(RequestError::Closed(self.server.clone()));
         }
 
@@ -407,7 +412,7 @@ impl McpClient {
         });
 
         let tasks = vec![
-            tokio::spawn(writer_loop(receiver, stdin)),
+            tokio::spawn(writer_loop(receiver, stdin, Arc::clone(&transport))),
             tokio::spawn(reader_loop(Arc::clone(&transport), stdout)),
             tokio::spawn(stderr_loop(config.name.clone(), stderr)),
         ];
@@ -580,7 +585,7 @@ impl McpClient {
 
     /// Probe for a modern server, falling back to the legacy handshake.
     async fn probe(&self) -> Probe {
-        let params = Some(modern_meta(MODERN_PROTOCOL_VERSION));
+        let params = Some(json!({ "_meta": modern_meta(MODERN_PROTOCOL_VERSION) }));
         match self
             .transport
             .request("server/discover", params, PROBE_TIMEOUT)
@@ -836,6 +841,7 @@ fn server_info_from_discover(result: &Value) -> Option<String> {
 async fn writer_loop(
     mut receiver: mpsc::UnboundedReceiver<String>,
     mut stdin: tokio::process::ChildStdin,
+    transport: Arc<Transport>,
 ) {
     while let Some(line) = receiver.recv().await {
         if stdin.write_all(line.as_bytes()).await.is_err() {
@@ -848,6 +854,7 @@ async fn writer_loop(
             break;
         }
     }
+    transport.close_pending().await;
 }
 
 /// Read server frames until stdout closes, then fail every waiting request.
