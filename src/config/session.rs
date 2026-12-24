@@ -662,13 +662,34 @@ impl Session {
     /// [`crate::config::DataDir`] or [`crate::config::BlobStore::hydrate_session`]
     /// first.
     ///
+    /// The session path and its parent must be safe before any record is read:
+    /// a symlinked or non-regular session file and a symlinked or non-directory
+    /// parent are rejected, and the file is opened without following a final
+    /// symlink where the platform supports it.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the file cannot be opened, or if any line
-    /// cannot be parsed as valid JSON.
+    /// Returns an error if the path is unsafe, the file cannot be opened, or
+    /// any line cannot be parsed as valid JSON.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let file = fs::File::open(path)
+        validate_session_parent(path, false, "load")?;
+        validate_session_target(path, "load")?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        owner_only::apply_session_options(&mut options);
+        let file = options
+            .open(path)
             .with_context(|| format!("Failed to open session file: {}", path.display()))?;
+        if !file
+            .metadata()
+            .with_context(|| format!("Failed to inspect session file: {}", path.display()))?
+            .is_file()
+        {
+            anyhow::bail!(
+                "Failed to load session file '{}': path is not a regular file",
+                path.display()
+            );
+        }
         Self::read_from(BufReader::new(file), path)
     }
 
