@@ -2,6 +2,8 @@
 
 use std::fs::{File, Metadata};
 use std::io;
+#[cfg(unix)]
+use std::io::Read as _;
 use std::path::Path;
 
 #[cfg(unix)]
@@ -18,6 +20,75 @@ use std::{
 pub(super) struct RegularFile {
     pub(super) file: File,
     pub(super) metadata: Metadata,
+}
+
+#[cfg(unix)]
+impl RegularFile {
+    pub(super) fn read_utf8_bounded(&self, max_bytes: u64) -> Result<String, String> {
+        if self.metadata.len() > max_bytes {
+            return Err(format!("file exceeds {max_bytes} bytes"));
+        }
+        let capacity = usize::try_from(self.metadata.len()).unwrap_or(0);
+        let mut bytes = Vec::with_capacity(capacity);
+        let mut reader = (&self.file).take(max_bytes.saturating_add(1));
+        reader
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("read failed: {error}"))?;
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+            return Err(format!("file exceeds {max_bytes} bytes"));
+        }
+        if bytes.contains(&0) {
+            return Err("file contains a NUL byte".to_string());
+        }
+        String::from_utf8(bytes)
+            .map_err(|error| format!("file is not valid UTF-8: {}", error.utf8_error()))
+    }
+}
+
+/// A real directory held open by descriptor for named metadata reads.
+#[cfg(unix)]
+pub(super) struct RealDirectory {
+    directory: File,
+}
+
+#[cfg(unix)]
+impl RealDirectory {
+    pub(super) fn open(path: &Path) -> io::Result<Self> {
+        let directory = open_directory_without_symlinks(path, false)?;
+        Ok(Self { directory })
+    }
+
+    pub(super) fn open_subdirectory(&self, name: &str) -> io::Result<Self> {
+        let name = str_cstring(name)?;
+        let directory =
+            open_at_no_follow(&self.directory, &name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+        Ok(Self { directory })
+    }
+
+    pub(super) fn require_regular_file(&self, name: &str) -> io::Result<()> {
+        self.open_regular_file(name).map(|_| ())
+    }
+
+    pub(super) fn read_utf8_bounded(&self, name: &str, max_bytes: u64) -> Result<String, String> {
+        let file = self
+            .open_regular_file(name)
+            .map_err(|error| format!("{name} could not be opened as a regular file: {error}"))?;
+        file.read_utf8_bounded(max_bytes)
+    }
+
+    fn open_regular_file(&self, name: &str) -> io::Result<RegularFile> {
+        let name = str_cstring(name)?;
+        let file = open_at_no_follow(&self.directory, &name, libc::O_RDONLY)?;
+        let metadata = file.metadata()?;
+        if metadata.is_file() {
+            Ok(RegularFile { file, metadata })
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "entry is not a regular file",
+            ))
+        }
+    }
 }
 
 /// Open an existing regular file by walking its canonical absolute path one

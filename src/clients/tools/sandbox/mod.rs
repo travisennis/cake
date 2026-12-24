@@ -11,6 +11,9 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+use crate::clients::tools::file_access;
+
 mod grants_report;
 pub use grants_report::{GrantReport, GrantReportInputs};
 
@@ -316,7 +319,7 @@ impl PathGrants {
         skill_dirs: &[PathBuf],
         home: Option<&Path>,
     ) -> Self {
-        let linked_worktree_dirs = resolve_linked_worktree_dirs(cwd);
+        let linked_worktree_dirs = resolve_linked_worktree_dirs_with_home(cwd, home);
         Self::build_with_linked_dirs(
             policy,
             cwd,
@@ -353,7 +356,7 @@ impl PathGrants {
         let additional_dirs = frozen_existing_dirs(additional_dirs);
         let skill_dirs = frozen_existing_dirs(skill_dirs);
         let temp_dirs = deduplicated_with_canonical(temp_dirs);
-        let linked_worktree_dirs = deduplicated_with_canonical(linked_worktree_dirs);
+        let linked_worktree_dirs = dedup_vec(linked_worktree_dirs.to_vec());
         let cwd = cwd.to_path_buf();
         let mut read_write = deduplicated_with_canonical(std::slice::from_ref(&cwd));
         read_write.extend(temp_dirs.iter().cloned());
@@ -1143,147 +1146,327 @@ pub(super) fn is_sandbox_disabled() -> bool {
     }
 }
 
+/// Maximum bytes read from each linked-worktree Git metadata file.
+#[cfg(unix)]
+const MAX_WORKTREE_METADATA_BYTES: u64 = 8 * 1024;
+
 /// Resolve git directories for a linked worktree, if the workspace
-/// `cwd/.git` is a file (created by `git worktree add`) rather than a
+/// `cwd/.git` is a regular file (created by `git worktree add`) rather than a
 /// directory.
 ///
-/// Returns the per-worktree gitdir and the common git dir that git needs
-/// to operate. The caller adds these to the sandbox writable set so git
+/// Returns the validated per-worktree gitdir and common git dir that git
+/// needs to operate. The caller adds these to the sandbox writable set so git
 /// commands (status, add, commit, etc.) can access HEAD, index, refs,
 /// objects, and config outside the workspace subtree.
 ///
-/// If `.git` is not a file, returns an empty vec (silent no-op). If the
-/// gitdir cannot be parsed or the target directories don't exist, logs a
-/// warning and returns an empty vec so the session can start (the user
-/// will see the warning before the first git command fails).
+/// Metadata is untrusted workspace input. On Unix the `.git` file,
+/// `commondir`, and backlink are read through bounded no-follow regular-file
+/// opens, and the grant is returned only for the expected linked-worktree
+/// layout with real directories and no overlap with credential-denied home
+/// paths. If `.git` is not a regular file, returns an empty vec silently. Any
+/// validation or read failure logs a warning and returns an empty vec.
 pub fn resolve_linked_worktree_dirs(cwd: &Path) -> Vec<PathBuf> {
-    let git_file = cwd.join(".git");
-    if !git_file.is_file() {
-        return Vec::new();
-    }
-
-    let content = match std::fs::read_to_string(&git_file) {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(
-                "Cannot read .git file at {}: {}. Git commands inside a linked worktree may fail under the sandbox.",
-                git_file.display(),
-                e
-            );
-            return Vec::new();
-        },
-    };
-
-    let gitdir_line = content.lines().find(|line| {
-        let trimmed = line.trim();
-        trimmed.starts_with("gitdir:")
-    });
-
-    let gitdir_raw = if let Some(line) = gitdir_line {
-        let path_str = line
-            .strip_prefix("gitdir: ")
-            .or_else(|| line.strip_prefix("gitdir:"))
-            .map_or("", str::trim);
-        if path_str.is_empty() {
-            tracing::warn!(
-                ".git file at {} contains a gitdir: line with no path. Git commands inside a linked worktree may fail under the sandbox.",
-                git_file.display()
-            );
-            return Vec::new();
-        }
-        path_str.to_string()
-    } else {
-        tracing::warn!(
-            ".git file at {} does not contain a gitdir: line. Git commands inside a linked worktree may fail under the sandbox.",
-            git_file.display()
-        );
-        return Vec::new();
-    };
-
-    let gitdir_path = if Path::new(&gitdir_raw).is_relative() {
-        cwd.join(&gitdir_raw)
-    } else {
-        PathBuf::from(&gitdir_raw)
-    };
-
-    let per_worktree_dir = match gitdir_path.canonicalize() {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::warn!(
-                "Linked worktree gitdir at {} (from .git file at {}) does not exist or cannot be resolved: {}. Git commands may fail under the sandbox.",
-                gitdir_path.display(),
-                git_file.display(),
-                e
-            );
-            return Vec::new();
-        },
-    };
-
-    let Some(common_dir) = resolve_worktree_commondir(&per_worktree_dir) else {
-        tracing::warn!(
-            "Cannot determine common git directory for linked worktree at {} (from .git file at {}). \
-             Git commands may fail under the sandbox.",
-            per_worktree_dir.display(),
-            git_file.display()
-        );
-        return Vec::new();
-    };
-
-    vec![per_worktree_dir, common_dir]
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    resolve_linked_worktree_dirs_with_home(cwd, home.as_deref())
 }
 
-/// Resolve the common git directory from a per-worktree gitdir.
-///
-/// Reads the `commondir` file (which contains a relative or absolute path to
-/// the common directory) and resolves it against the per-worktree gitdir.
-///
-/// Git always writes a `commondir` file when creating a linked worktree.
-/// If the file is missing, empty, or its content cannot be resolved to a
-/// real directory, the function logs a warning and returns `None`. This
-/// ensures the common directory is resolved from metadata written by git
-/// itself, not inferred from directory layout.
-fn resolve_worktree_commondir(worktree_gitdir: &Path) -> Option<PathBuf> {
-    let commondir_file = worktree_gitdir.join("commondir");
-    let content = match std::fs::read_to_string(&commondir_file) {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(
-                "Cannot read commondir file at {}: {}. \
-                 Git commands inside a linked worktree may fail under the sandbox.",
-                commondir_file.display(),
-                e
-            );
-            return None;
-        },
-    };
+pub(super) fn resolve_linked_worktree_dirs_with_home(
+    cwd: &Path,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    #[cfg(unix)]
+    {
+        match resolve_linked_worktree_dirs_checked(cwd, home) {
+            Ok(Some(dirs)) => dirs,
+            Ok(None) => Vec::new(),
+            Err(message) => {
+                tracing::warn!(
+                    "{message} Git commands inside a linked worktree may fail under the sandbox."
+                );
+                Vec::new()
+            },
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (cwd, home);
+        Vec::new()
+    }
+}
 
-    let commondir_path = content.trim();
-    if commondir_path.is_empty() {
-        tracing::warn!(
-            "commondir file at {} is empty. \
-             Git commands inside a linked worktree may fail under the sandbox.",
-            commondir_file.display()
-        );
+#[cfg(unix)]
+fn resolve_linked_worktree_dirs_checked(
+    cwd: &Path,
+    home: Option<&Path>,
+) -> Result<Option<Vec<PathBuf>>, String> {
+    let workspace = std::fs::canonicalize(cwd).map_err(|error| {
+        format!(
+            "Cannot resolve working directory '{}' for linked-worktree metadata: {error}.",
+            cwd.display()
+        )
+    })?;
+    let Some(content) = read_worktree_git_file(&workspace)? else {
+        return Ok(None);
+    };
+    let worktree_dir = gitdir_path_from_text(&workspace, &content)?;
+    let worktree_handle = file_access::RealDirectory::open(&worktree_dir).map_err(|error| {
+        format!(
+            "Linked-worktree gitdir '{}' (from .git file at {}) is not a real directory: {error}.",
+            worktree_dir.display(),
+            workspace.join(".git").display()
+        )
+    })?;
+    let common_dir = read_common_git_dir(&worktree_handle, &worktree_dir)?;
+    let common_handle = file_access::RealDirectory::open(&common_dir).map_err(|error| {
+        format!(
+            "Common git directory '{}' (from linked worktree '{}') is not a real directory: {error}.",
+            common_dir.display(),
+            worktree_dir.display()
+        )
+    })?;
+    validate_linked_layout(
+        &workspace,
+        &worktree_dir,
+        &worktree_handle,
+        &common_dir,
+        &common_handle,
+    )?;
+    reject_denied_worktree_grants(&[worktree_dir.as_path(), common_dir.as_path()], home)?;
+    Ok(Some(vec![worktree_dir, common_dir]))
+}
+
+#[cfg(unix)]
+fn read_worktree_git_file(workspace: &Path) -> Result<Option<String>, String> {
+    let git_file = workspace.join(".git");
+    match std::fs::symlink_metadata(&git_file) {
+        Ok(metadata) if metadata.file_type().is_file() => {},
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(format!(
+                ".git entry at {} is a symlink; linked-worktree metadata must be a regular file.",
+                git_file.display()
+            ));
+        },
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "Cannot inspect .git entry at {}: {error}.",
+                git_file.display()
+            ));
+        },
+    }
+    let file = file_access::open_regular_file(&git_file).map_err(|error| {
+        format!(
+            "Cannot safely open .git file at {}: {error}.",
+            git_file.display()
+        )
+    })?;
+    file.read_utf8_bounded(MAX_WORKTREE_METADATA_BYTES)
+        .map(Some)
+        .map_err(|error| format!("Cannot read .git file at {}: {error}.", git_file.display()))
+}
+
+#[cfg(unix)]
+fn gitdir_path_from_text(workspace: &Path, content: &str) -> Result<PathBuf, String> {
+    let git_file = workspace.join(".git");
+    let line = single_metadata_line(content).ok_or_else(|| {
+        format!(
+            ".git file at {} does not contain a single valid metadata line.",
+            git_file.display()
+        )
+    })?;
+    let raw = line
+        .strip_prefix("gitdir: ")
+        .or_else(|| line.strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .ok_or_else(|| {
+            format!(
+                ".git file at {} does not contain a valid gitdir: path.",
+                git_file.display()
+            )
+        })?;
+    normalize_metadata_path(workspace, raw).ok_or_else(|| {
+        format!(
+            ".git file at {} contains an invalid gitdir path.",
+            git_file.display()
+        )
+    })
+}
+
+#[cfg(unix)]
+fn read_common_git_dir(
+    worktree_handle: &file_access::RealDirectory,
+    worktree_dir: &Path,
+) -> Result<PathBuf, String> {
+    let content = worktree_handle
+        .read_utf8_bounded("commondir", MAX_WORKTREE_METADATA_BYTES)
+        .map_err(|error| {
+            format!(
+                "Cannot read commondir in linked-worktree gitdir '{}': {error}.",
+                worktree_dir.display()
+            )
+        })?;
+    let raw = single_metadata_line(&content).ok_or_else(|| {
+        format!(
+            "commondir in linked-worktree gitdir '{}' is empty or malformed.",
+            worktree_dir.display()
+        )
+    })?;
+    normalize_metadata_path(worktree_dir, raw).ok_or_else(|| {
+        format!(
+            "commondir in linked-worktree gitdir '{}' names an invalid path.",
+            worktree_dir.display()
+        )
+    })
+}
+
+#[cfg(unix)]
+fn validate_linked_layout(
+    workspace: &Path,
+    worktree_dir: &Path,
+    worktree_handle: &file_access::RealDirectory,
+    common_dir: &Path,
+    common_handle: &file_access::RealDirectory,
+) -> Result<(), String> {
+    validate_worktree_child(worktree_dir, common_dir)?;
+    worktree_handle
+        .require_regular_file("HEAD")
+        .map_err(|error| {
+            format!(
+                "Linked-worktree gitdir '{}' is missing a regular HEAD file: {error}.",
+                worktree_dir.display()
+            )
+        })?;
+    validate_worktree_backlink(workspace, worktree_dir, worktree_handle)?;
+    validate_common_git_layout(common_handle)
+}
+
+#[cfg(unix)]
+fn validate_worktree_child(worktree_dir: &Path, common_dir: &Path) -> Result<(), String> {
+    let Some(name) = worktree_dir.file_name() else {
+        return Err(format!(
+            "Linked-worktree gitdir '{}' has no entry name.",
+            worktree_dir.display()
+        ));
+    };
+    if worktree_dir != common_dir.join("worktrees").join(name) {
+        return Err(format!(
+            "Linked-worktree gitdir '{}' is not a direct worktrees/<id> child of common git directory '{}'.",
+            worktree_dir.display(),
+            common_dir.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_worktree_backlink(
+    workspace: &Path,
+    worktree_dir: &Path,
+    worktree_handle: &file_access::RealDirectory,
+) -> Result<(), String> {
+    let content = worktree_handle
+        .read_utf8_bounded("gitdir", MAX_WORKTREE_METADATA_BYTES)
+        .map_err(|error| {
+            format!(
+                "Cannot read linked-worktree backlink in '{}': {error}.",
+                worktree_dir.display()
+            )
+        })?;
+    let raw = single_metadata_line(&content).ok_or_else(|| {
+        format!(
+            "Linked-worktree backlink in '{}' is empty or malformed.",
+            worktree_dir.display()
+        )
+    })?;
+    let backlink = normalize_metadata_path(worktree_dir, raw).ok_or_else(|| {
+        format!(
+            "Linked-worktree backlink in '{}' names an invalid path.",
+            worktree_dir.display()
+        )
+    })?;
+    let git_file = workspace.join(".git");
+    if backlink != git_file {
+        return Err(format!(
+            "Linked-worktree backlink in '{}' names '{}', not workspace .git file '{}'.",
+            worktree_dir.display(),
+            backlink.display(),
+            git_file.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_common_git_layout(common_handle: &file_access::RealDirectory) -> Result<(), String> {
+    common_handle
+        .require_regular_file("HEAD")
+        .map_err(|error| {
+            format!("Common git directory is missing a regular HEAD file: {error}.")
+        })?;
+    common_handle
+        .open_subdirectory("objects")
+        .map_err(|error| {
+            format!("Common git directory is missing a real objects directory: {error}.")
+        })?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn reject_denied_worktree_grants(paths: &[&Path], home: Option<&Path>) -> Result<(), String> {
+    let denied = PathGrants::denied_paths(home);
+    for path in paths {
+        if denied
+            .iter()
+            .any(|entry| grant_overlaps_denied(path, entry))
+        {
+            return Err(format!(
+                "Linked-worktree grant '{}' overlaps a credential-denied path; refusing linked-worktree grants.",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn grant_overlaps_denied(grant: &Path, denied: &DeniedPath) -> bool {
+    let overlaps = |candidate: &Path| grant.starts_with(candidate) || candidate.starts_with(grant);
+    overlaps(&denied.path) || denied.canonical.as_deref().is_some_and(overlaps)
+}
+
+#[cfg(unix)]
+fn single_metadata_line(content: &str) -> Option<&str> {
+    let line = content.trim();
+    if line.is_empty() || line.contains(['\r', '\n', '\0']) {
         return None;
     }
+    Some(line)
+}
 
-    let resolved = if Path::new(commondir_path).is_relative() {
-        worktree_gitdir.join(commondir_path)
-    } else {
-        PathBuf::from(commondir_path)
-    };
-
-    match resolved.canonicalize() {
-        Ok(canonical) => Some(canonical),
-        Err(e) => {
-            tracing::warn!(
-                "commondir path '{}' (from {}) cannot be resolved: {}. \
-                 Git commands inside a linked worktree may fail under the sandbox.",
-                resolved.display(),
-                commondir_file.display(),
-                e
-            );
-            None
-        },
+#[cfg(unix)]
+fn normalize_metadata_path(base: &Path, raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
     }
+    let candidate = Path::new(raw);
+    let absolute = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        base.join(candidate)
+    };
+    let mut normalized = PathBuf::from("/");
+    for component in absolute.components() {
+        match component {
+            std::path::Component::RootDir => normalized = PathBuf::from("/"),
+            std::path::Component::CurDir => {},
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            },
+            std::path::Component::Normal(part) => normalized.push(part),
+            std::path::Component::Prefix(_) => return None,
+        }
+    }
+    (normalized != Path::new("/")).then_some(normalized)
 }
