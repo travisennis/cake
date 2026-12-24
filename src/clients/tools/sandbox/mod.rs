@@ -272,6 +272,11 @@ impl DeniedPath {
 
 /// The single owner of resolved filesystem grants.
 ///
+/// Each ordinary grant vector stores both the lexical input path and its
+/// canonical target, resolved once when this value is built. Consumers compare
+/// candidate paths against those frozen entries without resolving the grant
+/// paths again.
+///
 /// The OS sandbox and the in-process file tools intentionally see different
 /// projections of this value: Bash may write toolchain caches and can read
 /// OS-only paths, while the in-process tools keep toolchain paths read-only and
@@ -344,19 +349,25 @@ impl PathGrants {
         skill_dirs: &[PathBuf],
         home: Option<&Path>,
     ) -> Self {
-        let mut read_write = vec![cwd.to_path_buf()];
+        let settings_dirs = frozen_existing_dirs(settings_dirs);
+        let additional_dirs = frozen_existing_dirs(additional_dirs);
+        let skill_dirs = frozen_existing_dirs(skill_dirs);
+        let temp_dirs = deduplicated_with_canonical(temp_dirs);
+        let linked_worktree_dirs = deduplicated_with_canonical(linked_worktree_dirs);
+        let cwd = cwd.to_path_buf();
+        let mut read_write = deduplicated_with_canonical(std::slice::from_ref(&cwd));
         read_write.extend(temp_dirs.iter().cloned());
-        read_write.extend(linked_worktree_dirs.iter().cloned());
-        push_dirs_with_canonical(&mut read_write, settings_dirs);
-        let read_write = deduplicated_with_canonical(&read_write);
+        read_write.extend(linked_worktree_dirs);
+        read_write.extend(settings_dirs.iter().cloned());
+        let read_write = dedup_vec(read_write);
 
-        let mut sandbox_writable = Vec::new();
+        let mut toolchain_paths = Vec::new();
         if let Some(home) = home {
-            Self::extend_with_toolchain_paths(&mut sandbox_writable, home);
+            Self::extend_with_toolchain_paths(&mut toolchain_paths, home);
         }
-        let sandbox_writable = deduplicated_with_canonical(&sandbox_writable);
+        let sandbox_writable = deduplicated_with_canonical(&toolchain_paths);
 
-        let (mut read_only, mut sandbox_only_read) = Self::system_read_paths(home);
+        let (read_only, mut sandbox_only_read) = Self::system_read_paths(home);
         if let Some(home) = home {
             sandbox_only_read.extend(
                 Self::scm_read_paths(home)
@@ -364,21 +375,20 @@ impl PathGrants {
                     .filter(|path| path.exists()),
             );
         }
-        push_dirs_with_canonical(&mut read_only, additional_dirs);
-        push_dirs_with_canonical(&mut read_only, skill_dirs);
+        let mut read_only = deduplicated_with_canonical(&read_only);
+        let sandbox_only_read = deduplicated_with_canonical(&sandbox_only_read);
+        read_only.extend(additional_dirs.iter().cloned());
+        read_only.extend(skill_dirs.iter().cloned());
         read_only.extend(sandbox_writable.iter().cloned());
         let read_only = dedup_vec(read_only);
 
-        let user_grants = dedup_vec({
-            let mut grants = Vec::new();
-            push_dirs_with_canonical(&mut grants, settings_dirs);
-            push_dirs_with_canonical(&mut grants, additional_dirs);
-            push_dirs_with_canonical(&mut grants, skill_dirs);
-            grants
-        });
+        let mut user_grants = settings_dirs;
+        user_grants.extend(additional_dirs);
+        user_grants.extend(skill_dirs);
+        let user_grants = dedup_vec(user_grants);
 
         let (read_write, read_only, sandbox_writable) = if policy == SandboxPolicy::ReadOnly {
-            Self::demote_read_write(read_write, temp_dirs, read_only)
+            Self::demote_read_write(read_write, &temp_dirs, read_only)
         } else {
             (read_write, read_only, sandbox_writable)
         };
@@ -446,26 +456,15 @@ impl PathGrants {
         temp_dirs: &[PathBuf],
         mut read_only: Vec<PathBuf>,
     ) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
-        let mut temp_set = std::collections::HashSet::new();
-        for dir in temp_dirs {
-            temp_set.insert(dir.clone());
-            if let Ok(canonical) = dir.canonicalize() {
-                temp_set.insert(canonical);
-            }
-        }
-
-        let writable = deduplicated_with_canonical(temp_dirs);
+        let temp_set: std::collections::HashSet<&Path> =
+            temp_dirs.iter().map(PathBuf::as_path).collect();
         for path in read_write {
-            if temp_set.contains(&path) {
-                continue;
-            }
-            read_only.push(path.clone());
-            if let Ok(canonical) = path.canonicalize() {
-                read_only.push(canonical);
+            if !temp_set.contains(path.as_path()) {
+                read_only.push(path);
             }
         }
 
-        (writable, dedup_vec(read_only), Vec::new())
+        (temp_dirs.to_vec(), dedup_vec(read_only), Vec::new())
     }
 
     /// Return the SCM metadata files the Bash sandbox may read.
@@ -950,23 +949,15 @@ fn is_standard_writable_device(path: &Path) -> bool {
         || path.starts_with(Path::new("/dev/fd"))
 }
 
-/// Push each existing directory and its canonical form into the target vector.
-/// Both original and canonical paths are pushed so sandbox rules match
-/// regardless of symlink resolution (e.g., /tmp and /private/tmp on macOS).
-fn push_dirs_with_canonical(target: &mut Vec<PathBuf>, dirs: &[PathBuf]) {
-    for dir in dirs {
-        if dir.exists() {
-            target.push(dir.clone());
-            if let Ok(canonical) = dir.canonicalize() {
-                target.push(canonical);
-            }
-        }
-    }
+/// Freeze each existing directory to its lexical and canonical forms.
+fn frozen_existing_dirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let existing: Vec<PathBuf> = dirs.iter().filter(|dir| dir.exists()).cloned().collect();
+    deduplicated_with_canonical(&existing)
 }
 
-/// Include both original and canonical paths, deduplicated.
-/// This ensures sandbox rules match regardless of symlink resolution
-/// (e.g., /tmp and /private/tmp on macOS).
+/// Freeze each path to its lexical and canonical forms once, deduplicated.
+/// Both forms are stored in the grant vectors so rules match symlink aliases
+/// (e.g., /tmp and /private/tmp on macOS) without re-resolving grants later.
 fn deduplicated_with_canonical(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut result = Vec::new();
     let mut seen = std::collections::HashSet::new();

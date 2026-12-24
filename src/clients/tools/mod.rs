@@ -1135,15 +1135,12 @@ fn credential_path_denied(path: &Path) -> String {
     )
 }
 
-/// Check if a canonical path starts with the given directory, comparing
-/// against the directory's canonical form too so a symlinked grant
-/// directory (e.g., /tmp → /private/tmp on macOS) matches either spelling.
+/// Check whether a canonical path starts with a frozen grant path.
+///
+/// Grant paths carry both their lexical and canonical forms from the build
+/// snapshot, so this comparison performs no filesystem resolution.
 fn path_within(canonical: &Path, dir: &Path) -> bool {
-    if canonical.starts_with(dir) {
-        return true;
-    }
-    dir.canonicalize()
-        .is_ok_and(|canon_dir| canonical.starts_with(&canon_dir))
+    canonical.starts_with(dir)
 }
 
 /// Validate that an existing read target is inside the shared grants.
