@@ -238,12 +238,13 @@ impl Backend {
         response: reqwest::Response,
         model: &str,
         stall_window: std::time::Duration,
+        tools: &[Tool],
         sink: Option<&mut dyn ProviderStreamSink>,
     ) -> Result<TurnResult, ProviderAttemptError> {
         let result = match self {
             Self::Responses => responses::parse_response(response, model, stall_window, sink).await,
             Self::ChatCompletions => {
-                chat_completions::parse_response(response, model, stall_window, sink).await
+                chat_completions::parse_response(response, model, stall_window, tools, sink).await
             },
         };
         result.map_err(ProviderAttemptError::new)

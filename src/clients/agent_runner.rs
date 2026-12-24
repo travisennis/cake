@@ -487,6 +487,7 @@ impl AgentRunner {
                     response,
                     &config.model_config.model,
                     self.stall_window,
+                    &[],
                     None,
                 )
                 .await
@@ -666,6 +667,7 @@ impl AgentRunner {
                     response,
                     &request.config.model_config.model,
                     self.stall_window,
+                    request.tools,
                     Some(&mut probe),
                 )
                 .await

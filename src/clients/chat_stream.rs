@@ -19,6 +19,7 @@ use crate::clients::provider_edge::map_usage;
 use crate::clients::provider_stream::ProviderStreamSink;
 use crate::clients::response_stall::{BodyReadOutcome, read_body_with_chunk};
 use crate::clients::sse::SseDecoder;
+use crate::clients::tools::Tool;
 use crate::types::ReportedUsage;
 
 #[derive(Deserialize)]
@@ -78,7 +79,27 @@ fn stream_error(error: &serde_json::Value) -> anyhow::Error {
 struct ChatToolCallPart {
     id: String,
     name: String,
+    incremental_name: String,
     arguments: String,
+}
+
+impl ChatToolCallPart {
+    fn resolve_name(&mut self, tools: &[Tool]) -> anyhow::Result<()> {
+        if self.name == self.incremental_name {
+            return Ok(());
+        }
+        let offered = |name: &str| tools.iter().any(|tool| tool.name == name);
+        match (offered(&self.incremental_name), offered(&self.name)) {
+            (true, true) => anyhow::bail!(
+                "ambiguous streamed tool name: '{}' or '{}'",
+                self.incremental_name,
+                self.name
+            ),
+            (_, false) => self.name = std::mem::take(&mut self.incremental_name),
+            (false, true) => {},
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -204,7 +225,8 @@ impl ChatStreamAccumulator {
             }
             if let Some(function) = call.function {
                 if let Some(name) = function.name.filter(|name| !name.is_empty()) {
-                    if part.name.is_empty() || name.starts_with(&part.name) {
+                    part.incremental_name.push_str(&name);
+                    if name.starts_with(&part.name) {
                         part.name = name;
                     } else {
                         part.name.push_str(&name);
@@ -261,6 +283,7 @@ pub(super) async fn parse_streaming_response(
     response: reqwest::Response,
     model: &str,
     stall_window: Duration,
+    tools: &[Tool],
     mut sink: Option<&mut dyn ProviderStreamSink>,
 ) -> anyhow::Result<TurnResult> {
     let mut response = response;
@@ -275,25 +298,21 @@ pub(super) async fn parse_streaming_response(
     }
 
     match outcome {
-        BodyReadOutcome::Complete(_) => finish(accumulator),
-        BodyReadOutcome::Stalled(_) if accumulator.is_complete() => finish(accumulator),
+        BodyReadOutcome::Complete(_) => finish(accumulator, tools),
+        BodyReadOutcome::Stalled(_) if accumulator.is_complete() => finish(accumulator, tools),
         BodyReadOutcome::Stalled(stalled) => Err(stalled.stall.with_preview(&stalled.bytes).into()),
         BodyReadOutcome::Failed(failed) => Err(failed.error),
     }
 }
 
-fn finish(accumulator: ChatStreamAccumulator) -> anyhow::Result<TurnResult> {
+fn finish(mut accumulator: ChatStreamAccumulator, tools: &[Tool]) -> anyhow::Result<TurnResult> {
+    let usage = accumulator.usage();
+    for call in accumulator.tool_calls.values_mut() {
+        call.resolve_name(tools)
+            .map_err(|error| ResponseParseError::new(error, usage))?;
+    }
     let streamed_text = accumulator.streamed_text;
     let chat_response = accumulator.into_response();
-    let response_id = chat_response
-        .id
-        .as_deref()
-        .unwrap_or("<missing id>")
-        .to_string();
-    let usage = chat_response
-        .usage
-        .as_ref()
-        .map(|usage| map_usage(usage, &response_id));
     let items = parse_choices(&chat_response)
         .map_err(|error| anyhow::Error::new(ResponseParseError::new(error, usage)))?;
     let termination = chat_response

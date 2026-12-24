@@ -123,6 +123,7 @@ pub(super) async fn parse_response(
     response: reqwest::Response,
     model: &str,
     stall_window: std::time::Duration,
+    tools: &[Tool],
     sink: Option<&mut dyn ProviderStreamSink>,
 ) -> anyhow::Result<TurnResult> {
     if is_event_stream_response(&response) {
@@ -130,6 +131,7 @@ pub(super) async fn parse_response(
             response,
             model,
             stall_window,
+            tools,
             sink,
         )
         .await;
