@@ -31,8 +31,8 @@ use crate::config::model::ResolvedModelConfig;
 use crate::config::output_schema::{OutputSchema, OutputSchemaError};
 use crate::hooks::{HookRunner, ToolHookPlan};
 use crate::session_telemetry::{
-    AgentRunnerTelemetryEvent, CompensationEventTelemetry, CompensationKind, ProviderTermination,
-    RetryScheduledTelemetry, TerminationClassification, ToolCallTelemetry,
+    AgentRunnerTelemetryEvent, CompensationEventTelemetry, CompensationKind,
+    RetryScheduledTelemetry, ToolCallTelemetry,
 };
 use crate::types::compaction::SkillRead;
 use crate::types::session::MessageData;
@@ -324,10 +324,28 @@ impl Agent {
     /// semantic continuation unless the provider reported terminal completion,
     /// refusal, or content filtering.
     pub async fn send_reused(&mut self, request: Vec<u8>) -> anyhow::Result<String> {
-        let first = self.run_reused_attempt(request.clone()).await?;
-        let turn = if Self::reused_assistant_text(&first).is_some() {
-            first
-        } else if Self::reuse_continuation_allowed(first.termination.as_ref()) {
+        let mut continuation_used = false;
+        let mut turn = self.run_reused_attempt(request.clone()).await?;
+        loop {
+            let verdict = termination::classify(
+                self.intended_limits(),
+                TurnEvidence::Response {
+                    termination: turn.termination.as_ref(),
+                    usage: turn.usage,
+                },
+            );
+            if let Some(pressure) = verdict.pressure {
+                return Err(context_pressure_error(self.session_id, pressure).into());
+            }
+            if let Some(message) = Self::reused_assistant_text(&turn)
+                && !verdict.marks_incomplete()
+            {
+                return Self::validate_reused_output(self.output_schema.as_deref(), message);
+            }
+            if continuation_used || !verdict.allows_semantic_continuation() {
+                anyhow::bail!("Reused request returned no final assistant message");
+            }
+            continuation_used = true;
             let continuation = crate::clients::request_body::append_user_message(
                 &request,
                 self.config.model_config.api_type.as_str(),
@@ -336,30 +354,8 @@ impl Agent {
             .map_err(|detail| {
                 anyhow::anyhow!("Reused request could not append a semantic continuation: {detail}")
             })?;
-            self.run_reused_attempt(continuation).await?
-        } else {
-            anyhow::bail!("Reused request returned no final assistant message");
-        };
-        let message = Self::reused_assistant_text(&turn)
-            .map(str::to_owned)
-            .ok_or_else(|| anyhow::anyhow!("Reused request returned no final assistant message"))?;
-        let Some(schema) = self.output_schema.clone() else {
-            return Ok(message);
-        };
-        let trimmed = message.trim();
-        let instance: serde_json::Value =
-            serde_json::from_str(trimmed).map_err(|error| OutputSchemaError::Unsatisfied {
-                attempts: 1,
-                detail: format!("the response is not a single valid JSON document: {error}"),
-            })?;
-        if let Some(detail) = schema.validation_detail(&instance) {
-            return Err(OutputSchemaError::Unsatisfied {
-                attempts: 1,
-                detail,
-            }
-            .into());
+            turn = self.run_reused_attempt(continuation).await?;
         }
-        Ok(trimmed.to_string())
     }
 
     async fn run_reused_attempt(&mut self, request: Vec<u8>) -> anyhow::Result<TurnResult> {
@@ -390,20 +386,32 @@ impl Agent {
                 role: Role::Assistant,
                 content,
                 ..
-            } => Some(content.as_str()),
+            } if !content.trim().is_empty() => Some(content.as_str()),
             _ => None,
         })
     }
 
-    fn reuse_continuation_allowed(termination: Option<&ProviderTermination>) -> bool {
-        termination.is_none_or(|termination| {
-            matches!(
-                termination.classification,
-                TerminationClassification::Unknown
-                    | TerminationClassification::Incomplete
-                    | TerminationClassification::TokenLimit
-            )
-        })
+    fn validate_reused_output(
+        schema: Option<&OutputSchema>,
+        message: &str,
+    ) -> anyhow::Result<String> {
+        let Some(schema) = schema else {
+            return Ok(message.to_owned());
+        };
+        let trimmed = message.trim();
+        let instance: serde_json::Value =
+            serde_json::from_str(trimmed).map_err(|error| OutputSchemaError::Unsatisfied {
+                attempts: 1,
+                detail: format!("the response is not a single valid JSON document: {error}"),
+            })?;
+        if let Some(detail) = schema.validation_detail(&instance) {
+            return Err(OutputSchemaError::Unsatisfied {
+                attempts: 1,
+                detail,
+            }
+            .into());
+        }
+        Ok(trimmed.to_string())
     }
 
     /// Project the live conversation exactly as the coming turn will send it,
