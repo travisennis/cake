@@ -170,11 +170,11 @@ impl PromptImageValidator {
                 "prompt image {number} path must be absolute: '{path}'"
             ));
         }
-        let canonical = self
+        let (canonical, file) = self
             .context
-            .validate_read_file(path)
+            .open_read_file(path)
             .map_err(|error| format!("prompt image {number} cannot be read: {error}"))?;
-        image_source::read_bounded(&canonical, Some(self.source_cap))
+        image_source::read_bounded(&file, &canonical, Some(self.source_cap))
             .map_err(|error| format!("prompt image {number}: {error}"))
     }
 

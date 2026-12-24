@@ -1,10 +1,11 @@
 use serde::Deserialize;
 use std::fmt::Write as _;
+use std::fs::File;
 use std::io::{BufReader, Read as _};
 use std::path::Path;
 
 use crate::clients::tools::{
-    ToolContext, contains_null_byte, decode_utf8,
+    ToolContext, contains_null_byte, decode_utf8, file_access,
     file_replace::replace_file,
     read_tracker::{ReadObservation, ReadStatus},
     repair_json_args, resolve_path_for_write_scheduling, validate_path_for_write,
@@ -249,10 +250,9 @@ fn read_edit_file(
     path: &Path,
     limits: &crate::config::settings::ToolLimits,
 ) -> Result<String, String> {
-    let metadata = std::fs::metadata(path)
-        .map_err(|e| format!("Failed to access file '{}': {e}", path.display()))?;
-    validate_edit_metadata(path, &metadata, limits.edit_max_file_bytes)?;
-    let file_bytes = read_edit_bytes(path, limits.edit_max_file_bytes)?;
+    let file = file_access::open_regular_file(path)?;
+    validate_edit_metadata(path, &file.metadata, limits.edit_max_file_bytes)?;
+    let file_bytes = read_edit_bytes(path, &file.file, limits.edit_max_file_bytes)?;
     validate_edit_bytes(path, &file_bytes)
 }
 
@@ -272,9 +272,7 @@ fn validate_edit_metadata(
     Ok(())
 }
 
-fn read_edit_bytes(path: &Path, max_bytes: Option<usize>) -> Result<Vec<u8>, String> {
-    let file = std::fs::File::open(path)
-        .map_err(|e| format!("Failed to read file '{}': {e}", path.display()))?;
+fn read_edit_bytes(path: &Path, file: &File, max_bytes: Option<usize>) -> Result<Vec<u8>, String> {
     let mut reader = BufReader::new(file);
     let mut file_bytes = Vec::new();
     match max_bytes {

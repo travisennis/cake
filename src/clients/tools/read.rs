@@ -1,11 +1,12 @@
 use serde::Deserialize;
 use std::fmt::Write as _;
-use std::io::{BufRead, BufReader, Read};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::clients::tools::{
-    ToolContext, contains_null_byte, decode_utf8, file_access::validate_regular_file,
-    read_tracker::ReadObservation, resolve_path_for_read_scheduling, validate_path_in_cwd,
+    ToolContext, contains_null_byte, decode_utf8, file_access, read_tracker::ReadObservation,
+    resolve_path_for_read_scheduling, validate_path_in_cwd,
 };
 use crate::config::settings::ToolLimits;
 use crate::session_telemetry::{CompensationEventTelemetry, CompensationKind};
@@ -80,10 +81,16 @@ pub(super) fn execute_read(
 
     let path = validate_path_in_cwd(context, &args.path)?;
 
-    validate_regular_file(&path)?;
+    let mut file = file_access::open_regular_file(&path)?;
 
-    let outcome = read_file(&path, args.start_line, args.end_line, &context.limits)
-        .map_err(|error| append_image_hint(error, &path))?;
+    let outcome = read_file(
+        &path,
+        &file.file,
+        args.start_line,
+        args.end_line,
+        &context.limits,
+    )
+    .map_err(|error| append_image_hint(error, &mut file.file))?;
     context.record_read(&path, outcome.observation);
     Ok(outcome.result)
 }
@@ -142,6 +149,7 @@ const BINARY_DETECTION_BYTES: usize = 8192;
 /// Read and format a file with range metadata.
 fn read_file(
     path: &Path,
+    file: &File,
     start_line: Option<usize>,
     end_line: Option<usize>,
     limits: &ToolLimits,
@@ -149,8 +157,6 @@ fn read_file(
     let start_value = start_line.unwrap_or(1);
     let line_cap = limits.read_max_line_bytes.unwrap_or(usize::MAX);
 
-    let file = std::fs::File::open(path)
-        .map_err(|e| format!("Failed to read file '{}': {e}", path.display()))?;
     let mut reader = BufReader::new(file);
 
     if start_value == 0 {
@@ -761,8 +767,8 @@ fn binary_file_error(path: &Path) -> String {
 /// deliver it. Covers both binary-rejection paths: a null byte in decodable
 /// text and a line that is not valid UTF-8 (where real PNG, JPEG, and WebP
 /// files land).
-fn append_image_hint(error: String, path: &Path) -> String {
-    match probe_image_media_type(path) {
+fn append_image_hint(error: String, file: &mut File) -> String {
+    match probe_image_media_type(file) {
         Some(media_type) => format!("{error} (looks like {media_type}; use ReadImage)"),
         None => error,
     }
@@ -772,12 +778,13 @@ fn append_image_hint(error: String, path: &Path) -> String {
 /// signature.
 const IMAGE_HINT_PROBE_BYTES: usize = 8192;
 
-/// Detect an image MIME type from the leading bytes of `path`.
+/// Detect an image MIME type from the leading bytes of an already-open file.
 ///
 /// The `infer` dependency is compiled without its `std` feature, so the file
-/// is read here and the bytes are handed to the buffer-based detector.
-fn probe_image_media_type(path: &Path) -> Option<&'static str> {
-    let mut file = std::fs::File::open(path).ok()?;
+/// is rewound and read here and the bytes are handed to the buffer-based
+/// detector.
+fn probe_image_media_type(file: &mut File) -> Option<&'static str> {
+    file.seek(SeekFrom::Start(0)).ok()?;
     let mut header = [0u8; IMAGE_HINT_PROBE_BYTES];
     let read = file.read(&mut header).ok()?;
     infer::get(&header[..read])

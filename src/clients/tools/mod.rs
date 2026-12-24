@@ -146,14 +146,13 @@ impl ToolContext {
         &self.path_grants
     }
 
-    /// Validate an existing path for a read and return its canonical form.
-    ///
-    /// This is the grant, credential, and regular-file check the in-process
-    /// file tools use. It does not open the file.
-    pub fn validate_read_file(&self, path: &str) -> Result<PathBuf, String> {
+    /// Validate an existing path for a read, open its regular file without
+    /// following symlinks or blocking on special files, and return the
+    /// canonical path alongside the validated descriptor.
+    pub fn open_read_file(&self, path: &str) -> Result<(PathBuf, std::fs::File), String> {
         let canonical = validate_path_in_cwd(self, path)?;
-        file_access::validate_regular_file(&canonical)?;
-        Ok(canonical)
+        let file = file_access::open_regular_file(&canonical)?;
+        Ok((canonical, file.file))
     }
 
     /// The cached Bash sandbox configuration derived from `path_grants`.

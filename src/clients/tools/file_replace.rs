@@ -12,6 +12,8 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::mem;
 use std::path::{Path, PathBuf};
 
+use crate::clients::tools::file_access;
+
 const STAGE_PREFIX: &str = ".cake-replace-";
 const STAGE_ATTEMPTS: usize = 8;
 const WRITE_CHUNK_BYTES: usize = 64 * 1024;
@@ -409,20 +411,12 @@ fn ensure_writable_mode(target: &Path, metadata: &fs::Metadata) -> Result<(), St
 
 fn open_for_replacement(target: &Path, metadata: &fs::Metadata) -> Result<fs::Metadata, String> {
     let expected = FileIdentity::from_metadata(metadata);
-    let file = OpenOptions::new()
-        .write(true)
-        .open(target)
+    let opened = file_access::open_regular_file_for_write(target)
         .map_err(|error| format!("Cannot replace '{}': {error}", target.display()))?;
-    let opened = file.metadata().map_err(|error| {
-        format!(
-            "Failed to inspect opened file '{}': {error}",
-            target.display()
-        )
-    })?;
-    if !expected.matches(&opened) {
+    if !expected.matches(&opened.metadata) {
         return Err(target_changed(target));
     }
-    Ok(opened)
+    Ok(opened.metadata)
 }
 
 fn create_stage(parent: &Path) -> Result<(PathBuf, File), String> {

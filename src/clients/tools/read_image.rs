@@ -6,8 +6,7 @@ use serde::Deserialize;
 use crate::clients::image_budget::{MAX_SOURCE_PIXELS, prepare_image, source_dimensions};
 use crate::clients::image_source::{detect_media_type, detect_supported_media_type, read_bounded};
 use crate::clients::tools::{
-    ToolContext, file_access::validate_regular_file, resolve_path_for_read_scheduling,
-    validate_path_in_cwd,
+    ToolContext, file_access, resolve_path_for_read_scheduling, validate_path_in_cwd,
 };
 use crate::types::ImagePart;
 
@@ -65,9 +64,9 @@ pub(super) fn execute_read_image(
 
     let path = validate_path_in_cwd(context, &args.path)?;
 
-    validate_regular_file(&path)?;
+    let file = file_access::open_regular_file(&path)?;
 
-    let bytes = read_bounded(&path, context.limits.read_image_max_bytes)?;
+    let bytes = read_bounded(&file.file, &path, context.limits.read_image_max_bytes)?;
 
     let Some(media_type) = detect_supported_media_type(&bytes) else {
         return Err(unsupported_image_error(
