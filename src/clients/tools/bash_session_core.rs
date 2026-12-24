@@ -154,7 +154,6 @@ struct ExitedSession {
     at: Instant,
     code: i32,
     termination: Option<&'static str>,
-    final_read: Option<JournalRead>,
 }
 
 impl Session {
@@ -194,7 +193,6 @@ impl Session {
             at: now,
             code: exit_code,
             termination,
-            final_read: None,
         });
         true
     }
@@ -489,10 +487,7 @@ impl SessionRegistry {
         };
         let (output, exit_code, elapsed, termination) = match &mut session.phase {
             SessionPhase::Exited(exited) => {
-                let output = exited
-                    .final_read
-                    .get_or_insert_with(|| session.journal.take(true))
-                    .clone();
+                let output = session.journal.take(true);
                 (
                     output,
                     Some(exited.code),
