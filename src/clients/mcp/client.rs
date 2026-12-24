@@ -855,11 +855,29 @@ async fn writer_loop(
 
 /// Read server frames until stdout closes, then fail every waiting request.
 async fn reader_loop(transport: Arc<Transport>, stdout: tokio::process::ChildStdout) {
-    let mut lines = BufReader::new(stdout).lines();
+    let mut stdout = BufReader::new(stdout);
+    let mut line = Vec::new();
     loop {
-        match lines.next_line().await {
-            Ok(Some(line)) => handle_line(&transport, &line).await,
-            Ok(None) => break,
+        line.clear();
+        match stdout.read_until(b'\n', &mut line).await {
+            Ok(0) => break,
+            Ok(_) => {
+                if line.last() == Some(&b'\n') {
+                    line.pop();
+                    if line.last() == Some(&b'\r') {
+                        line.pop();
+                    }
+                }
+                if let Ok(line) = std::str::from_utf8(&line) {
+                    handle_line(&transport, line).await;
+                } else {
+                    warn!(
+                        target: "cake",
+                        "MCP server '{}' wrote non-UTF-8 output to stdout; ignoring it",
+                        transport.server
+                    );
+                }
+            },
             Err(error) => {
                 debug!(
                     target: "cake",
