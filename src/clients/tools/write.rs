@@ -63,14 +63,7 @@ pub(super) fn execute_write(
 
     let file_existed = path.exists();
 
-    if let Some(parent) = path.parent()
-        && !parent.exists()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create directories '{}': {e}", parent.display()))?;
-    }
-
-    replace_file(&path, args.content.as_bytes())
+    replace_file(&path, args.content.as_bytes(), true)
         .map_err(|e| format!("Failed to write file '{}': {e}", path.display()))?;
 
     let bytes_written = args.content.len();

@@ -199,7 +199,7 @@ pub(super) fn execute_edit(
 
     let new_content = restore_bom(new_content, bom);
 
-    replace_file(&path, new_content.as_bytes())
+    replace_file(&path, new_content.as_bytes(), false)
         .map_err(|e| format!("Failed to write file '{}': {e}", path.display()))?;
     tool_context.record_edit(&path);
 

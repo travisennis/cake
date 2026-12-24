@@ -279,7 +279,23 @@ impl ToolContext {
 mod bash;
 mod edit;
 mod file_access;
+#[cfg(unix)]
 mod file_replace;
+#[cfg(not(unix))]
+mod file_replace {
+    use std::path::Path;
+
+    pub(super) fn replace_file(
+        target: &Path,
+        _content: &[u8],
+        _create_parents: bool,
+    ) -> Result<(), String> {
+        Err(format!(
+            "Cannot replace '{}': safe file replacement requires a supported Unix platform.",
+            target.display()
+        ))
+    }
+}
 mod json_repair;
 pub(in crate::clients) mod mcp;
 mod read;
