@@ -315,6 +315,7 @@ struct StreamAccumulator {
     output_item_decode_failure: Option<StreamOutputItemDecodeFailure>,
     terminal_output_decode_failure: Option<StreamTerminalOutputDecodeFailure>,
     streamed_text: bool,
+    streamed_refusal: bool,
 }
 
 struct TextDeltaEvent {
@@ -409,10 +410,12 @@ async fn parse_streaming_http_response(
 fn parse_streaming_response(body: &str) -> anyhow::Result<TurnResult> {
     let mut accumulator = StreamAccumulator::default();
     let mut sink = None;
+    let mut decoder = SseDecoder::default();
 
-    for data in sse_data_events(body) {
-        apply_stream_data(&mut accumulator, &data, &mut sink)?;
-    }
+    decoder.push(body.as_bytes(), &mut |data| {
+        apply_stream_data(&mut accumulator, data, &mut sink)
+    })?;
+    decoder.finish(&mut |data| apply_stream_data(&mut accumulator, data, &mut sink))?;
 
     ensure_stream_terminal(&accumulator)?;
     finalize_stream(accumulator)
@@ -454,6 +457,10 @@ fn apply_stream_event(
 ) -> anyhow::Result<Option<TextDeltaEvent>> {
     match event.get("type").and_then(serde_json::Value::as_str) {
         Some("response.output_text.delta") => Ok(apply_output_text_delta(accumulator, event)),
+        Some("response.refusal.delta") => {
+            apply_refusal_delta(accumulator, event);
+            Ok(None)
+        },
         Some("response.output_item.done") => {
             apply_output_item_done(accumulator, event);
             Ok(None)
@@ -498,6 +505,16 @@ fn apply_output_text_delta(
             .map(str::to_owned),
         text: delta.to_string(),
     })
+}
+
+fn apply_refusal_delta(accumulator: &mut StreamAccumulator, event: &serde_json::Value) {
+    if event
+        .get("delta")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|delta| !delta.is_empty())
+    {
+        accumulator.streamed_refusal = true;
+    }
 }
 
 fn apply_output_item_done(accumulator: &mut StreamAccumulator, event: &serde_json::Value) {
@@ -835,6 +852,7 @@ fn finalize_stream(mut accumulator: StreamAccumulator) -> anyhow::Result<TurnRes
         .status
         .as_deref()
         .or_else(|| accumulator.terminal.status_fallback());
+    let contains_refusal = accumulator.streamed_refusal || response_contains_refusal(&api_response);
     let termination = responses_termination(
         status,
         api_response
@@ -842,7 +860,7 @@ fn finalize_stream(mut accumulator: StreamAccumulator) -> anyhow::Result<TurnRes
             .iter()
             .filter_map(|output| output.status.as_deref()),
         accumulator.incomplete_reason.as_deref(),
-        response_contains_refusal(&api_response),
+        contains_refusal,
     );
     let response_id = api_response.id.as_deref().unwrap_or("<missing id>");
     let usage = api_response
@@ -876,27 +894,6 @@ fn finalize_stream(mut accumulator: StreamAccumulator) -> anyhow::Result<TurnRes
         streamed_text,
         streamed_message_ids: Vec::new(),
     })
-}
-
-fn sse_data_events(body: &str) -> Vec<String> {
-    let mut events = Vec::new();
-    let mut data = Vec::new();
-
-    for line in body.lines() {
-        if line.is_empty() {
-            if !data.is_empty() {
-                events.push(data.join("\n"));
-                data.clear();
-            }
-        } else if let Some(value) = line.strip_prefix("data:") {
-            data.push(value.strip_prefix(' ').unwrap_or(value).to_string());
-        }
-    }
-
-    if !data.is_empty() {
-        events.push(data.join("\n"));
-    }
-    events
 }
 
 fn looks_like_sse_body(body: &[u8]) -> bool {

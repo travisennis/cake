@@ -1,8 +1,9 @@
 //! Incremental Server-Sent Events decoding for provider responses.
 //!
 //! Provider streams can split an SSE line across arbitrary transport chunks.
-//! [`SseDecoder`] buffers partial lines and dispatches complete `data` payloads
-//! as they arrive, preserving multi-byte UTF-8 text inside a line.
+//! [`SseDecoder`] buffers partial lines for LF, CRLF, and CR line endings and
+//! dispatches complete `data` payloads as they arrive, preserving multi-byte
+//! UTF-8 text inside a line.
 
 /// Whether a response advertises an SSE body.
 pub(super) fn is_event_stream_response(response: &reqwest::Response) -> bool {
@@ -23,6 +24,7 @@ pub(super) fn is_event_stream_response(response: &reqwest::Response) -> bool {
 pub(super) struct SseDecoder {
     pending: Vec<u8>,
     data: Vec<String>,
+    skip_lf: bool,
 }
 
 impl SseDecoder {
@@ -37,9 +39,26 @@ impl SseDecoder {
         on_event: &mut impl FnMut(&str) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         self.pending.extend_from_slice(chunk);
-        while let Some(index) = self.pending.iter().position(|byte| *byte == b'\n') {
+        loop {
+            if self.skip_lf {
+                if self.pending.is_empty() {
+                    break;
+                }
+                self.skip_lf = false;
+                if self.pending.first() == Some(&b'\n') {
+                    self.pending.drain(..1);
+                }
+            }
+            let Some((index, terminator)) =
+                self.pending.iter().enumerate().find_map(|(index, byte)| {
+                    matches!(byte, b'\n' | b'\r').then_some((index, *byte))
+                })
+            else {
+                break;
+            };
             let line = self.pending.drain(..=index).collect::<Vec<_>>();
-            self.process_line(&line[..line.len().saturating_sub(1)], on_event)?;
+            self.process_line(&line[..index], on_event)?;
+            self.skip_lf = terminator == b'\r';
         }
         Ok(())
     }
