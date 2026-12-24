@@ -252,25 +252,22 @@ impl Transport {
         }
     }
 
-    /// Send one request whose response may never arrive, returning its id.
-    fn send_open_request(&self, method: &str, params: Option<Value>) -> Result<u64, RequestError> {
+    /// Register and send one request whose response may never arrive, returning its id.
+    fn open_subscription(&self, method: &str, params: Option<Value>) -> Result<u64, RequestError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(RequestError::Closed(self.server.clone()));
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let frame = request_frame(id, method, params);
-        if self.writer.send(frame).is_err() {
-            return Err(RequestError::Closed(self.server.clone()));
-        }
-        Ok(id)
-    }
-
-    /// Remember an open subscription id.
-    fn add_subscription(&self, id: u64) {
         self.subscriptions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id);
+        let frame = request_frame(id, method, params);
+        if self.closed.load(Ordering::SeqCst) || self.writer.send(frame).is_err() {
+            self.remove_subscription(id);
+            return Err(RequestError::Closed(self.server.clone()));
+        }
+        Ok(id)
     }
 
     /// Whether `id` names a subscription this client opened.
@@ -501,9 +498,8 @@ impl McpClient {
         })));
         let id = self
             .transport
-            .send_open_request("subscriptions/listen", params)
+            .open_subscription("subscriptions/listen", params)
             .map_err(|error| error.to_string())?;
-        self.transport.add_subscription(id);
         debug!(
             target: "cake",
             "MCP server '{}' opened tool-list-change subscription {id}",
