@@ -7,19 +7,14 @@
 //! `CommandExt::pre_exec` only to restrict the child process after `fork()` and
 //! before `exec()`.
 
-use crate::clients::tools::sandbox::{SandboxConfig, SandboxStrategy};
+use crate::clients::tools::sandbox::{BoundPath, SandboxConfig, SandboxStrategy};
+use std::os::fd::AsFd;
+use std::path::PathBuf;
 
 #[derive(Debug, PartialEq, Eq)]
 enum EnforcementFailure {
     PartiallyEnforced,
     NotEnforced,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct RulePaths {
-    writable: Vec<std::path::PathBuf>,
-    writable_devices: Vec<std::path::PathBuf>,
-    read_execute: Vec<std::path::PathBuf>,
 }
 
 /// Device paths that receive read, write, and ioctl access in addition to the
@@ -30,6 +25,26 @@ struct RulePaths {
 /// `/dev/stderr`, and `/dev/fd` resolve to descriptors the process already
 /// holds; they are not separate filesystem grants here.
 const WRITABLE_DEVICE_PATHS: &[&str] = &["/dev/null", "/dev/tty", "/dev/ptmx", "/dev/pts"];
+
+/// Bind descriptors for the existing standard writable device paths.
+pub(super) fn bound_writable_devices() -> Vec<BoundPath> {
+    use std::os::unix::fs::FileTypeExt;
+
+    let paths: Vec<PathBuf> = WRITABLE_DEVICE_PATHS
+        .iter()
+        .map(|path| PathBuf::from(*path))
+        .filter(|path| {
+            path.metadata().is_ok_and(|metadata| {
+                let file_type = metadata.file_type();
+                file_type.is_file()
+                    || file_type.is_char_device()
+                    || file_type.is_block_device()
+                    || file_type.is_dir()
+            })
+        })
+        .collect();
+    super::bind_existing_paths(&paths)
+}
 
 /// Linux sandbox strategy using Landlock LSM
 #[derive(Debug, Clone, Copy)]
@@ -46,40 +61,10 @@ impl LandlockSandbox {
         }
     }
 
-    fn prepare_rule_paths(config: &SandboxConfig) -> RulePaths {
-        let existing = |paths: &[std::path::PathBuf]| {
-            paths.iter().filter(|path| path.exists()).cloned().collect()
-        };
-
-        RulePaths {
-            writable: existing(&config.writable),
-            writable_devices: Self::existing_writable_devices(),
-            read_execute: existing(&config.read_execute),
-        }
-    }
-
-    /// Keep only device paths that exist and can carry a Landlock rule.
-    fn existing_writable_devices() -> Vec<std::path::PathBuf> {
-        use std::os::unix::fs::FileTypeExt;
-
-        WRITABLE_DEVICE_PATHS
-            .iter()
-            .map(|path| std::path::PathBuf::from(*path))
-            .filter(|path| {
-                path.metadata().is_ok_and(|metadata| {
-                    let file_type = metadata.file_type();
-                    file_type.is_file()
-                        || file_type.is_char_device()
-                        || file_type.is_block_device()
-                        || file_type.is_dir()
-                })
-            })
-            .collect()
-    }
-
-    /// Create and populate the ruleset in the parent process.
+    /// Create and populate the ruleset in the parent process from the grant
+    /// descriptors retained when the grants were validated.
     fn prepare_ruleset(config: &SandboxConfig) -> Result<landlock::RulesetCreated, String> {
-        use landlock::{ABI, Access, AccessFs, Ruleset, RulesetAttr, RulesetCreatedAttr};
+        use landlock::{ABI, Access, AccessFs, Ruleset, RulesetAttr};
 
         let abi = ABI::V5;
 
@@ -89,35 +74,40 @@ impl LandlockSandbox {
             .create()
             .map_err(|e| format!("Failed to create Landlock ruleset: {e}"))?;
 
-        let paths = Self::prepare_rule_paths(config);
-
         let rw_access = AccessFs::from_all(abi);
-        for path in &paths.writable {
-            ruleset = ruleset
-                .add_rules(landlock::path_beneath_rules([path], rw_access))
-                .map_err(|e| format!("Failed to add rw rule for {}: {e}", path.display()))?;
+        for bound in &config.bound.writable {
+            ruleset = Self::add_bound_rule(ruleset, bound, rw_access, "rw")?;
         }
 
         let device_access = AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::IoctlDev;
-        for path in &paths.writable_devices {
-            ruleset = ruleset
-                .add_rules(landlock::path_beneath_rules([path], device_access))
-                .map_err(|e| format!("Failed to add device rule for {}: {e}", path.display()))?;
+        for bound in &config.bound.writable_devices {
+            ruleset = Self::add_bound_rule(ruleset, bound, device_access, "device")?;
         }
 
         let read_execute_access = AccessFs::ReadFile | AccessFs::ReadDir | AccessFs::Execute;
-        for path in &paths.read_execute {
-            ruleset = ruleset
-                .add_rules(landlock::path_beneath_rules([path], read_execute_access))
-                .map_err(|e| {
-                    format!(
-                        "Failed to add read-and-execute rule for {}: {e}",
-                        path.display()
-                    )
-                })?;
+        for bound in &config.bound.read_execute {
+            ruleset =
+                Self::add_bound_rule(ruleset, bound, read_execute_access, "read-and-execute")?;
         }
 
         Ok(ruleset)
+    }
+
+    fn add_bound_rule(
+        ruleset: landlock::RulesetCreated,
+        bound: &BoundPath,
+        access: landlock::BitFlags<landlock::AccessFs>,
+        kind: &str,
+    ) -> Result<landlock::RulesetCreated, String> {
+        use landlock::RulesetCreatedAttr;
+
+        let rule = landlock::PathBeneath::new(bound.handle.as_fd(), access);
+        ruleset.add_rule(rule).map_err(|error| {
+            format!(
+                "Failed to add {kind} rule for {}: {error}",
+                bound.path.display()
+            )
+        })
     }
 
     /// Restrict the post-fork child without allocation or filesystem discovery.

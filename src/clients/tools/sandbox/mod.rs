@@ -130,12 +130,41 @@ pub fn resolve_sandbox_policy(cli: Option<SandboxPolicy>) -> SandboxPolicy {
     resolve_sandbox_policy_with_source(cli).0
 }
 
+/// A validated grant object held open for Linux Landlock rules.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+pub(super) struct BoundPath {
+    /// The grant path that was opened, kept for error messages.
+    pub path: PathBuf,
+    /// An `O_PATH` descriptor for the validated object.
+    pub handle: std::sync::Arc<std::fs::File>,
+}
+
+/// Linux descriptors bound to the two ordinary OS grant classes plus the
+/// standard writable devices.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+pub(super) struct BoundGrants {
+    /// Read, write, and execute descriptors.
+    pub writable: Vec<BoundPath>,
+    /// Read, write, and ioctl descriptors for standard devices.
+    pub writable_devices: Vec<BoundPath>,
+    /// Read and execute descriptors.
+    pub read_execute: Vec<BoundPath>,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct SandboxConfig {
     /// Paths with read, write, and execute access.
     pub writable: Vec<PathBuf>,
     /// Paths with read and execute access, but no write access.
     pub read_execute: Vec<PathBuf>,
+    /// Descriptors bound to the projected grant paths when grants were
+    /// validated. Landlock rules reference these descriptors so retargeting a
+    /// configured alias after startup cannot move a grant; `writable` and
+    /// `read_execute` keep the lexical and canonical aliases for diagnostics.
+    #[cfg(target_os = "linux")]
+    pub bound: BoundGrants,
     /// The sandbox policy this config was built for. The macOS strategy uses
     /// this to adjust rules that are not derived purely from the path lists
     /// (e.g. macOS Keychain file grants and app-launching capabilities); the
@@ -301,6 +330,10 @@ pub(super) struct PathGrants {
     pub user_grants: Vec<PathBuf>,
     /// The policy this value was built for.
     pub policy: SandboxPolicy,
+    /// Linux descriptors bound to the projected grant paths when the grants
+    /// were validated.
+    #[cfg(target_os = "linux")]
+    pub bound: BoundGrants,
 }
 
 impl PathGrants {
@@ -396,6 +429,21 @@ impl PathGrants {
             (read_write, read_only, sandbox_writable)
         };
 
+        #[cfg(target_os = "linux")]
+        let bound = {
+            let (writable, read_execute) = bash_path_classes(
+                &read_write,
+                &read_only,
+                &sandbox_writable,
+                &sandbox_only_read,
+            );
+            BoundGrants {
+                writable: bind_existing_paths(&writable),
+                writable_devices: Vec::new(),
+                read_execute: bind_existing_paths(&read_execute),
+            }
+        };
+
         Self {
             read_write,
             read_only,
@@ -404,6 +452,8 @@ impl PathGrants {
             denied: Self::denied_paths(home),
             user_grants,
             policy,
+            #[cfg(target_os = "linux")]
+            bound,
         }
     }
 
@@ -575,23 +625,19 @@ impl SandboxConfig {
     /// Bash remains governed by the OS sandbox and the external gate, and its
     /// diagnostics must describe what the OS profile allows.
     pub(super) fn from_grants(grants: &PathGrants) -> Self {
-        let mut writable = grants.read_write.clone();
-        writable.extend(grants.sandbox_writable.iter().cloned());
-        let writable = dedup_vec(writable);
+        let (writable, read_execute) = bash_path_classes(
+            &grants.read_write,
+            &grants.read_only,
+            &grants.sandbox_writable,
+            &grants.sandbox_only_read,
+        );
 
-        let sandbox_writable: std::collections::HashSet<&Path> = grants
-            .sandbox_writable
-            .iter()
-            .map(PathBuf::as_path)
-            .collect();
-        let mut read_execute: Vec<PathBuf> = grants
-            .read_only
-            .iter()
-            .filter(|path| !sandbox_writable.contains(path.as_path()))
-            .cloned()
-            .collect();
-        read_execute.extend(grants.sandbox_only_read.iter().cloned());
-        let read_execute = dedup_vec(read_execute);
+        #[cfg(target_os = "linux")]
+        let bound = {
+            let mut bound = grants.bound.clone();
+            bound.writable_devices = linux::bound_writable_devices();
+            bound
+        };
 
         let config = Self {
             writable,
@@ -600,6 +646,8 @@ impl SandboxConfig {
             policy: grants.policy,
             #[cfg(target_os = "macos")]
             profile: std::sync::Arc::new(std::sync::OnceLock::new()),
+            #[cfg(target_os = "linux")]
+            bound,
             user_grants: grants.user_grants.clone(),
         };
 
@@ -1003,11 +1051,77 @@ fn scm_prefix_siblings(home: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// Project the shared grant classes into the Bash-facing writable and
+/// read-execute path lists.
+fn bash_path_classes(
+    read_write: &[PathBuf],
+    read_only: &[PathBuf],
+    sandbox_writable: &[PathBuf],
+    sandbox_only_read: &[PathBuf],
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut writable = read_write.to_vec();
+    writable.extend(sandbox_writable.iter().cloned());
+    let writable = dedup_vec(writable);
+
+    let sandbox_writable_set: std::collections::HashSet<&Path> =
+        sandbox_writable.iter().map(PathBuf::as_path).collect();
+    let mut read_execute: Vec<PathBuf> = read_only
+        .iter()
+        .filter(|path| !sandbox_writable_set.contains(path.as_path()))
+        .cloned()
+        .collect();
+    read_execute.extend(sandbox_only_read.iter().cloned());
+    let read_execute = dedup_vec(read_execute);
+
+    (writable, read_execute)
+}
+
 /// Deduplicate a path vector preserving first-seen order.
 fn dedup_vec(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut seen = std::collections::HashSet::new();
     paths.retain(|p| seen.insert(p.clone()));
     paths
+}
+
+/// Open every existing grant path once and retain its descriptor.
+#[cfg(target_os = "linux")]
+fn bind_existing_paths(paths: &[PathBuf]) -> Vec<BoundPath> {
+    let mut bound = Vec::new();
+    for path in paths {
+        if let Ok(handle) = open_bound_path(path) {
+            bound.push(BoundPath {
+                path: path.clone(),
+                handle: std::sync::Arc::new(handle),
+            });
+        }
+    }
+    bound
+}
+
+#[cfg(target_os = "linux")]
+fn open_bound_path(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let raw = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|error| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("grant path contains a NUL byte: {error}"),
+        )
+    })?;
+    let fd = loop {
+        // SAFETY: `raw` is NUL-terminated and O_PATH takes no mode argument.
+        let fd = unsafe { libc::open(raw.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        if fd >= 0 {
+            break fd;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    };
+    // SAFETY: a successful open returns a new, uniquely owned descriptor.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
 /// Platform-specific sandbox strategy trait
