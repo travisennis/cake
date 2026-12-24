@@ -1679,7 +1679,6 @@ fn accumulate_session_totals(
     totals.blob_count += report.blob_count;
     totals.referenced_count += report.referenced_count;
     totals.unreferenced_count += report.unreferenced_count;
-    totals.unreferenced_bytes += report.unreferenced_bytes;
     totals.temporary_file_count += report.temporary_file_count;
     totals.missing_reference_count += report.missing_references.len();
     totals.corrupt_reference_count += report.corrupt_references.len();
@@ -1687,6 +1686,8 @@ fn accumulate_session_totals(
         totals.observe_stored_file(file);
         if file.referenced {
             totals.observe_referenced_file(file);
+        } else {
+            totals.observe_unreferenced_file(file);
         }
     }
 }
@@ -1734,6 +1735,7 @@ struct TotalsAccumulator {
     orphaned_store_bytes: u64,
     stored_identities: BTreeSet<(u64, u64)>,
     referenced_identities: BTreeSet<(u64, u64)>,
+    unreferenced_identities: BTreeSet<(u64, u64)>,
     orphaned_identities: BTreeSet<(u64, u64)>,
 }
 
@@ -1755,6 +1757,15 @@ impl TotalsAccumulator {
             return;
         }
         self.referenced_bytes += file.size;
+    }
+
+    fn observe_unreferenced_file(&mut self, file: &BlobFile) {
+        if let Some(identity) = file.identity
+            && !self.unreferenced_identities.insert(identity)
+        {
+            return;
+        }
+        self.unreferenced_bytes += file.size;
     }
 
     fn observe_orphaned_file(&mut self, file: &BlobFile) {
