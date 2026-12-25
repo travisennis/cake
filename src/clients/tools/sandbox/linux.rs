@@ -76,18 +76,18 @@ impl LandlockSandbox {
 
         let rw_access = AccessFs::from_all(abi);
         for bound in &config.bound.writable {
-            ruleset = Self::add_bound_rule(ruleset, bound, rw_access, "rw")?;
+            ruleset = Self::add_bound_rule(ruleset, bound, rw_access, abi, "rw")?;
         }
 
         let device_access = AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::IoctlDev;
         for bound in &config.bound.writable_devices {
-            ruleset = Self::add_bound_rule(ruleset, bound, device_access, "device")?;
+            ruleset = Self::add_bound_rule(ruleset, bound, device_access, abi, "device")?;
         }
 
         let read_execute_access = AccessFs::ReadFile | AccessFs::ReadDir | AccessFs::Execute;
         for bound in &config.bound.read_execute {
             ruleset =
-                Self::add_bound_rule(ruleset, bound, read_execute_access, "read-and-execute")?;
+                Self::add_bound_rule(ruleset, bound, read_execute_access, abi, "read-and-execute")?;
         }
 
         Ok(ruleset)
@@ -97,10 +97,26 @@ impl LandlockSandbox {
         ruleset: landlock::RulesetCreated,
         bound: &BoundPath,
         access: landlock::BitFlags<landlock::AccessFs>,
+        abi: landlock::ABI,
         kind: &str,
     ) -> Result<landlock::RulesetCreated, String> {
-        use landlock::RulesetCreatedAttr;
+        use landlock::{AccessFs, RulesetCreatedAttr};
 
+        let is_directory = bound
+            .handle
+            .metadata()
+            .map_err(|error| {
+                format!(
+                    "Failed to inspect {kind} rule for {}: {error}",
+                    bound.path.display()
+                )
+            })?
+            .is_dir();
+        let access = if is_directory {
+            access
+        } else {
+            access & AccessFs::from_file(abi)
+        };
         let rule = landlock::PathBeneath::new(bound.handle.as_fd(), access);
         ruleset.add_rule(rule).map_err(|error| {
             format!(
