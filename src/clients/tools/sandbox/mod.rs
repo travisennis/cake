@@ -1002,8 +1002,31 @@ fn is_standard_writable_device(path: &Path) -> bool {
 
 /// Freeze each existing directory to its lexical and canonical forms.
 fn frozen_existing_dirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
-    let existing: Vec<PathBuf> = dirs.iter().filter(|dir| dir.exists()).cloned().collect();
-    deduplicated_with_canonical(&existing)
+    let frozen = crate::concurrency::map_ordered(dirs, |dir| {
+        let exists = dir.exists();
+        let canonical = if exists {
+            dir.canonicalize().ok()
+        } else {
+            None
+        };
+        (exists, canonical)
+    });
+    let mut result = Vec::with_capacity(dirs.len().saturating_mul(2));
+    let mut seen = std::collections::HashSet::new();
+    for (dir, (exists, canonical)) in dirs.iter().zip(frozen) {
+        if !exists {
+            continue;
+        }
+        if seen.insert(dir.clone()) {
+            result.push(dir.clone());
+        }
+        if let Some(canonical) = canonical
+            && seen.insert(canonical.clone())
+        {
+            result.push(canonical);
+        }
+    }
+    result
 }
 
 /// Freeze each path to its lexical and canonical forms once, deduplicated.

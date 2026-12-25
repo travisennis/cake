@@ -390,11 +390,6 @@ impl SkillCatalog {
         }
     }
 
-    /// Check if a path corresponds to a known skill location.
-    pub fn get_skill_by_location(&self, path: &Path) -> Option<&Skill> {
-        self.skills.iter().find(|s| s.location == path)
-    }
-
     /// Filter catalog to only include specified skills.
     pub fn filter_to(&mut self, skill_names: &[String]) {
         self.skills.retain(|s| skill_names.contains(&s.name));
@@ -437,59 +432,124 @@ impl SkillCatalog {
             .iter()
             .map(|skill| shorten_description(&skill.description, budget.description_characters))
             .collect();
-        let mut keep = self.skills.len();
-        loop {
-            let omitted_skills: Vec<String> = self.skills[keep..]
-                .iter()
-                .map(|skill| skill.name.clone())
-                .collect();
-            let xml = render_skill_catalog(
-                self.skills[..keep]
-                    .iter()
-                    .zip(descriptions[..keep].iter())
-                    .map(|(skill, description)| (skill, description.as_str())),
-                &omitted_skills,
-            );
-            let over_budget = xml.chars().count() > budget.catalog_characters;
-            if !over_budget || !allow_omissions || keep == 1 {
-                let shortened_descriptions = self.skills[..keep]
-                    .iter()
-                    .zip(descriptions[..keep].iter())
-                    .filter(|(skill, description)| {
-                        skill.description.as_str() != description.as_str()
-                    })
-                    .count();
-                return SkillCatalogRender {
-                    xml,
-                    omitted_skills,
-                    shortened_descriptions,
-                    over_budget,
-                    budget,
-                };
-            }
-            keep -= 1;
+        let entries: Vec<String> = self
+            .skills
+            .iter()
+            .zip(descriptions.iter())
+            .map(|(skill, description)| render_skill_entry(skill, description))
+            .collect();
+        let keep = if allow_omissions {
+            select_kept_skills(&entries, &self.skills, budget.catalog_characters)
+        } else {
+            self.skills.len()
+        };
+        let omitted_skills: Vec<String> = self.skills[keep..]
+            .iter()
+            .map(|skill| skill.name.clone())
+            .collect();
+        let xml = render_skill_catalog(&entries[..keep], &omitted_skills);
+        let over_budget = xml.chars().count() > budget.catalog_characters;
+        let shortened_descriptions = self.skills[..keep]
+            .iter()
+            .zip(descriptions[..keep].iter())
+            .filter(|(skill, description)| skill.description.as_str() != description.as_str())
+            .count();
+        SkillCatalogRender {
+            xml,
+            omitted_skills,
+            shortened_descriptions,
+            over_budget,
+            budget,
         }
     }
 }
 
+const SKILL_CATALOG_WRAPPER_CHARS: usize =
+    "<available_skills>\n".len() + "</available_skills>".len();
+
+/// Pick the largest retained prefix that fits the rendered character budget.
+fn select_kept_skills(entries: &[String], skills: &[Skill], catalog_characters: usize) -> usize {
+    let mut prefix_chars = Vec::with_capacity(entries.len() + 1);
+    let mut total = 0_usize;
+    prefix_chars.push(total);
+    for entry in entries {
+        total = total.saturating_add(entry.chars().count());
+        prefix_chars.push(total);
+    }
+    let escaped_name_chars: Vec<usize> = skills
+        .iter()
+        .map(|skill| xml_escape(&skill.name).chars().count())
+        .collect();
+    let mut keep = skills.len();
+    while keep > 1 {
+        let characters = SKILL_CATALOG_WRAPPER_CHARS
+            .saturating_add(prefix_chars[keep])
+            .saturating_add(omitted_notice_chars(&escaped_name_chars, keep));
+        if characters <= catalog_characters {
+            break;
+        }
+        keep -= 1;
+    }
+    keep
+}
+
+fn omitted_notice_chars(escaped_name_chars: &[usize], keep: usize) -> usize {
+    let omitted = escaped_name_chars.len().saturating_sub(keep);
+    if omitted == 0 {
+        return 0;
+    }
+    let listed = omitted.min(MAX_OMITTED_SKILL_NAMES);
+    let mut characters = "  <omitted_skills count=\"\">\n"
+        .len()
+        .saturating_add(decimal_digits(omitted))
+        .saturating_add(listed.saturating_mul("    <skill>".len() + "</skill>\n".len()))
+        .saturating_add(
+            escaped_name_chars[keep..keep + listed]
+                .iter()
+                .fold(0_usize, |sum, chars| sum.saturating_add(*chars)),
+        )
+        .saturating_add("  </omitted_skills>\n".len());
+    if omitted > MAX_OMITTED_SKILL_NAMES {
+        characters = characters
+            .saturating_add("    <more count=\"\"/>\n".len())
+            .saturating_add(decimal_digits(omitted - MAX_OMITTED_SKILL_NAMES));
+    }
+    characters
+}
+
+const fn decimal_digits(mut value: usize) -> usize {
+    let mut digits = 1;
+    while value >= 10 {
+        value /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+/// Render one skill entry exactly as it appears inside the catalog.
+fn render_skill_entry(skill: &Skill, description: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut xml = String::new();
+    xml.push_str("  <skill>\n");
+    _ = writeln!(xml, "    <name>{}</name>", xml_escape(&skill.name));
+    _ = writeln!(
+        xml,
+        "    <description>{}</description>",
+        xml_escape(description)
+    );
+    _ = writeln!(xml, "    <location>{}</location>", skill.location.display());
+    xml.push_str("  </skill>\n");
+    xml
+}
+
 /// Render the catalog XML for a selected set of skills.
-fn render_skill_catalog<'a>(
-    skills: impl IntoIterator<Item = (&'a Skill, &'a str)>,
-    omitted_skills: &[String],
-) -> String {
+fn render_skill_catalog(entries: &[String], omitted_skills: &[String]) -> String {
     use std::fmt::Write as _;
 
     let mut xml = String::from("<available_skills>\n");
-    for (skill, description) in skills {
-        xml.push_str("  <skill>\n");
-        _ = writeln!(xml, "    <name>{}</name>", xml_escape(&skill.name));
-        _ = writeln!(
-            xml,
-            "    <description>{}</description>",
-            xml_escape(description)
-        );
-        _ = writeln!(xml, "    <location>{}</location>", skill.location.display());
-        xml.push_str("  </skill>\n");
+    for entry in entries {
+        xml.push_str(entry);
     }
     if !omitted_skills.is_empty() {
         _ = writeln!(xml, "  <omitted_skills count=\"{}\">", omitted_skills.len());
@@ -723,9 +783,14 @@ fn scan_directory(
         },
     };
 
+    let mut candidate_paths = Vec::new();
     for entry in entries.filter_map(Result::ok) {
         let path = entry.path();
-        if !path.is_dir() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let is_directory = file_type.is_dir() || (file_type.is_symlink() && path.is_dir());
+        if !is_directory {
             continue;
         }
 
@@ -735,31 +800,53 @@ fn scan_directory(
             continue;
         }
 
-        let skill_md = path.join("SKILL.md");
-        if skill_md.exists() && skill_md.is_file() {
-            match Skill::parse(&skill_md, scope) {
-                Ok(skill) => {
-                    if names_seen.contains(&skill.name) {
-                        catalog.diagnostics.push(SkillDiagnostic {
-                            level: DiagnosticLevel::Warning,
-                            message: format!(
-                                "Duplicate skill name '{}' within same scope, using first found",
-                                skill.name
-                            ),
-                            file: skill.location.clone(),
-                        });
-                    } else {
-                        names_seen.insert(skill.name.clone());
-                        catalog.skills.push(skill);
-                    }
-                },
-                Err(diagnostic) => {
-                    catalog.diagnostics.push(diagnostic);
-                },
-            }
-        }
+        candidate_paths.push(path);
+    }
 
+    let parsed_skills = crate::concurrency::map_ordered(&candidate_paths, |path| {
+        parse_skill_candidate(path, scope)
+    });
+
+    for (path, parsed_skill) in candidate_paths.into_iter().zip(parsed_skills) {
+        if let Some(parsed_skill) = parsed_skill {
+            apply_parsed_skill(catalog, names_seen, parsed_skill);
+        }
         scan_directory(&path, scope, catalog, names_seen, scanned_dirs, depth + 1);
+    }
+}
+
+fn parse_skill_candidate(path: &Path, scope: SkillScope) -> Option<Result<Skill, SkillDiagnostic>> {
+    let skill_md = path.join("SKILL.md");
+    if !skill_md.is_file() {
+        return None;
+    }
+    Some(Skill::parse(&skill_md, scope))
+}
+
+fn apply_parsed_skill(
+    catalog: &mut SkillCatalog,
+    names_seen: &mut HashSet<String>,
+    parsed_skill: Result<Skill, SkillDiagnostic>,
+) {
+    match parsed_skill {
+        Ok(skill) => {
+            if names_seen.contains(&skill.name) {
+                catalog.diagnostics.push(SkillDiagnostic {
+                    level: DiagnosticLevel::Warning,
+                    message: format!(
+                        "Duplicate skill name '{}' within same scope, using first found",
+                        skill.name
+                    ),
+                    file: skill.location,
+                });
+            } else {
+                names_seen.insert(skill.name.clone());
+                catalog.skills.push(skill);
+            }
+        },
+        Err(diagnostic) => {
+            catalog.diagnostics.push(diagnostic);
+        },
     }
 }
 

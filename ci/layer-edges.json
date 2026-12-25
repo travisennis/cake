@@ -5,6 +5,7 @@
     "build_info": [],
     "cli": [
       "clients",
+      "concurrency",
       "config",
       "exit_code",
       "gates",
