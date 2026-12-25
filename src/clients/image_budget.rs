@@ -13,8 +13,10 @@
 //! a model-visible marker in the owning item's text.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::Cursor;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use base64::Engine as _;
 use image::imageops::FilterType;
@@ -55,6 +57,12 @@ const DOWNSCALE_JPEG_QUALITY: u8 = 85;
 const SUPPORTED_IMAGE_MEDIA_TYPES: &[&str] =
     &["image/png", "image/jpeg", "image/gif", "image/webp"];
 
+/// Prepared downscales retained for unchanged images.
+const DOWNSCALE_CACHE_MAX_ENTRIES: usize = 64;
+
+/// Base64 bytes retained by the prepared downscale cache.
+const DOWNSCALE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
 /// The bytes `ReadImage` sends, plus the dimensions the model-visible output
 /// reports.
 pub struct PreparedImage {
@@ -73,6 +81,124 @@ pub struct Downscaled {
     pub bytes: Vec<u8>,
     pub media_type: &'static str,
     pub size: (u32, u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DownscaleCacheKey {
+    source_id: ContentId,
+    media_type: String,
+    source_size: (u32, u32),
+    max_bytes: usize,
+    max_pixels: u64,
+}
+
+#[derive(Debug, Clone)]
+struct PreparedDownscale {
+    image: ImagePart,
+    emitted_size: (u32, u32),
+    emitted_bytes: usize,
+}
+
+type DownscaleResult = Result<PreparedDownscale, String>;
+
+#[derive(Debug)]
+struct DownscaleCacheEntry {
+    key: DownscaleCacheKey,
+    result: DownscaleResult,
+    retained_bytes: usize,
+}
+
+#[derive(Debug, Default)]
+struct DownscaleCache {
+    entries: VecDeque<DownscaleCacheEntry>,
+    retained_bytes: usize,
+}
+
+impl DownscaleCache {
+    fn get(&mut self, key: &DownscaleCacheKey) -> Option<DownscaleResult> {
+        let index = self.entries.iter().position(|entry| &entry.key == key)?;
+        let entry = self.entries.remove(index)?;
+        let result = entry.result.clone();
+        self.entries.push_back(entry);
+        Some(result)
+    }
+
+    fn insert(&mut self, key: DownscaleCacheKey, result: DownscaleResult) {
+        let retained_bytes = result
+            .as_ref()
+            .map_or(0, |prepared| prepared.image.data_base64.len());
+        if retained_bytes > DOWNSCALE_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(index) = self.entries.iter().position(|entry| entry.key == key)
+            && let Some(entry) = self.entries.remove(index)
+        {
+            self.retained_bytes = self.retained_bytes.saturating_sub(entry.retained_bytes);
+        }
+        while self.entries.len() >= DOWNSCALE_CACHE_MAX_ENTRIES
+            || self.retained_bytes.saturating_add(retained_bytes) > DOWNSCALE_CACHE_MAX_BYTES
+        {
+            let Some(entry) = self.entries.pop_front() else {
+                break;
+            };
+            self.retained_bytes = self.retained_bytes.saturating_sub(entry.retained_bytes);
+        }
+        self.retained_bytes = self.retained_bytes.saturating_add(retained_bytes);
+        self.entries.push_back(DownscaleCacheEntry {
+            key,
+            result,
+            retained_bytes,
+        });
+    }
+}
+
+struct DecodedSlotImage {
+    bytes: Vec<u8>,
+    verified_id: Option<ContentId>,
+}
+
+fn downscale_cache() -> &'static Mutex<DownscaleCache> {
+    static CACHE: OnceLock<Mutex<DownscaleCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(DownscaleCache::default()))
+}
+
+fn lock_downscale_cache() -> MutexGuard<'static, DownscaleCache> {
+    downscale_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn cached_downscale(
+    key: DownscaleCacheKey,
+    compute: impl FnOnce() -> DownscaleResult,
+) -> DownscaleResult {
+    let cached = lock_downscale_cache().get(&key);
+    if let Some(cached) = cached {
+        return cached;
+    }
+    let result = compute();
+    lock_downscale_cache().insert(key, result.clone());
+    result
+}
+
+fn prepared_downscale(downscaled: Downscaled) -> PreparedDownscale {
+    let Downscaled {
+        bytes,
+        media_type,
+        size,
+    } = downscaled;
+    let emitted_bytes = bytes.len();
+    let digest = ContentId::from_bytes(&bytes).to_string();
+    let image = ImagePart {
+        media_type: media_type.to_string(),
+        data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        content_id: Some(digest),
+    };
+    PreparedDownscale {
+        image,
+        emitted_size: size,
+        emitted_bytes,
+    }
 }
 
 /// Whether a media type is one of the four supported codecs.
@@ -744,9 +870,9 @@ fn prepare_slot(
     slot: &ImageSlot<'_>,
     policy: &ResolvedImagePolicy,
 ) -> Result<SlotOutcome, ImageBudgetError> {
-    let bytes = decode_slot_bytes(slot)?;
-    let dimensions = slot_dimensions(slot, &bytes)?;
-    let original_bytes = bytes.len();
+    let decoded = decode_slot_bytes(slot)?;
+    let dimensions = slot_dimensions(slot, &decoded.bytes)?;
+    let original_bytes = decoded.bytes.len();
     let Some(size) = dimensions else {
         if original_bytes > policy.max_bytes {
             return cannot_fit_outcome(
@@ -771,10 +897,10 @@ fn prepare_slot(
     if image_fits(size, original_pixels, original_bytes, policy) {
         return Ok(keep_outcome(slot, Some(size), original_bytes));
     }
-    downscale_slot(slot, &bytes, size, policy)
+    downscale_slot(slot, decoded, size, policy)
 }
 
-fn decode_slot_bytes(slot: &ImageSlot<'_>) -> Result<Vec<u8>, ImageBudgetError> {
+fn decode_slot_bytes(slot: &ImageSlot<'_>) -> Result<DecodedSlotImage, ImageBudgetError> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&slot.image.data_base64)
         .map_err(|error| ImageBudgetError::InvalidBase64 {
@@ -783,7 +909,10 @@ fn decode_slot_bytes(slot: &ImageSlot<'_>) -> Result<Vec<u8>, ImageBudgetError> 
             detail: error.to_string(),
         })?;
     let Some(content_id) = slot.image.content_id.as_deref() else {
-        return Ok(bytes);
+        return Ok(DecodedSlotImage {
+            bytes,
+            verified_id: None,
+        });
     };
     let Ok(expected) = ContentId::parse(content_id) else {
         return Err(ImageBudgetError::DigestMismatch {
@@ -801,7 +930,10 @@ fn decode_slot_bytes(slot: &ImageSlot<'_>) -> Result<Vec<u8>, ImageBudgetError> 
             actual: ContentId::from_bytes(&bytes).to_string(),
         });
     }
-    Ok(bytes)
+    Ok(DecodedSlotImage {
+        bytes,
+        verified_id: Some(expected),
+    })
 }
 
 fn slot_dimensions(
@@ -860,28 +992,36 @@ fn keep_outcome(
 
 fn downscale_slot(
     slot: &ImageSlot<'_>,
-    bytes: &[u8],
+    decoded: DecodedSlotImage,
     source_size: (u32, u32),
     policy: &ResolvedImagePolicy,
 ) -> Result<SlotOutcome, ImageBudgetError> {
-    match downscale_to_budget(bytes, &slot.image.media_type, source_size, policy) {
-        Ok(downscaled) => {
-            let emitted_bytes = downscaled.bytes.len();
-            let emitted_size = downscaled.size;
-            let digest = ContentId::from_bytes(&downscaled.bytes).to_string();
-            let image = ImagePart {
-                media_type: downscaled.media_type.to_string(),
-                data_base64: base64::engine::general_purpose::STANDARD.encode(&downscaled.bytes),
-                content_id: Some(digest),
-            };
+    let DecodedSlotImage { bytes, verified_id } = decoded;
+    let original_bytes = bytes.len();
+    let source_id = verified_id.unwrap_or_else(|| ContentId::from_bytes(&bytes));
+    let key = DownscaleCacheKey {
+        source_id,
+        media_type: slot.image.media_type.clone(),
+        source_size,
+        max_bytes: policy.max_bytes,
+        max_pixels: policy.max_pixels,
+    };
+    let result = cached_downscale(key, || {
+        downscale_to_budget(&bytes, &slot.image.media_type, source_size, policy)
+            .map(prepared_downscale)
+    });
+    match result {
+        Ok(prepared) => {
+            let emitted_bytes = prepared.emitted_bytes;
+            let emitted_size = prepared.emitted_size;
             Ok(SlotOutcome {
-                entry: ImagePlanEntry::Replace(image),
+                entry: ImagePlanEntry::Replace(prepared.image),
                 record: ImageBudgetRecord {
                     slot: slot.ordinal,
                     media_type: slot.image.media_type.clone(),
                     original_size: Some(source_size),
                     emitted_size: Some(emitted_size),
-                    original_bytes: bytes.len(),
+                    original_bytes,
                     emitted_bytes,
                     change: ImageBudgetChange::Downscaled,
                 },
@@ -892,7 +1032,7 @@ fn downscale_slot(
                 original_pixels: pixel_count(source_size),
             })
         },
-        Err(detail) => cannot_fit_outcome(slot, Some(source_size), bytes.len(), &detail),
+        Err(detail) => cannot_fit_outcome(slot, Some(source_size), original_bytes, &detail),
     }
 }
 
