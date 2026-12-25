@@ -148,6 +148,14 @@ impl ProviderAttemptError {
         self.0.responses_failed.as_deref()
     }
 
+    pub(super) fn into_nonretryable_error(self) -> anyhow::Error {
+        let mut error = self.into_error();
+        if let Some(failed) = error.downcast_mut::<ResponsesStreamFailed>() {
+            failed.retry_forbidden = true;
+        }
+        error
+    }
+
     pub(super) fn into_error(self) -> anyhow::Error {
         self.0.error
     }
@@ -238,12 +246,13 @@ impl Backend {
         response: reqwest::Response,
         model: &str,
         stall_window: std::time::Duration,
+        tools: &[Tool],
         sink: Option<&mut dyn ProviderStreamSink>,
     ) -> Result<TurnResult, ProviderAttemptError> {
         let result = match self {
             Self::Responses => responses::parse_response(response, model, stall_window, sink).await,
             Self::ChatCompletions => {
-                chat_completions::parse_response(response, model, stall_window, sink).await
+                chat_completions::parse_response(response, model, stall_window, tools, sink).await
             },
         };
         result.map_err(ProviderAttemptError::new)

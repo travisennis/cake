@@ -166,15 +166,15 @@ pub fn classify_http_failure(
         return RetryDecision::DoNotRetry;
     }
 
+    let x_should_retry = parse_x_should_retry(&failure.headers);
+    if x_should_retry == Some(false) {
+        return RetryDecision::DoNotRetry;
+    }
+
     if let Some((status, overrides)) =
         context_overflow_retry(policy, failure, attempt, current_overrides)
     {
         return RetryDecision::RetryWithOverrides { status, overrides };
-    }
-
-    let x_should_retry = parse_x_should_retry(&failure.headers);
-    if x_should_retry == Some(false) {
-        return RetryDecision::DoNotRetry;
     }
 
     let is_overloaded = has_overloaded_marker(&failure.body);
@@ -479,6 +479,10 @@ fn parse_retry_after_at(headers: &HeaderMap, now: Timestamp) -> Option<Duration>
     }
 
     Duration::try_from(delay).ok()
+}
+
+pub(super) fn response_forbids_retry(headers: &HeaderMap) -> bool {
+    parse_x_should_retry(headers) == Some(false)
 }
 
 fn parse_x_should_retry(headers: &HeaderMap) -> Option<bool> {

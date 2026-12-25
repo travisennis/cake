@@ -143,8 +143,8 @@ pub fn write_atomic_owner_only(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Apply the session-file creation mode and refuse to follow a final symlink.
 ///
-/// `O_NOFOLLOW` closes the gap between the path check and the open on Unix;
-/// platforms without it still rely on the explicit symlink check.
+/// On Unix, `O_NOFOLLOW` rejects a substituted symlink and `O_NONBLOCK`
+/// lets callers inspect a substituted FIFO without waiting for a peer.
 pub fn apply_session_options(options: &mut OpenOptions) {
     #[cfg(unix)]
     {
@@ -152,7 +152,7 @@ pub fn apply_session_options(options: &mut OpenOptions) {
 
         options
             .mode(OWNER_ONLY_FILE_MODE)
-            .custom_flags(libc::O_NOFOLLOW);
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(not(unix))]
     {

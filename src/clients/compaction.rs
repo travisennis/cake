@@ -11,7 +11,7 @@
 //! every result before it can become a checkpoint. A best-effort budget halves
 //! the configured deadline and never immediately repeats a timed-out request.
 //! A response rejected for tool-call markup gets one corrective retry with the
-//! same batch.
+//! same batch; corrective requests count toward the four-request limit.
 //!
 //! Adaptive scheduling calls [`measure`], [`prepare`], and [`summarize`] from
 //! the agent loop for task-end soft checks, hard pre-request checks, and
@@ -3085,17 +3085,36 @@ async fn summarize_with_strategy<C: SummaryCaller>(
     budget: SummaryBudget,
     trace: &mut SummaryStrategyTrace,
 ) -> Result<(String, Option<SummaryUsage>), SummaryFailure> {
+    let mut logical_requests = 0_u32;
     match strategy {
         SummaryStrategy::Transcript => {
             trace.strategy = EffectiveCompactionStrategy::Transcript;
             let limits = PromptLimits::from_caller(prepared, caller, generation_cap)?;
-            summarize_transcript(prepared, caller, generation_cap, limits, started, budget).await
+            summarize_transcript(
+                prepared,
+                caller,
+                generation_cap,
+                limits,
+                started,
+                budget,
+                &mut logical_requests,
+            )
+            .await
         },
         SummaryStrategy::Continuation {
             fallback_to_transcript,
         } => {
             trace.strategy = EffectiveCompactionStrategy::Continuation;
-            match summarize_continuation(prepared, caller, generation_cap, started, budget).await {
+            match summarize_continuation(
+                prepared,
+                caller,
+                generation_cap,
+                started,
+                budget,
+                &mut logical_requests,
+            )
+            .await
+            {
                 Ok(result) => Ok(result),
                 Err(error)
                     if fallback_to_transcript
@@ -3104,8 +3123,16 @@ async fn summarize_with_strategy<C: SummaryCaller>(
                     trace.strategy = EffectiveCompactionStrategy::Transcript;
                     trace.fallback = true;
                     let limits = PromptLimits::from_caller(prepared, caller, generation_cap)?;
-                    summarize_transcript(prepared, caller, generation_cap, limits, started, budget)
-                        .await
+                    summarize_transcript(
+                        prepared,
+                        caller,
+                        generation_cap,
+                        limits,
+                        started,
+                        budget,
+                        &mut logical_requests,
+                    )
+                    .await
                 },
                 Err(error) => Err(error),
             }
@@ -3120,6 +3147,7 @@ async fn summarize_transcript<C: SummaryCaller>(
     limits: PromptLimits,
     started: Instant,
     budget: SummaryBudget,
+    logical_requests: &mut u32,
 ) -> Result<(String, Option<SummaryUsage>), SummaryFailure> {
     let guidance = SummaryOutputGuidance::new(prepared, generation_cap, caller);
     let mut packer = TranscriptPacker::new(prepared, limits, &guidance);
@@ -3129,17 +3157,17 @@ async fn summarize_transcript<C: SummaryCaller>(
             "prepared compaction has no retired content to summarize",
         ));
     }
-    let mut run = SummaryRun::new(caller, prepared, generation_cap, started, budget);
+    let mut run = SummaryRun::new(
+        caller,
+        prepared,
+        generation_cap,
+        started,
+        budget,
+        logical_requests,
+    );
     let mut candidate: Option<String> = None;
-    let mut step = 0_u32;
     while packer.has_remaining() {
-        if step >= MAX_SUMMARY_REQUESTS {
-            return Err(SummaryFailure::new(
-                SummaryFailureClass::LimitExceeded,
-                format!("summary requires more than {MAX_SUMMARY_REQUESTS} logical requests"),
-            ));
-        }
-        step = step.saturating_add(1);
+        let step = run.reserve_step()?;
         let batch = packer
             .next_batch(candidate.as_deref())
             .map_err(|error| SummaryFailure::new(SummaryFailureClass::LimitExceeded, error))?;
@@ -3157,6 +3185,7 @@ async fn summarize_continuation<C: SummaryCaller>(
     generation_cap: u32,
     started: Instant,
     budget: SummaryBudget,
+    logical_requests: &mut u32,
 ) -> Result<(String, Option<SummaryUsage>), SummaryFailure> {
     let guidance = SummaryOutputGuidance::new(prepared, generation_cap, caller);
     let base = prepared
@@ -3170,15 +3199,24 @@ async fn summarize_continuation<C: SummaryCaller>(
     ensure_continuation_fits(prepared, &initial, generation_cap)?;
     ensure_continuation_fits(prepared, &corrected_tool, generation_cap)?;
     ensure_continuation_fits(prepared, &corrected_over_budget, generation_cap)?;
-    let mut run = SummaryRun::new(caller, prepared, generation_cap, started, budget);
-    let text = match run.continuation_text(1, &initial).await {
+    let mut run = SummaryRun::new(
+        caller,
+        prepared,
+        generation_cap,
+        started,
+        budget,
+        logical_requests,
+    );
+    let initial_step = run.reserve_step()?;
+    let text = match run.continuation_text(initial_step, &initial).await {
         Ok(text) => text,
         Err(error) => {
-            let Some(correction) = run.correction_for(1, &error) else {
+            let Some(correction) = run.correction_for(initial_step, &error) else {
                 return Err(error);
             };
+            let correction_step = run.reserve_step()?;
             let instruction = continuation_instruction(base, &run.guidance, Some(&correction));
-            run.continuation_text(1, &instruction).await?
+            run.continuation_text(correction_step, &instruction).await?
         },
     };
     Ok((text, run.usage))
@@ -3286,6 +3324,7 @@ struct SummaryRun<'a, C> {
     guidance: SummaryOutputGuidance,
     over_budget_corrections: u32,
     usage: Option<SummaryUsage>,
+    logical_requests: &'a mut u32,
 }
 
 impl<'a, C: SummaryCaller> SummaryRun<'a, C> {
@@ -3295,6 +3334,7 @@ impl<'a, C: SummaryCaller> SummaryRun<'a, C> {
         generation_cap: u32,
         started: Instant,
         budget: SummaryBudget,
+        logical_requests: &'a mut u32,
     ) -> Self {
         let guidance = SummaryOutputGuidance::new(prepared, generation_cap, caller);
         Self {
@@ -3306,7 +3346,19 @@ impl<'a, C: SummaryCaller> SummaryRun<'a, C> {
             guidance,
             over_budget_corrections: 0,
             usage: None,
+            logical_requests,
         }
+    }
+
+    fn reserve_step(&mut self) -> Result<u32, SummaryFailure> {
+        if *self.logical_requests >= MAX_SUMMARY_REQUESTS {
+            return Err(SummaryFailure::new(
+                SummaryFailureClass::LimitExceeded,
+                format!("summary requires more than {MAX_SUMMARY_REQUESTS} logical requests"),
+            ));
+        }
+        *self.logical_requests = (*self.logical_requests).saturating_add(1);
+        Ok(*self.logical_requests)
     }
 
     fn correction_for(&mut self, step: u32, error: &SummaryFailure) -> Option<String> {
@@ -3355,6 +3407,7 @@ impl<'a, C: SummaryCaller> SummaryRun<'a, C> {
                 let Some(correction) = self.correction_for(step, &error) else {
                     return Err(error);
                 };
+                let correction_step = self.reserve_step()?;
                 let prompt = summary_prompt(
                     batch,
                     candidate,
@@ -3362,8 +3415,8 @@ impl<'a, C: SummaryCaller> SummaryRun<'a, C> {
                     Some(&correction),
                     self.prepared.summary_instructions.as_deref(),
                 );
-                ensure_prompt_fits(limits, &prompt, step)?;
-                self.text(step, &prompt).await
+                ensure_prompt_fits(limits, &prompt, correction_step)?;
+                self.text(correction_step, &prompt).await
             },
         }
     }

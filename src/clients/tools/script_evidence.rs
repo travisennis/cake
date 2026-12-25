@@ -1,17 +1,10 @@
 //! Limited literal reference discovery, never shell interpretation.
 //! Recognized references must be collected successfully or Bash fails closed.
 
-use std::fs::File;
 use std::io::Read;
 use std::path::Path;
-#[cfg(unix)]
-use std::{
-    ffi::CString,
-    os::fd::{AsRawFd, FromRawFd},
-    os::unix::ffi::OsStrExt,
-};
 
-use crate::clients::tools::{ToolContext, validate_path_in_cwd};
+use crate::clients::tools::{ToolContext, file_access, validate_path_in_cwd};
 use crate::gates::protocol::ScriptEvidence;
 
 const MAX_SCRIPT_BYTES: u64 = 32 * 1024;
@@ -39,18 +32,17 @@ pub(super) fn collect(
 }
 
 fn read_bounded(path: &Path) -> Result<String, String> {
-    let file = open_without_symlinks(path)
+    let file = file_access::open_regular_file(path)
         .map_err(|error| format!("script could not be opened: {error}"))?;
-    let metadata = file
-        .metadata()
-        .map_err(|error| format!("script metadata unavailable: {error}"))?;
-    if !metadata.is_file() || metadata.len() > MAX_SCRIPT_BYTES {
+    if file.metadata.len() > MAX_SCRIPT_BYTES {
         return Err(format!(
             "script must be a regular file of at most {MAX_SCRIPT_BYTES} bytes"
         ));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_SCRIPT_BYTES + 1)
+    let reader = &file.file;
+    reader
+        .take(MAX_SCRIPT_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("script could not be read: {error}"))?;
     if bytes.len() as u64 > MAX_SCRIPT_BYTES || bytes.contains(&0) {
@@ -60,44 +52,6 @@ fn read_bounded(path: &Path) -> Result<String, String> {
     }
     String::from_utf8(bytes)
         .map_err(|error| format!("script must contain UTF-8 text: {}", error.utf8_error()))
-}
-
-/// Walk the canonical absolute path using directory handles so a concurrent
-/// ancestor symlink replacement cannot redirect the read outside its grant.
-#[cfg(unix)]
-fn open_without_symlinks(path: &Path) -> std::io::Result<File> {
-    let mut directory = File::open("/")?;
-    let mut components = path
-        .strip_prefix("/")
-        .map_err(std::io::Error::other)?
-        .components()
-        .peekable();
-    while let Some(component) = components.next() {
-        let std::path::Component::Normal(name) = component else {
-            return Err(std::io::Error::other("script path must be canonical"));
-        };
-        let name = CString::new(name.as_bytes()).map_err(std::io::Error::other)?;
-        let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-        if components.peek().is_some() {
-            flags |= libc::O_DIRECTORY;
-        }
-        // SAFETY: directory owns a live fd; name is a NUL-terminated C string.
-        // No creation flag is used, so openat does not require a mode argument.
-        let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: successful openat returned a new, uniquely owned descriptor.
-        directory = unsafe { File::from_raw_fd(fd) };
-    }
-    Ok(directory)
-}
-
-#[cfg(not(unix))]
-fn open_without_symlinks(_path: &Path) -> std::io::Result<File> {
-    Err(std::io::Error::other(
-        "script observations require a supported Unix platform",
-    ))
 }
 
 fn script_reference(command: &str) -> Option<String> {

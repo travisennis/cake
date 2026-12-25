@@ -859,7 +859,6 @@ async fn run_command_hook(
             output
         },
         Ok(Err(error)) => {
-            child.defuse();
             return InvocationOutcome {
                 command,
                 exit_code: None,

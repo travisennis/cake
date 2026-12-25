@@ -146,14 +146,13 @@ impl ToolContext {
         &self.path_grants
     }
 
-    /// Validate an existing path for a read and return its canonical form.
-    ///
-    /// This is the grant, credential, and regular-file check the in-process
-    /// file tools use. It does not open the file.
-    pub fn validate_read_file(&self, path: &str) -> Result<PathBuf, String> {
+    /// Validate an existing path for a read, open its regular file without
+    /// following symlinks or blocking on special files, and return the
+    /// canonical path alongside the validated descriptor.
+    pub fn open_read_file(&self, path: &str) -> Result<(PathBuf, std::fs::File), String> {
         let canonical = validate_path_in_cwd(self, path)?;
-        file_access::validate_regular_file(&canonical)?;
-        Ok(canonical)
+        let file = file_access::open_regular_file(&canonical)?;
+        Ok((canonical, file.file))
     }
 
     /// The cached Bash sandbox configuration derived from `path_grants`.
@@ -280,7 +279,34 @@ impl ToolContext {
 mod bash;
 mod edit;
 mod file_access;
+#[cfg(unix)]
 mod file_replace;
+#[cfg(not(unix))]
+mod file_replace {
+    use std::path::Path;
+
+    use crate::clients::tools::file_access::RegularFile;
+
+    pub(super) struct ReadSnapshot;
+
+    impl ReadSnapshot {
+        pub(super) fn from_read(_file: &RegularFile, _content: &[u8]) -> Self {
+            Self
+        }
+    }
+
+    pub(super) fn replace_file(
+        target: &Path,
+        _content: &[u8],
+        _create_parents: bool,
+        _expected: Option<&ReadSnapshot>,
+    ) -> Result<(), String> {
+        Err(format!(
+            "Cannot replace '{}': safe file replacement requires a supported Unix platform.",
+            target.display()
+        ))
+    }
+}
 mod json_repair;
 pub(in crate::clients) mod mcp;
 mod read;
@@ -1135,15 +1161,12 @@ fn credential_path_denied(path: &Path) -> String {
     )
 }
 
-/// Check if a canonical path starts with the given directory, comparing
-/// against the directory's canonical form too so a symlinked grant
-/// directory (e.g., /tmp → /private/tmp on macOS) matches either spelling.
+/// Check whether a canonical path starts with a frozen grant path.
+///
+/// Grant paths carry both their lexical and canonical forms from the build
+/// snapshot, so this comparison performs no filesystem resolution.
 fn path_within(canonical: &Path, dir: &Path) -> bool {
-    if canonical.starts_with(dir) {
-        return true;
-    }
-    dir.canonicalize()
-        .is_ok_and(|canon_dir| canonical.starts_with(&canon_dir))
+    canonical.starts_with(dir)
 }
 
 /// Validate that an existing read target is inside the shared grants.

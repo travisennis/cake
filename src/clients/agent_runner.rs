@@ -487,6 +487,7 @@ impl AgentRunner {
                     response,
                     &config.model_config.model,
                     self.stall_window,
+                    &[],
                     None,
                 )
                 .await
@@ -654,6 +655,7 @@ impl AgentRunner {
     where
         F: FnMut(AgentRunnerTelemetryEvent),
     {
+        let retry_forbidden = retry::response_forbids_retry(response.headers());
         let parse_result = {
             let clock = in_flight.first_token.clone();
             let inner = delta_sink
@@ -665,6 +667,7 @@ impl AgentRunner {
                     response,
                     &request.config.model_config.model,
                     self.stall_window,
+                    request.tools,
                     Some(&mut probe),
                 )
                 .await
@@ -752,6 +755,9 @@ impl AgentRunner {
 
         match parse_result {
             Ok(turn) => AttemptResult::Completed(turn),
+            Err(parse_error) if retry_forbidden => {
+                AttemptResult::Terminal(parse_error.into_nonretryable_error())
+            },
             Err(parse_error) if body_read_transport => {
                 self.schedule_transport_retry(
                     parse_error.into_error(),
@@ -1220,6 +1226,7 @@ fn api_error_from_failure(
         status: failure.status,
         body: format_api_error_body(&config.model_config.model, &failure.body),
         input_overflow,
+        retry_forbidden: retry::response_forbids_retry(&failure.headers),
         body_read_failure,
     }
 }

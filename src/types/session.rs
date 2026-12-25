@@ -1895,6 +1895,15 @@ impl StreamRecord {
     }
 }
 
+/// One content id referenced by a persisted session record.
+#[derive(Clone, Copy, Debug)]
+pub struct ContentIdReference<'a> {
+    /// Digest text carried by the record.
+    pub id: &'a str,
+    /// Whether the referenced bytes must decode as UTF-8 tool-output text.
+    pub output_text: bool,
+}
+
 impl SessionRecord {
     /// Return every image carried by this record, including images retained
     /// inside a checkpoint.
@@ -1942,12 +1951,15 @@ impl SessionRecord {
     ///
     /// Recovery and blob diagnostics share this traversal so a future
     /// payload-bearing record is either visible to both or to neither.
-    pub(crate) fn content_ids(&self) -> impl Iterator<Item = &str> + '_ {
+    pub(crate) fn content_references(&self) -> impl Iterator<Item = ContentIdReference<'_>> + '_ {
         let mut output_ids = Vec::new();
         match self {
             Self::FunctionCallOutput(data) => {
                 if let Some(id) = data.content_id.as_deref() {
-                    output_ids.push(id);
+                    output_ids.push(ContentIdReference {
+                        id,
+                        output_text: true,
+                    });
                 }
             },
             Self::Compaction(checkpoint) => {
@@ -1955,7 +1967,10 @@ impl SessionRecord {
                     if let RetainedConversationRecord::FunctionCallOutput(data) = &retained.record
                         && let Some(id) = data.content_id.as_deref()
                     {
-                        output_ids.push(id);
+                        output_ids.push(ContentIdReference {
+                            id,
+                            output_text: true,
+                        });
                     }
                 }
             },
@@ -1976,7 +1991,17 @@ impl SessionRecord {
         self.image_parts()
             .into_iter()
             .filter_map(|image| image.content_id.as_deref())
+            .map(|id| ContentIdReference {
+                id,
+                output_text: false,
+            })
             .chain(output_ids)
+    }
+
+    /// Return every content id referenced by this record, including ids on
+    /// images and output text retained inside a checkpoint.
+    pub(crate) fn content_ids(&self) -> impl Iterator<Item = &str> + '_ {
+        self.content_references().map(|reference| reference.id)
     }
 
     /// Fill legacy omissions that are no longer absent in newly written sessions.

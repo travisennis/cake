@@ -1,8 +1,9 @@
 //! Incremental Server-Sent Events decoding for provider responses.
 //!
 //! Provider streams can split an SSE line across arbitrary transport chunks.
-//! [`SseDecoder`] buffers partial lines and dispatches complete `data` payloads
-//! as they arrive, preserving multi-byte UTF-8 text inside a line.
+//! [`SseDecoder`] buffers partial lines for LF, CRLF, and CR line endings and
+//! dispatches complete `data` payloads as they arrive, preserving multi-byte
+//! UTF-8 text inside a line.
 
 /// Whether a response advertises an SSE body.
 pub(super) fn is_event_stream_response(response: &reqwest::Response) -> bool {
@@ -10,7 +11,8 @@ pub(super) fn is_event_stream_response(response: &reqwest::Response) -> bool {
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("text/event-stream"))
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
 /// Incremental decoder for the provider subset of the SSE framing rules.
@@ -22,6 +24,7 @@ pub(super) fn is_event_stream_response(response: &reqwest::Response) -> bool {
 pub(super) struct SseDecoder {
     pending: Vec<u8>,
     data: Vec<String>,
+    skip_lf: bool,
 }
 
 impl SseDecoder {
@@ -35,11 +38,23 @@ impl SseDecoder {
         chunk: &[u8],
         on_event: &mut impl FnMut(&str) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
-        self.pending.extend_from_slice(chunk);
-        while let Some(index) = self.pending.iter().position(|byte| *byte == b'\n') {
-            let line = self.pending.drain(..=index).collect::<Vec<_>>();
-            self.process_line(&line[..line.len().saturating_sub(1)], on_event)?;
+        let mut line = std::mem::take(&mut self.pending);
+        let mut start = 0;
+        for (index, &byte) in chunk.iter().enumerate() {
+            if std::mem::take(&mut self.skip_lf) && byte == b'\n' {
+                start = index + 1;
+                continue;
+            }
+            if matches!(byte, b'\r' | b'\n') {
+                line.extend_from_slice(&chunk[start..index]);
+                self.process_line(&line, on_event)?;
+                line.clear();
+                self.skip_lf = byte == b'\r';
+                start = index + 1;
+            }
         }
+        line.extend_from_slice(&chunk[start..]);
+        self.pending = line;
         Ok(())
     }
 
@@ -64,7 +79,6 @@ impl SseDecoder {
         line: &[u8],
         on_event: &mut impl FnMut(&str) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() {
             return self.dispatch(on_event);
         }

@@ -587,11 +587,13 @@ pub enum JsonlWriteError {
 /// record that readers report separately. The variants describe only the bytes
 /// after the last newline, including the whole file when it has no newline.
 ///
-/// Classification does not choose a repair policy. Session append keeps a
-/// [`Self::CompleteObject`] by adding its missing newline but truncates both
-/// partial variants; the telemetry sidecar truncates every unterminated tail,
-/// including a complete object, because a telemetry record is not committed
-/// until its newline is written. Callers must handle every variant explicitly.
+/// Classification does not choose a repair policy. Session append keeps an
+/// unterminated [`Self::CompleteObject`] only after validating it as a
+/// session record, adding its missing newline; it truncates both partial
+/// variants and any complete object that does not decode as a session record.
+/// The telemetry sidecar truncates every unterminated tail, including a
+/// complete object, because a telemetry record is not committed until its
+/// newline is written. Callers must handle every variant explicitly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileTail {
     /// The file is empty or ends immediately after a newline.

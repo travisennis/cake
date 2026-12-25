@@ -367,6 +367,7 @@ impl ServeLoop {
 
     async fn run_idle(&mut self, runtime: &mut SessionRuntime) -> anyhow::Result<bool> {
         loop {
+            let status_rx = self.mcp.status_receiver();
             if !self.sync_idle_mcp(runtime)? {
                 return self.close_idle_transport(runtime).await;
             }
@@ -375,8 +376,8 @@ impl ServeLoop {
                 &mut self.input_events,
                 &mut self.prepared_events,
                 &mut self.signals,
-                &self.mcp,
                 &mut self.mcp_events,
+                status_rx,
             )
             .await;
             match self.handle_idle_wait(runtime, wait).await? {
@@ -988,10 +989,10 @@ async fn wait_active(
         mcp,
         mcp_events,
     } = inputs;
+    let mut status_rx = mcp.status_receiver();
     if !mcp.sync_statuses()? {
         return Ok(ActiveWait::Control(PendingControl::TransportClosed));
     }
-    let mut status_rx = mcp.status_receiver();
     let task_control = Arc::new(ActiveTaskControl::new());
     let task = runtime.run_task(prompt_id, content, images, Arc::clone(&task_control));
     tokio::pin!(task);
@@ -1055,10 +1056,9 @@ async fn wait_idle(
     input_events: &mut UnboundedReceiver<InputEvent>,
     prepared_events: &mut Receiver<PrepareOutcome>,
     signals: &mut InterruptListeners,
-    mcp: &ServeMcp,
     mcp_events: &mut UnboundedReceiver<ReconnectEvent>,
+    mut status_rx: Option<tokio::sync::watch::Receiver<u64>>,
 ) -> IdleWait {
-    let mut status_rx = mcp.status_receiver();
     tokio::select! {
         biased;
         event = next_event(input_events, prepared_events) => IdleWait::Admission(event),

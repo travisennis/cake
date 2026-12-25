@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use crate::clients::tools::sandbox::{
     DenyKind, PathGrants, SandboxConfig, SandboxPolicy, SandboxPolicySource,
-    deduplicated_with_canonical, resolve_linked_worktree_dirs,
+    deduplicated_with_canonical, resolve_linked_worktree_dirs_with_home,
 };
 
 /// Which enforcement projection a source list belongs to.
@@ -174,7 +174,8 @@ pub struct GrantReport {
 impl GrantReport {
     /// Resolve the source lists and build the effective grant value once.
     pub fn build(inputs: &GrantReportInputs) -> Self {
-        let linked_worktree_dirs = resolve_linked_worktree_dirs(&inputs.cwd);
+        let linked_worktree_dirs =
+            resolve_linked_worktree_dirs_with_home(&inputs.cwd, inputs.home.as_deref());
         let resolved = ResolvedSources::build(inputs, &linked_worktree_dirs);
         let grants = PathGrants::build_with_linked_dirs(
             inputs.policy,

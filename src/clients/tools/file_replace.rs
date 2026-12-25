@@ -6,31 +6,60 @@
 //! owns the target's pre-staging state, and [`StageState`] owns the staged
 //! file's lifecycle through publication.
 
+#![cfg(unix)]
+
 use sha2::{Digest, Sha256};
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::mem;
 use std::path::{Path, PathBuf};
+
+use crate::clients::tools::file_access::{EntryStat, ParentDirectory, RegularFile};
 
 const STAGE_PREFIX: &str = ".cake-replace-";
 const STAGE_ATTEMPTS: usize = 8;
 const WRITE_CHUNK_BYTES: usize = 64 * 1024;
 const HASH_BUFFER_BYTES: usize = 8 * 1024;
 
+/// Identity and content digest observed through Edit's safe read descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReadSnapshot {
+    identity: FileIdentity,
+    content_hash: [u8; 32],
+}
+
+impl ReadSnapshot {
+    pub(super) fn from_read(file: &RegularFile, content: &[u8]) -> Self {
+        Self {
+            identity: FileIdentity::from_metadata(&file.metadata),
+            content_hash: sha256_bytes(content),
+        }
+    }
+}
+
 /// Replace `target` with `content` through a staged sibling and an atomic
-/// rename.
+/// rename, optionally creating missing parent directories under the retained
+/// parent handle. When `expected` is present, the target must match that read
+/// snapshot before staging and again immediately before publication.
 ///
 /// # Errors
 ///
 /// Returns a model-visible diagnostic when the target is not a replaceable
-/// regular file, when preparation fails, when the target changes during
-/// preparation, or when publication fails. A failed preparation attempts to
-/// remove its sibling; a cleanup failure is included in the diagnostic.
-pub(super) fn replace_file(target: &Path, content: &[u8]) -> Result<(), String> {
-    let snapshot = TargetSnapshot::inspect(target)?;
-    let mut stage = StageFile::create(target, &snapshot)?;
+/// regular file, when preparation fails, when the target or its parent changes
+/// during preparation, or when publication fails. A failed preparation
+/// attempts to remove its sibling; a cleanup failure is included in the
+/// diagnostic.
+pub(super) fn replace_file(
+    target: &Path,
+    content: &[u8],
+    create_parents: bool,
+    expected: Option<&ReadSnapshot>,
+) -> Result<(), String> {
+    let parent = ParentDirectory::open_for_target(target, create_parents)?;
+    let snapshot = TargetSnapshot::inspect(&parent, expected)?;
+    let mut stage = StageFile::create(parent, &snapshot)?;
     stage
-        .write_and_publish(target, content, &snapshot)
+        .write_and_publish(content, &snapshot)
         .map_err(|error| stage.failure_message(&error))
 }
 
@@ -39,20 +68,25 @@ pub(super) fn replace_file(target: &Path, content: &[u8]) -> Result<(), String> 
 /// The variant is the revalidation policy as well as the recorded state:
 /// `Missing` rejects a target that appears before publication, and `Existing`
 /// must still match its identity and remain a regular file. `Existing` also
-/// owns the permissions the staged file copies before publication.
+/// owns the permissions the staged file copies before publication and, for an
+/// `Edit`, the content digest expected from its read snapshot.
 enum TargetSnapshot {
     Missing,
     Existing {
         identity: FileIdentity,
         permissions: Permissions,
+        content_hash: Option<[u8; 32]>,
     },
 }
 
 impl TargetSnapshot {
-    fn inspect(target: &Path) -> Result<Self, String> {
-        match fs::symlink_metadata(target) {
-            Ok(metadata) => existing_target_snapshot(target, &metadata),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::Missing),
+    fn inspect(parent: &ParentDirectory, expected: Option<&ReadSnapshot>) -> Result<Self, String> {
+        let target = parent.target_path();
+        match parent.stat_target() {
+            Ok(stat) => existing_target_snapshot(parent, &stat, expected),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                expected.map_or(Ok(Self::Missing), |_| Err(target_changed(target)))
+            },
             Err(error) => Err(format!(
                 "Failed to inspect file '{}': {error}",
                 target.display()
@@ -60,10 +94,11 @@ impl TargetSnapshot {
         }
     }
 
-    fn existing(metadata: &fs::Metadata) -> Self {
+    fn existing(metadata: &fs::Metadata, content_hash: Option<[u8; 32]>) -> Self {
         Self::Existing {
             identity: FileIdentity::from_metadata(metadata),
             permissions: stage_permissions(metadata),
+            content_hash,
         }
     }
 
@@ -74,9 +109,11 @@ impl TargetSnapshot {
         }
     }
 
-    fn revalidate(&self, target: &Path) -> io::Result<()> {
-        match fs::symlink_metadata(target) {
-            Ok(metadata) => self.validate_unchanged(target, &metadata),
+    fn revalidate(&self, parent: &ParentDirectory) -> io::Result<()> {
+        parent.revalidate()?;
+        let target = parent.target_path();
+        match parent.stat_target() {
+            Ok(stat) => self.validate_unchanged(parent, &stat),
             Err(error) if error.kind() == io::ErrorKind::NotFound && self.is_missing() => Ok(()),
             Err(error) => Err(io::Error::new(
                 error.kind(),
@@ -89,12 +126,21 @@ impl TargetSnapshot {
         matches!(self, Self::Missing)
     }
 
-    fn validate_unchanged(&self, target: &Path, metadata: &fs::Metadata) -> io::Result<()> {
-        let Self::Existing { identity, .. } = self else {
+    fn validate_unchanged(&self, parent: &ParentDirectory, stat: &EntryStat) -> io::Result<()> {
+        let target = parent.target_path();
+        let Self::Existing {
+            identity,
+            content_hash,
+            ..
+        } = self
+        else {
             return Err(target_appeared(target));
         };
-        if metadata.file_type().is_symlink() || !metadata.is_file() || !identity.matches(metadata) {
+        if stat.is_symlink() || !stat.is_file() || !identity.matches_entry(stat) {
             return Err(io::Error::other(target_changed(target)));
+        }
+        if let Some(content_hash) = content_hash {
+            validate_target_content(parent, *identity, *content_hash)?;
         }
         Ok(())
     }
@@ -105,42 +151,39 @@ impl TargetSnapshot {
 struct FileIdentity {
     len: u64,
     nlink: u64,
-    #[cfg(unix)]
     dev: u64,
-    #[cfg(unix)]
     ino: u64,
-    #[cfg(unix)]
     mode: u32,
-    #[cfg(not(unix))]
-    readonly: bool,
 }
 
 impl FileIdentity {
     fn from_metadata(metadata: &fs::Metadata) -> Self {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            Self {
-                len: metadata.len(),
-                nlink: metadata.nlink(),
-                dev: metadata.dev(),
-                ino: metadata.ino(),
-                mode: metadata.permissions().mode() & 0o777,
-            }
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        Self {
+            len: metadata.len(),
+            nlink: metadata.nlink(),
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            mode: metadata.permissions().mode() & 0o777,
         }
+    }
 
-        #[cfg(not(unix))]
-        {
-            Self {
-                len: metadata.len(),
-                nlink: hard_link_count(metadata),
-                readonly: metadata.permissions().readonly(),
-            }
+    const fn from_entry(stat: &EntryStat) -> Self {
+        Self {
+            len: stat.size_bytes(),
+            nlink: stat.hard_link_count(),
+            dev: stat.device(),
+            ino: stat.inode(),
+            mode: stat.permissions_mode(),
         }
     }
 
     fn matches(self, metadata: &fs::Metadata) -> bool {
         self == Self::from_metadata(metadata)
+    }
+
+    fn matches_entry(self, stat: &EntryStat) -> bool {
+        self == Self::from_entry(stat)
     }
 }
 
@@ -153,7 +196,9 @@ impl FileIdentity {
 /// temporary file; `Published` is terminal. [`Drop`] removes the temporary
 /// file from every non-`Published` state.
 struct StageFile {
-    path: PathBuf,
+    parent: ParentDirectory,
+    stage_name: String,
+    stage_path: PathBuf,
     state: StageState,
 }
 
@@ -181,16 +226,14 @@ impl StageState {
 }
 
 impl StageFile {
-    fn create(target: &Path, snapshot: &TargetSnapshot) -> Result<Self, String> {
-        let parent = target.parent().ok_or_else(|| {
-            format!(
-                "Cannot replace '{}': the path has no parent directory.",
-                target.display()
-            )
-        })?;
-        let (path, file) = create_stage(parent)?;
+    fn create(parent: ParentDirectory, snapshot: &TargetSnapshot) -> Result<Self, String> {
+        parent.revalidate().map_err(|error| error.to_string())?;
+        let (stage_name, file) = create_stage(&parent)?;
+        let stage_path = parent.parent_path().join(&stage_name);
         let mut stage = Self {
-            path,
+            parent,
+            stage_name,
+            stage_path,
             state: StageState::Created(file),
         };
         match stage.initialize(snapshot) {
@@ -234,25 +277,22 @@ impl StageFile {
         Ok(())
     }
 
-    fn write_and_publish(
-        &mut self,
-        target: &Path,
-        content: &[u8],
-        snapshot: &TargetSnapshot,
-    ) -> io::Result<()> {
-        let path = self.path.clone();
-        match &mut self.state {
-            StageState::Open { file, identity } => {
-                write_and_verify(file, identity, content, &path, target, snapshot)?;
-            },
-            _ => {
-                return Err(io::Error::other("temporary replacement file is closed"));
-            },
-        }
-        self.publish(target)
+    fn write_and_publish(&mut self, content: &[u8], snapshot: &TargetSnapshot) -> io::Result<()> {
+        let StageState::Open { file, identity } = &mut self.state else {
+            return Err(io::Error::other("temporary replacement file is closed"));
+        };
+        write_and_verify(
+            file,
+            identity,
+            content,
+            &self.parent,
+            &self.stage_name,
+            &self.stage_path,
+        )?;
+        self.publish(snapshot)
     }
 
-    fn publish(&mut self, target: &Path) -> io::Result<()> {
+    fn publish(&mut self, snapshot: &TargetSnapshot) -> io::Result<()> {
         let state = mem::replace(&mut self.state, StageState::Published);
         let StageState::Open { file, identity } = state else {
             self.state = state;
@@ -260,12 +300,21 @@ impl StageFile {
         };
         drop(file);
         self.state = StageState::Sealed { identity };
-        fs::rename(&self.path, target).map_err(|error| {
+        let target = self.parent.target_path();
+        snapshot.revalidate(&self.parent).map_err(|error| {
             io::Error::new(
                 error.kind(),
                 format!("failed to publish '{}': {error}", target.display()),
             )
         })?;
+        self.parent
+            .rename_stage(&self.stage_name)
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("failed to publish '{}': {error}", target.display()),
+                )
+            })?;
         self.state = StageState::Published;
         Ok(())
     }
@@ -286,10 +335,17 @@ impl StageFile {
             || {
                 Some(format!(
                     "temporary replacement file '{}' could not be identified for cleanup and was left in place",
-                    self.path.display()
+                    self.stage_path.display()
                 ))
             },
-            |identity| cleanup_stage(&self.path, identity),
+            |identity| {
+                cleanup_stage(
+                    &self.parent,
+                    &self.stage_name,
+                    &self.stage_path,
+                    identity,
+                )
+            },
         )
     }
 }
@@ -304,18 +360,17 @@ fn write_and_verify(
     file: &mut File,
     identity: &mut FileIdentity,
     content: &[u8],
-    path: &Path,
-    target: &Path,
-    snapshot: &TargetSnapshot,
+    parent: &ParentDirectory,
+    stage_name: &str,
+    stage_path: &Path,
 ) -> io::Result<()> {
     write_chunks(file, content)?;
     *identity = FileIdentity::from_metadata(&file.metadata()?);
     file.sync_all()?;
-    verify_content(file, content, path)?;
-    snapshot.revalidate(target)?;
-    revalidate_open_stage(path, *identity, file)?;
-    verify_content(file, content, path)?;
-    revalidate_open_stage(path, *identity, file)?;
+    verify_content(file, content, stage_path)?;
+    revalidate_open_stage(parent, stage_name, stage_path, *identity, file)?;
+    verify_content(file, content, stage_path)?;
+    revalidate_open_stage(parent, stage_name, stage_path, *identity, file)?;
     Ok(())
 }
 
@@ -333,8 +388,14 @@ fn verify_content(file: &mut File, content: &[u8], path: &Path) -> io::Result<()
     Ok(())
 }
 
-fn revalidate_open_stage(path: &Path, expected: FileIdentity, file: &File) -> io::Result<()> {
-    let path_metadata = fs::symlink_metadata(path).map_err(|error| {
+fn revalidate_open_stage(
+    parent: &ParentDirectory,
+    stage_name: &str,
+    path: &Path,
+    expected: FileIdentity,
+    file: &File,
+) -> io::Result<()> {
+    let entry = parent.stat_entry(stage_name).map_err(|error| {
         io::Error::new(
             error.kind(),
             format!(
@@ -343,7 +404,7 @@ fn revalidate_open_stage(path: &Path, expected: FileIdentity, file: &File) -> io
             ),
         )
     })?;
-    if !path_metadata.is_file() || !expected.matches(&path_metadata) {
+    if !entry.is_file() || !expected.matches_entry(&entry) {
         return Err(stage_changed(path));
     }
 
@@ -355,23 +416,25 @@ fn revalidate_open_stage(path: &Path, expected: FileIdentity, file: &File) -> io
 }
 
 fn existing_target_snapshot(
-    target: &Path,
-    metadata: &fs::Metadata,
+    parent: &ParentDirectory,
+    stat: &EntryStat,
+    expected: Option<&ReadSnapshot>,
 ) -> Result<TargetSnapshot, String> {
-    if metadata.file_type().is_symlink() {
+    let target = parent.target_path();
+    if stat.is_symlink() {
         return Err(format!(
             "Cannot replace '{}': the final path component is a symlink.",
             target.display()
         ));
     }
-    if !metadata.is_file() {
+    if !stat.is_file() {
         return Err(format!(
             "Cannot replace '{}': the path is not a regular file.",
             target.display()
         ));
     }
 
-    let links = hard_link_count(metadata);
+    let links = stat.hard_link_count();
     if links > 1 {
         return Err(format!(
             "Cannot replace '{}': the file has {links} hard links. Replacing it would leave the other links pointing at the old contents.",
@@ -379,15 +442,18 @@ fn existing_target_snapshot(
         ));
     }
 
-    ensure_writable_mode(target, metadata)?;
-    let opened = open_for_replacement(target, metadata)?;
-    Ok(TargetSnapshot::existing(&opened))
+    ensure_writable_mode(target, stat.permissions_mode())?;
+    let opened = open_for_replacement(parent, stat, expected.map(|snapshot| snapshot.identity))?;
+    let snapshot =
+        TargetSnapshot::existing(&opened, expected.map(|snapshot| snapshot.content_hash));
+    snapshot
+        .revalidate(parent)
+        .map_err(|error| error.to_string())?;
+    Ok(snapshot)
 }
 
-#[cfg(unix)]
-fn ensure_writable_mode(target: &Path, metadata: &fs::Metadata) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    if metadata.permissions().mode() & 0o222 == 0 {
+fn ensure_writable_mode(target: &Path, mode: u32) -> Result<(), String> {
+    if mode & 0o222 == 0 {
         return Err(format!(
             "Cannot replace '{}': the file has no write permission bits.",
             target.display()
@@ -396,50 +462,98 @@ fn ensure_writable_mode(target: &Path, metadata: &fs::Metadata) -> Result<(), St
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn ensure_writable_mode(target: &Path, metadata: &fs::Metadata) -> Result<(), String> {
-    if metadata.permissions().readonly() {
-        return Err(format!(
-            "Cannot replace '{}': the file is read-only.",
-            target.display()
-        ));
-    }
-    Ok(())
-}
-
-fn open_for_replacement(target: &Path, metadata: &fs::Metadata) -> Result<fs::Metadata, String> {
-    let expected = FileIdentity::from_metadata(metadata);
-    let file = OpenOptions::new()
-        .write(true)
-        .open(target)
-        .map_err(|error| format!("Cannot replace '{}': {error}", target.display()))?;
-    let opened = file.metadata().map_err(|error| {
-        format!(
-            "Failed to inspect opened file '{}': {error}",
-            target.display()
-        )
-    })?;
-    if !expected.matches(&opened) {
+fn open_for_replacement(
+    parent: &ParentDirectory,
+    stat: &EntryStat,
+    expected_identity: Option<FileIdentity>,
+) -> Result<fs::Metadata, String> {
+    let target = parent.target_path();
+    let entry_identity = FileIdentity::from_entry(stat);
+    let expected = expected_identity.unwrap_or(entry_identity);
+    if entry_identity != expected {
         return Err(target_changed(target));
     }
-    Ok(opened)
+    let opened = parent
+        .open_regular_file_for_write()
+        .map_err(|error| format!("Cannot replace '{}': {error}", target.display()))?;
+    if !expected.matches(&opened.metadata) {
+        return Err(target_changed(target));
+    }
+    Ok(opened.metadata)
 }
 
-fn create_stage(parent: &Path) -> Result<(PathBuf, File), String> {
+fn validate_target_content(
+    parent: &ParentDirectory,
+    identity: FileIdentity,
+    content_hash: [u8; 32],
+) -> io::Result<()> {
+    validate_open_target_content(parent, identity, content_hash)?;
+    validate_target_path(parent, identity)
+}
+
+fn validate_open_target_content(
+    parent: &ParentDirectory,
+    identity: FileIdentity,
+    content_hash: [u8; 32],
+) -> io::Result<()> {
+    let target = parent.target_path();
+    let opened = parent
+        .open_regular_file_for_read()
+        .map_err(|error| revalidate_error(target, &error))?;
+    if !identity.matches(&opened.metadata) {
+        return Err(target_changed_error(target));
+    }
+    let matches = target_content_matches(&opened.file, identity.len, content_hash)
+        .map_err(|error| revalidate_error(target, &error))?;
+    let handle_metadata = opened
+        .file
+        .metadata()
+        .map_err(|error| revalidate_error(target, &error))?;
+    if matches && identity.matches(&handle_metadata) {
+        Ok(())
+    } else {
+        Err(target_changed_error(target))
+    }
+}
+
+fn validate_target_path(parent: &ParentDirectory, identity: FileIdentity) -> io::Result<()> {
+    let target = parent.target_path();
+    match parent.stat_target() {
+        Ok(stat) if stat.is_file() && !stat.is_symlink() && identity.matches_entry(&stat) => Ok(()),
+        Ok(_) => Err(target_changed_error(target)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(target_changed_error(target)),
+        Err(error) => Err(revalidate_error(target, &error)),
+    }
+}
+
+fn target_content_matches(
+    file: &File,
+    expected_len: u64,
+    expected_hash: [u8; 32],
+) -> io::Result<bool> {
+    let mut limited = file.take(expected_len.saturating_add(1));
+    let digest = sha256_reader(&mut limited)?;
+    Ok(limited.limit() == 1 && digest == expected_hash)
+}
+
+fn revalidate_error(path: &Path, error: &io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("failed to revalidate '{}': {error}", path.display()),
+    )
+}
+
+fn create_stage(parent: &ParentDirectory) -> Result<(String, File), String> {
+    let parent_display = target_parent_display(parent);
     for _ in 0..STAGE_ATTEMPTS {
-        let path = parent.join(format!("{STAGE_PREFIX}{}", uuid::Uuid::new_v4().simple()));
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(file) => return Ok((path, file)),
+        let stage_name = format!("{STAGE_PREFIX}{}", uuid::Uuid::new_v4().simple());
+        match parent.create_new_file(&stage_name) {
+            Ok(file) => return Ok((stage_name, file)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
             Err(error) => {
                 return Err(format!(
                     "Cannot create a temporary replacement in '{}': {error}. The parent directory must be writable.",
-                    parent.display()
+                    parent_display.display()
                 ));
             },
         }
@@ -447,8 +561,15 @@ fn create_stage(parent: &Path) -> Result<(PathBuf, File), String> {
 
     Err(format!(
         "Cannot create a unique temporary replacement in '{}' after {STAGE_ATTEMPTS} attempts.",
-        parent.display()
+        parent_display.display()
     ))
+}
+
+fn target_parent_display(parent: &ParentDirectory) -> &Path {
+    parent
+        .target_path()
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
 }
 
 fn write_chunks(file: &mut File, content: &[u8]) -> io::Result<()> {
@@ -462,7 +583,7 @@ fn write_chunks(file: &mut File, content: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn sha256_reader(file: &mut File) -> io::Result<[u8; 32]> {
+fn sha256_reader<R: Read>(file: &mut R) -> io::Result<[u8; 32]> {
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; HASH_BUFFER_BYTES];
     loop {
@@ -485,9 +606,16 @@ fn sha256_bytes(content: &[u8]) -> [u8; 32] {
     output
 }
 
-fn cleanup_stage(path: &Path, expected: FileIdentity) -> Option<String> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if expected.matches(&metadata) => remove_stage(path),
+fn cleanup_stage(
+    parent: &ParentDirectory,
+    stage_name: &str,
+    path: &Path,
+    expected: FileIdentity,
+) -> Option<String> {
+    match parent.stat_entry(stage_name) {
+        Ok(stat) if stat.is_file() && expected.matches_entry(&stat) => {
+            remove_stage(parent, stage_name, path)
+        },
         Ok(_) => Some(format!(
             "temporary replacement file '{}' was replaced and was left in place",
             path.display()
@@ -500,8 +628,8 @@ fn cleanup_stage(path: &Path, expected: FileIdentity) -> Option<String> {
     }
 }
 
-fn remove_stage(path: &Path) -> Option<String> {
-    match fs::remove_file(path) {
+fn remove_stage(parent: &ParentDirectory, stage_name: &str, path: &Path) -> Option<String> {
+    match parent.unlink_entry(stage_name) {
         Ok(()) => None,
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => Some(format!(
@@ -525,6 +653,10 @@ fn target_changed(path: &Path) -> String {
     )
 }
 
+fn target_changed_error(path: &Path) -> io::Error {
+    io::Error::other(target_changed(path))
+}
+
 fn target_appeared(path: &Path) -> io::Error {
     io::Error::other(format!(
         "Target '{}' appeared while the replacement was being prepared; retry the write.",
@@ -532,24 +664,12 @@ fn target_appeared(path: &Path) -> io::Error {
     ))
 }
 
-#[cfg(unix)]
 fn hard_link_count(metadata: &fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
     metadata.nlink()
 }
 
-#[cfg(not(unix))]
-fn hard_link_count(_metadata: &fs::Metadata) -> u64 {
-    1
-}
-
-#[cfg(unix)]
 fn stage_permissions(metadata: &fs::Metadata) -> Permissions {
     use std::os::unix::fs::PermissionsExt;
     Permissions::from_mode(metadata.permissions().mode() & 0o777)
-}
-
-#[cfg(not(unix))]
-fn stage_permissions(metadata: &fs::Metadata) -> Permissions {
-    metadata.permissions()
 }

@@ -453,9 +453,20 @@ impl DataDir {
 
         tracing::info!(target: "cake", "Loading session {id} from {}", session_path.display());
 
-        if !session_path.exists() {
-            tracing::info!(target: "cake", "Session file does not exist: {}", session_path.display());
-            return Ok(None);
+        match fs::symlink_metadata(&session_path) {
+            Ok(_) => {},
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                tracing::info!(target: "cake", "Session file does not exist: {}", session_path.display());
+                return Ok(None);
+            },
+            Err(source) => {
+                return Err(source).with_context(|| {
+                    format!(
+                        "Failed to inspect session file '{}'",
+                        session_path.display()
+                    )
+                });
+            },
         }
 
         self.load_session_file(&session_path).map(Some)

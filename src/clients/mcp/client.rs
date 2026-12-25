@@ -221,12 +221,17 @@ impl Transport {
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
-        self.pending.lock().await.insert(id, sender);
+        {
+            let mut pending = self.pending.lock().await;
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(RequestError::Closed(self.server.clone()));
+            }
+            pending.insert(id, sender);
+        }
 
         let frame = request_frame(id, method, params);
         if self.writer.send(frame).is_err() {
-            self.pending.lock().await.remove(&id);
-            self.mark_closed();
+            self.close_pending().await;
             return Err(RequestError::Closed(self.server.clone()));
         }
 
@@ -247,25 +252,22 @@ impl Transport {
         }
     }
 
-    /// Send one request whose response may never arrive, returning its id.
-    fn send_open_request(&self, method: &str, params: Option<Value>) -> Result<u64, RequestError> {
+    /// Register and send one request whose response may never arrive, returning its id.
+    fn open_subscription(&self, method: &str, params: Option<Value>) -> Result<u64, RequestError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(RequestError::Closed(self.server.clone()));
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let frame = request_frame(id, method, params);
-        if self.writer.send(frame).is_err() {
-            return Err(RequestError::Closed(self.server.clone()));
-        }
-        Ok(id)
-    }
-
-    /// Remember an open subscription id.
-    fn add_subscription(&self, id: u64) {
         self.subscriptions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id);
+        let frame = request_frame(id, method, params);
+        if self.closed.load(Ordering::SeqCst) || self.writer.send(frame).is_err() {
+            self.remove_subscription(id);
+            return Err(RequestError::Closed(self.server.clone()));
+        }
+        Ok(id)
     }
 
     /// Whether `id` names a subscription this client opened.
@@ -407,7 +409,7 @@ impl McpClient {
         });
 
         let tasks = vec![
-            tokio::spawn(writer_loop(receiver, stdin)),
+            tokio::spawn(writer_loop(receiver, stdin, Arc::clone(&transport))),
             tokio::spawn(reader_loop(Arc::clone(&transport), stdout)),
             tokio::spawn(stderr_loop(config.name.clone(), stderr)),
         ];
@@ -496,9 +498,8 @@ impl McpClient {
         })));
         let id = self
             .transport
-            .send_open_request("subscriptions/listen", params)
+            .open_subscription("subscriptions/listen", params)
             .map_err(|error| error.to_string())?;
-        self.transport.add_subscription(id);
         debug!(
             target: "cake",
             "MCP server '{}' opened tool-list-change subscription {id}",
@@ -580,7 +581,7 @@ impl McpClient {
 
     /// Probe for a modern server, falling back to the legacy handshake.
     async fn probe(&self) -> Probe {
-        let params = Some(modern_meta(MODERN_PROTOCOL_VERSION));
+        let params = Some(json!({ "_meta": modern_meta(MODERN_PROTOCOL_VERSION) }));
         match self
             .transport
             .request("server/discover", params, PROBE_TIMEOUT)
@@ -836,6 +837,7 @@ fn server_info_from_discover(result: &Value) -> Option<String> {
 async fn writer_loop(
     mut receiver: mpsc::UnboundedReceiver<String>,
     mut stdin: tokio::process::ChildStdin,
+    transport: Arc<Transport>,
 ) {
     while let Some(line) = receiver.recv().await {
         if stdin.write_all(line.as_bytes()).await.is_err() {
@@ -848,15 +850,34 @@ async fn writer_loop(
             break;
         }
     }
+    transport.close_pending().await;
 }
 
 /// Read server frames until stdout closes, then fail every waiting request.
 async fn reader_loop(transport: Arc<Transport>, stdout: tokio::process::ChildStdout) {
-    let mut lines = BufReader::new(stdout).lines();
+    let mut stdout = BufReader::new(stdout);
+    let mut line = Vec::new();
     loop {
-        match lines.next_line().await {
-            Ok(Some(line)) => handle_line(&transport, &line).await,
-            Ok(None) => break,
+        line.clear();
+        match stdout.read_until(b'\n', &mut line).await {
+            Ok(0) => break,
+            Ok(_) => {
+                if line.last() == Some(&b'\n') {
+                    line.pop();
+                    if line.last() == Some(&b'\r') {
+                        line.pop();
+                    }
+                }
+                if let Ok(line) = std::str::from_utf8(&line) {
+                    handle_line(&transport, line).await;
+                } else {
+                    warn!(
+                        target: "cake",
+                        "MCP server '{}' wrote non-UTF-8 output to stdout; ignoring it",
+                        transport.server
+                    );
+                }
+            },
             Err(error) => {
                 debug!(
                     target: "cake",

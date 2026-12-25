@@ -31,8 +31,8 @@ use crate::config::model::ResolvedModelConfig;
 use crate::config::output_schema::{OutputSchema, OutputSchemaError};
 use crate::hooks::{HookRunner, ToolHookPlan};
 use crate::session_telemetry::{
-    AgentRunnerTelemetryEvent, CompensationEventTelemetry, CompensationKind, ProviderTermination,
-    RetryScheduledTelemetry, TerminationClassification, ToolCallTelemetry,
+    AgentRunnerTelemetryEvent, CompensationEventTelemetry, CompensationKind,
+    RetryScheduledTelemetry, ToolCallTelemetry,
 };
 use crate::types::compaction::SkillRead;
 use crate::types::session::MessageData;
@@ -223,6 +223,7 @@ impl Agent {
                 items,
                 consumed_sources,
                 streamed_text,
+                streamed_message_ids,
                 ..
             } = turn;
 
@@ -236,7 +237,12 @@ impl Agent {
                 verdict: &verdict,
             };
             if let Some(document) = self
-                .process_turn(function_calls, turn_context, streamed_text)
+                .process_turn(
+                    function_calls,
+                    turn_context,
+                    streamed_text,
+                    &streamed_message_ids,
+                )
                 .await?
             {
                 self.refresh_request_capture();
@@ -324,42 +330,39 @@ impl Agent {
     /// semantic continuation unless the provider reported terminal completion,
     /// refusal, or content filtering.
     pub async fn send_reused(&mut self, request: Vec<u8>) -> anyhow::Result<String> {
-        let first = self.run_reused_attempt(request.clone()).await?;
-        let turn = if Self::reused_assistant_text(&first).is_some() {
-            first
-        } else if Self::reuse_continuation_allowed(first.termination.as_ref()) {
-            let continuation = crate::clients::request_body::append_user_message(
+        let mut continuation_used = false;
+        let mut turn = self.run_reused_attempt(request.clone()).await?;
+        loop {
+            let verdict = termination::classify(
+                self.intended_limits(),
+                TurnEvidence::Response {
+                    termination: turn.termination.as_ref(),
+                    usage: turn.usage,
+                },
+            );
+            if let Some(pressure) = verdict.pressure {
+                return Err(context_pressure_error(self.session_id, pressure).into());
+            }
+            if let Some(message) = Self::reused_assistant_messages(&turn).next_back()
+                && !verdict.marks_incomplete()
+            {
+                return Self::validate_reused_output(self.output_schema.as_deref(), message);
+            }
+            if continuation_used || !verdict.allows_semantic_continuation() {
+                anyhow::bail!("Reused request returned no final assistant message");
+            }
+            continuation_used = true;
+            let continuation = crate::clients::request_body::append_continuation(
                 &request,
                 self.config.model_config.api_type.as_str(),
+                Self::reused_assistant_messages(&turn),
                 SEMANTIC_RECOVERY_PROMPT,
             )
             .map_err(|detail| {
                 anyhow::anyhow!("Reused request could not append a semantic continuation: {detail}")
             })?;
-            self.run_reused_attempt(continuation).await?
-        } else {
-            anyhow::bail!("Reused request returned no final assistant message");
-        };
-        let message = Self::reused_assistant_text(&turn)
-            .map(str::to_owned)
-            .ok_or_else(|| anyhow::anyhow!("Reused request returned no final assistant message"))?;
-        let Some(schema) = self.output_schema.clone() else {
-            return Ok(message);
-        };
-        let trimmed = message.trim();
-        let instance: serde_json::Value =
-            serde_json::from_str(trimmed).map_err(|error| OutputSchemaError::Unsatisfied {
-                attempts: 1,
-                detail: format!("the response is not a single valid JSON document: {error}"),
-            })?;
-        if let Some(detail) = schema.validation_detail(&instance) {
-            return Err(OutputSchemaError::Unsatisfied {
-                attempts: 1,
-                detail,
-            }
-            .into());
+            turn = self.run_reused_attempt(continuation).await?;
         }
-        Ok(trimmed.to_string())
     }
 
     async fn run_reused_attempt(&mut self, request: Vec<u8>) -> anyhow::Result<TurnResult> {
@@ -384,26 +387,38 @@ impl Agent {
         Ok(turn)
     }
 
-    fn reused_assistant_text(turn: &TurnResult) -> Option<&str> {
-        turn.items.iter().rev().find_map(|item| match item {
+    fn reused_assistant_messages(turn: &TurnResult) -> impl DoubleEndedIterator<Item = &str> {
+        turn.items.iter().filter_map(|item| match item {
             ConversationItem::Message {
                 role: Role::Assistant,
                 content,
                 ..
-            } => Some(content.as_str()),
+            } if !content.trim().is_empty() => Some(content.as_str()),
             _ => None,
         })
     }
 
-    fn reuse_continuation_allowed(termination: Option<&ProviderTermination>) -> bool {
-        termination.is_none_or(|termination| {
-            matches!(
-                termination.classification,
-                TerminationClassification::Unknown
-                    | TerminationClassification::Incomplete
-                    | TerminationClassification::TokenLimit
-            )
-        })
+    fn validate_reused_output(
+        schema: Option<&OutputSchema>,
+        message: &str,
+    ) -> anyhow::Result<String> {
+        let Some(schema) = schema else {
+            return Ok(message.to_owned());
+        };
+        let trimmed = message.trim();
+        let instance: serde_json::Value =
+            serde_json::from_str(trimmed).map_err(|error| OutputSchemaError::Unsatisfied {
+                attempts: 1,
+                detail: format!("the response is not a single valid JSON document: {error}"),
+            })?;
+        if let Some(detail) = schema.validation_detail(&instance) {
+            return Err(OutputSchemaError::Unsatisfied {
+                attempts: 1,
+                detail,
+            }
+            .into());
+        }
+        Ok(trimmed.to_string())
     }
 
     /// Project the live conversation exactly as the coming turn will send it,
@@ -501,6 +516,9 @@ impl Agent {
             {
                 Ok(turn) => turn,
                 Err(error) => {
+                    if provider_forbids_recovery(&error) {
+                        return Err(error);
+                    }
                     let Some(pressure) = termination::pressure_from_error(&error) else {
                         return Err(error);
                     };
@@ -526,7 +544,7 @@ impl Agent {
                     "Discarding a response classified as context pressure"
                 );
                 if turn.streamed_text {
-                    self.stream_message_aborted()?;
+                    self.stream_message_aborted(&turn.streamed_message_ids)?;
                 }
                 self.recover_from_context_pressure(pressure, state, compaction)
                     .await?;
@@ -619,6 +637,7 @@ impl Agent {
         function_calls: Vec<FunctionCall>,
         context: TurnContext<'_>,
         streamed_text: bool,
+        streamed_message_ids: &[Option<String>],
     ) -> anyhow::Result<Option<String>> {
         let TurnContext {
             state,
@@ -627,7 +646,13 @@ impl Agent {
             verdict,
         } = context;
         if function_calls.is_empty() {
-            return self.handle_final_message(state, provider_turn_start, verdict, streamed_text);
+            return self.handle_final_message(
+                state,
+                provider_turn_start,
+                verdict,
+                streamed_text,
+                streamed_message_ids,
+            );
         }
 
         if state.turn_mode().tools_disabled() {
@@ -646,12 +671,13 @@ impl Agent {
         provider_turn_start: usize,
         verdict: &TerminationVerdict,
         streamed_text: bool,
+        streamed_message_ids: &[Option<String>],
     ) -> anyhow::Result<Option<String>> {
         let message = self
             .conversation
             .resolve_assistant_message_from(provider_turn_start);
         if message.is_none() && streamed_text {
-            self.stream_message_aborted()?;
+            self.stream_message_aborted(streamed_message_ids)?;
         }
         if message.is_none() || verdict.marks_incomplete() {
             if state.begin_semantic_recovery(verdict) {
@@ -1406,6 +1432,9 @@ impl Agent {
                     .map(|sink| sink as &mut dyn ProviderStreamSink),
             )
             .await?;
+        if let Some(sink) = message_deltas.as_mut() {
+            turn.streamed_message_ids = sink.take_ids();
+        }
         self.record_request_measurement(
             turn.usage.as_ref(),
             history.len(),
@@ -1514,11 +1543,21 @@ impl Agent {
     }
 }
 
+fn provider_forbids_recovery(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::exit_code::ApiError>()
+        .is_some_and(|failure| failure.retry_forbidden)
+        || error
+            .downcast_ref::<crate::clients::responses::ResponsesStreamFailed>()
+            .is_some_and(|failure| failure.retry_forbidden)
+}
+
 fn is_native_constraint_rejection(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<crate::exit_code::ApiError>()
         .is_some_and(|api_error| {
-            api_error.status == 400
+            !api_error.retry_forbidden
+                && api_error.status == 400
                 && api_error.input_overflow.is_none()
                 && api_error.body_read_failure.is_none()
         })
@@ -1544,7 +1583,10 @@ fn is_image_rejection(error: &anyhow::Error) -> bool {
     let Some(api_error) = error.downcast_ref::<crate::exit_code::ApiError>() else {
         return false;
     };
-    if api_error.input_overflow.is_some() || api_error.body_read_failure.is_some() {
+    if api_error.retry_forbidden
+        || api_error.input_overflow.is_some()
+        || api_error.body_read_failure.is_some()
+    {
         return false;
     }
     if !matches!(api_error.status, 400 | 413 | 415 | 422) {

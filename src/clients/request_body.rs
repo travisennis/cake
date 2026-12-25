@@ -14,6 +14,20 @@ pub fn append_user_message(
     backend: &str,
     instruction: &str,
 ) -> Result<Vec<u8>, String> {
+    append_continuation(body, backend, std::iter::empty(), instruction)
+}
+
+/// Append partial assistant messages followed by the recovery instruction.
+///
+/// # Errors
+///
+/// Returns the same request validation errors as [`append_user_message`].
+pub(super) fn append_continuation<'a>(
+    body: &[u8],
+    backend: &str,
+    partials: impl Iterator<Item = &'a str>,
+    instruction: &str,
+) -> Result<Vec<u8>, String> {
     let _: Value = serde_json::from_slice(body)
         .map_err(|error| format!("captured request body is not valid JSON: {error}"))?;
     let (key, item, missing) = match backend {
@@ -39,8 +53,22 @@ pub fn append_user_message(
         ),
         other => return Err(format!("unsupported captured backend '{other}'")),
     };
-    let item = serde_json::to_vec(&item).map_err(|error| error.to_string())?;
-    append_array_item(body, key, &item, missing)
+    let mut items = Vec::new();
+    for text in partials {
+        let message = if backend == "responses" {
+            serde_json::json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": text, "annotations": []}],
+            })
+        } else {
+            serde_json::json!({"role": "assistant", "content": text})
+        };
+        serde_json::to_writer(&mut items, &message).map_err(|error| error.to_string())?;
+        items.push(b',');
+    }
+    serde_json::to_writer(&mut items, &item).map_err(|error| error.to_string())?;
+    append_array_item(body, key, &items, missing)
 }
 
 fn append_array_item(

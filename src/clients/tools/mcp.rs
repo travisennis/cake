@@ -322,10 +322,20 @@ fn render_resource(block: &Value, parts: &mut Vec<String>) {
     parts.push(format!("[resource {uri}]"));
 }
 
-/// Approximate decoded size of a base64 string without allocating.
+/// Decoded size of a base64 string without allocating.
 const fn encoded_size(data: Option<&str>) -> usize {
     match data {
-        Some(data) => data.len().saturating_mul(3) / 4,
+        Some(data) => {
+            let bytes = data.as_bytes();
+            let mut padding = 0;
+            if !bytes.is_empty() && bytes[bytes.len() - 1] == b'=' {
+                padding += 1;
+            }
+            if bytes.len() > 1 && bytes[bytes.len() - 2] == b'=' {
+                padding += 1;
+            }
+            (data.len().saturating_mul(3) / 4).saturating_sub(padding)
+        },
         None => 0,
     }
 }

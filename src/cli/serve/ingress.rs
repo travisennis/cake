@@ -54,11 +54,10 @@ impl InputReceiver {
     pub(super) async fn recv(&self) -> Inbound {
         loop {
             let notified = self.shared.ready.notified();
-            if let Some(frame) = self.shared.pop() {
-                return frame;
-            }
-            if self.shared.is_done() {
-                return Inbound::Eof;
+            match self.shared.pop() {
+                Pop::Frame(frame) => return frame,
+                Pop::Done => return Inbound::Eof,
+                Pop::Empty => {},
             }
             notified.await;
         }
@@ -279,6 +278,12 @@ struct InputShared {
     ready: Notify,
 }
 
+enum Pop {
+    Frame(Inbound),
+    Empty,
+    Done,
+}
+
 impl InputShared {
     fn new() -> Self {
         Self {
@@ -311,12 +316,18 @@ impl InputShared {
         true
     }
 
-    fn pop(&self) -> Option<Inbound> {
-        self.lock().frames.pop_front()
-    }
-
-    fn is_done(&self) -> bool {
-        self.lock().producer_done
+    fn pop(&self) -> Pop {
+        let mut state = self.lock();
+        state.frames.pop_front().map_or_else(
+            || {
+                if state.producer_done {
+                    Pop::Done
+                } else {
+                    Pop::Empty
+                }
+            },
+            Pop::Frame,
+        )
     }
 
     fn mark_done(&self) {

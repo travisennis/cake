@@ -53,6 +53,24 @@ impl ResponseDecodeError {
     }
 }
 
+/// A provider error event inside an otherwise successful response stream.
+///
+/// The detail carries provider-controlled text, so exit classification uses
+/// this type instead of matching the rendered message.
+#[derive(Debug, thiserror::Error)]
+#[error("{detail}")]
+pub struct ProviderStreamError {
+    detail: String,
+}
+
+impl ProviderStreamError {
+    /// Build an error event carrying its complete human-readable detail.
+    #[must_use]
+    pub const fn new(detail: String) -> Self {
+        Self { detail }
+    }
+}
+
 /// A valid provider response whose content could not be converted into
 /// conversation items. The normalized usage remains available to the runner
 /// even though the response itself is discarded.

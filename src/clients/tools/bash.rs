@@ -847,14 +847,11 @@ pub(super) async fn execute_bash_for_call(
     .await
 }
 
-/// One prepared Bash invocation: the configured child command plus the
-/// platform-sandbox guard that must stay alive until the child has finished,
-/// so sandbox resources (e.g., macOS temp profile files) are cleaned up
-/// deterministically.
+/// One prepared Bash invocation: the configured child command and whether the
+/// platform sandbox was applied.
 struct PreparedBashCommand {
     command: Command,
     sandbox_applied: bool,
-    _sandbox_guard: Option<super::sandbox::SandboxGuard>,
 }
 
 /// Remove inherited Git variables that can redirect commands away from their
@@ -886,29 +883,27 @@ fn prepare_bash_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let sandbox_guard = if use_sandbox {
+    let sandbox_applied = if use_sandbox {
         if let Some(strategy) = super::sandbox::detect_platform()
             .map_err(|e| gate_tool_error(gate_events.to_vec(), e))?
         {
-            Some(
-                strategy
-                    .apply(&mut command, sandbox_config)
-                    .map_err(|e| gate_tool_error(gate_events.to_vec(), e))?,
-            )
+            strategy
+                .apply(&mut command, sandbox_config)
+                .map_err(|e| gate_tool_error(gate_events.to_vec(), e))?;
+            true
         } else {
-            None
+            false
         }
     } else {
         tracing::debug!("Sandbox disabled; running without filesystem restrictions");
-        None
+        false
     };
 
     scrub_ambient_git_environment(&mut command);
 
     Ok(PreparedBashCommand {
         command,
-        sandbox_applied: sandbox_guard.is_some(),
-        _sandbox_guard: sandbox_guard,
+        sandbox_applied,
     })
 }
 
@@ -1147,7 +1142,6 @@ async fn start_session(
     let PreparedBashCommand {
         command,
         sandbox_applied,
-        _sandbox_guard: sandbox_guard,
     } = prepare_bash_command(args, cwd, sandbox_config, events)?;
     let child = SupervisedChild::spawn(command)
         .map_err(|e| gate_tool_error(events.clone(), format!("Failed to spawn command: {e}")))?;
@@ -1156,7 +1150,6 @@ async fn start_session(
         .attach_process(
             &reservation.id,
             child,
-            sandbox_guard,
             Duration::from_secs(context.limits.bash_session_max_seconds),
         )
         .map_err(|e| gate_tool_error(events.clone(), e))?;

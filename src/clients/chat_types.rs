@@ -196,7 +196,7 @@ impl<'de> Deserialize<'de> for ChatResponseMessage {
         Ok(Self {
             content: fields.content,
             reasoning_content: reasoning_text(&fields.extra),
-            refusal: fields.refusal,
+            refusal: fields.refusal.filter(|refusal| !refusal.is_empty()),
             tool_calls: fields.tool_calls,
         })
     }

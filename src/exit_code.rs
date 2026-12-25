@@ -44,6 +44,8 @@ pub mod code {
 pub struct ApiError {
     /// The HTTP status code from the API response.
     pub status: u16,
+    /// Whether the provider explicitly prohibited another attempt.
+    pub retry_forbidden: bool,
     /// The formatted error body (model name + response text).
     pub body: String,
     /// The provider's parsed input overflow, when the failure was a genuine
@@ -293,6 +295,10 @@ const fn classify_gate_class(class: &crate::gates::protocol::GateErrorClass) -> 
 }
 
 fn classify_error_cause(cause: &(dyn std::error::Error + 'static)) -> Option<u8> {
+    if crate::clients::is_external_text_failure(cause) {
+        return Some(code::AGENT_ERROR);
+    }
+
     if let Some(req_err) = cause.downcast_ref::<reqwest::Error>()
         && is_reqwest_api_error(req_err)
     {

@@ -88,6 +88,12 @@ pub(super) struct TurnResult {
     /// A discarded response uses this to retract its partial item without
     /// emitting a no-op abort record.
     pub(super) streamed_text: bool,
+    /// Distinct provider item identities that received assistant text deltas
+    /// during the successful attempt, in first-delta order.
+    ///
+    /// Populated by the agent loop from its live stream sink so a later
+    /// context-pressure discard can retract each partial item by its own id.
+    pub(super) streamed_message_ids: Vec<Option<String>>,
 }
 
 /// Identity shared by every record emitted for one attempt sequence.
@@ -1884,15 +1890,26 @@ impl Agent {
     }
 
     /// Retract a partial assistant stream that never became a message.
-    pub(super) fn stream_message_aborted(&self) -> anyhow::Result<()> {
+    pub(super) fn stream_message_aborted(&self, ids: &[Option<String>]) -> anyhow::Result<()> {
         let Some(sink) = self.observer.streaming_sink() else {
             return Ok(());
         };
-        sink.emit(&StreamRecord::MessageAborted(MessageAbortedData {
-            task_id: self.task_id.to_string(),
-            id: None,
-            timestamp: crate::types::Timestamp::now(),
-        }))
+        let timestamp = crate::types::Timestamp::now();
+        if ids.is_empty() {
+            return sink.emit(&StreamRecord::MessageAborted(MessageAbortedData {
+                task_id: self.task_id.to_string(),
+                id: None,
+                timestamp,
+            }));
+        }
+        for id in ids {
+            sink.emit(&StreamRecord::MessageAborted(MessageAbortedData {
+                task_id: self.task_id.to_string(),
+                id: id.clone(),
+                timestamp,
+            }))?;
+        }
+        Ok(())
     }
 
     fn report_progress(&self, message: &str) {

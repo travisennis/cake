@@ -147,6 +147,7 @@ enum GateProcessState {
     New,
     Described(Box<Describe>),
     Ready(LiveGate),
+    Exchanging(LiveGate),
     Restartable(Box<GateSession>),
     Disabled {
         failure: GateFailure,
@@ -191,7 +192,9 @@ impl GateProcess {
     fn cached_describe(&self) -> Option<&Describe> {
         match &self.state {
             GateProcessState::Described(describe) => Some(describe),
-            GateProcessState::Ready(live) => Some(live.session.describe.as_ref()),
+            GateProcessState::Ready(live) | GateProcessState::Exchanging(live) => {
+                Some(live.session.describe.as_ref())
+            },
             GateProcessState::Restartable(session) => Some(session.describe.as_ref()),
             GateProcessState::New
             | GateProcessState::Disabled { .. }
@@ -312,7 +315,7 @@ impl GateProcess {
             GateProcessState::New => Err(GateFailure::config("describe must run before start")),
             GateProcessState::Described(describe) => Ok((**describe).clone()),
             GateProcessState::Restartable(session) => Ok((*session.describe).clone()),
-            GateProcessState::Ready(_) => {
+            GateProcessState::Ready(_) | GateProcessState::Exchanging(_) => {
                 Err(GateFailure::config("gate process is already started"))
             },
             GateProcessState::Disabled { .. } => {
@@ -325,6 +328,7 @@ impl GateProcess {
     fn failure_count(&self) -> u8 {
         match &self.state {
             GateProcessState::Restartable(session) => session.consecutive_failures,
+            GateProcessState::Exchanging(live) => live.session.consecutive_failures,
             _ => 0,
         }
     }
@@ -357,6 +361,7 @@ impl GateProcess {
     }
 
     async fn ensure_ready(&mut self) -> Result<(), GateCheckFailure> {
+        self.abandon_exchange();
         match &self.state {
             GateProcessState::Disabled { failure } => Err(GateCheckFailure::Disabled {
                 failure: failure.clone(),
@@ -376,15 +381,36 @@ impl GateProcess {
                 }
                 Ok(())
             },
-            GateProcessState::Ready(_) => Ok(()),
+            GateProcessState::Ready(_) | GateProcessState::Exchanging(_) => Ok(()),
+        }
+    }
+
+    fn abandon_exchange(&mut self) {
+        let previous = std::mem::replace(&mut self.state, GateProcessState::Shutdown);
+        match previous {
+            GateProcessState::Exchanging(mut live) => {
+                live.child.child.kill_now();
+                self.state = GateProcessState::Restartable(live.session);
+            },
+            other => self.state = other,
         }
     }
 
     async fn exchange(&mut self, frame: &CheckFrame) -> Result<DecisionFrame, GateCheckFailure> {
         let deadline = self.spec.check_timeout;
-        let exchange_result = {
-            let GateProcessState::Ready(live) = &mut self.state else {
+        let live = match std::mem::replace(&mut self.state, GateProcessState::Shutdown) {
+            GateProcessState::Ready(live) => live,
+            other => {
+                self.state = other;
                 return Err(self.process_failure(GateFailure::config(
+                    "gate process disappeared before the check",
+                )));
+            },
+        };
+        self.state = GateProcessState::Exchanging(live);
+        let exchange_result = {
+            let GateProcessState::Exchanging(live) = &mut self.state else {
+                return Err(GateCheckFailure::Failure(GateFailure::config(
                     "gate process disappeared before the check",
                 )));
             };
@@ -394,6 +420,11 @@ impl GateProcess {
             };
             timeout(deadline, exchange).await
         };
+        let previous = std::mem::replace(&mut self.state, GateProcessState::Shutdown);
+        match previous {
+            GateProcessState::Exchanging(live) => self.state = GateProcessState::Ready(live),
+            other => self.state = other,
+        }
         self.finish_exchange(exchange_result, deadline, &frame.id)
     }
 
@@ -424,7 +455,7 @@ impl GateProcess {
     /// group. Shutdown is terminal for this process.
     pub async fn shutdown(&mut self) {
         let previous = std::mem::replace(&mut self.state, GateProcessState::Shutdown);
-        if let GateProcessState::Ready(live) = previous {
+        if let GateProcessState::Ready(live) | GateProcessState::Exchanging(live) = previous {
             Self::terminate_child(*live.child).await;
         }
     }
@@ -434,9 +465,10 @@ impl GateProcess {
     async fn recycle(&mut self) {
         let previous = std::mem::replace(&mut self.state, GateProcessState::Shutdown);
         match previous {
-            GateProcessState::Ready(live) => {
-                Self::terminate_child(*live.child).await;
-                self.state = GateProcessState::Restartable(live.session);
+            GateProcessState::Ready(live) | GateProcessState::Exchanging(live) => {
+                let LiveGate { session, child } = live;
+                self.state = GateProcessState::Restartable(session);
+                Self::terminate_child(*child).await;
             },
             other => self.state = other,
         }
@@ -495,7 +527,7 @@ impl GateProcess {
 
     fn record_process_failure(state: GateProcessState, failure: GateFailure) -> GateProcessState {
         match state {
-            GateProcessState::Ready(mut live) => {
+            GateProcessState::Ready(mut live) | GateProcessState::Exchanging(mut live) => {
                 live.child.child.kill_now();
                 live.session.consecutive_failures =
                     live.session.consecutive_failures.saturating_add(1);
@@ -519,7 +551,9 @@ impl GateProcess {
 
     fn reset_process_failures(&mut self) {
         match &mut self.state {
-            GateProcessState::Ready(live) => live.session.consecutive_failures = 0,
+            GateProcessState::Ready(live) | GateProcessState::Exchanging(live) => {
+                live.session.consecutive_failures = 0;
+            },
             GateProcessState::Restartable(session) => session.consecutive_failures = 0,
             GateProcessState::New
             | GateProcessState::Described(_)
@@ -531,7 +565,8 @@ impl GateProcess {
 
 impl Drop for GateProcess {
     fn drop(&mut self) {
-        if let GateProcessState::Ready(live) = &mut self.state {
+        if let GateProcessState::Ready(live) | GateProcessState::Exchanging(live) = &mut self.state
+        {
             live.child.child.kill_now();
         }
     }

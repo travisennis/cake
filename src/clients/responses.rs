@@ -213,6 +213,7 @@ fn parse_json_response(body: &[u8]) -> anyhow::Result<TurnResult> {
         response_model,
         consumed_sources: Vec::new(),
         streamed_text: false,
+        streamed_message_ids: Vec::new(),
     })
 }
 
@@ -254,6 +255,12 @@ struct StreamOutputItemDecodeFailure {
     preview: String,
 }
 
+struct StreamTerminalOutputDecodeFailure {
+    reason: String,
+    preview_len: usize,
+    preview: String,
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error(
     "malformed Responses API streamed output item at output[{output_index}] in response {response_id}: {reason}; first {preview_len} bytes: {preview:?}"
@@ -275,6 +282,23 @@ impl MalformedStreamOutputItemError {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "malformed Responses API streamed terminal output in response {response_id}: {reason}; first {preview_len} bytes: {preview:?}"
+)]
+struct MalformedStreamTerminalOutputError {
+    response_id: String,
+    reason: String,
+    preview_len: usize,
+    preview: String,
+}
+
+impl MalformedStreamTerminalOutputError {
+    fn telemetry_detail() -> String {
+        "malformed Responses API streamed terminal output".to_string()
+    }
+}
+
 /// Mutable state accumulated while decoding a streaming Responses API body.
 #[derive(Default)]
 struct StreamAccumulator {
@@ -289,7 +313,9 @@ struct StreamAccumulator {
     terminal: StreamTerminal,
     output_item_count: usize,
     output_item_decode_failure: Option<StreamOutputItemDecodeFailure>,
+    terminal_output_decode_failure: Option<StreamTerminalOutputDecodeFailure>,
     streamed_text: bool,
+    streamed_refusal: bool,
 }
 
 struct TextDeltaEvent {
@@ -332,6 +358,24 @@ fn record_output_item_decode_failure(
     });
 }
 
+fn record_terminal_output_decode_failure(
+    accumulator: &mut StreamAccumulator,
+    reason: &str,
+    output: &serde_json::Value,
+) {
+    if accumulator.terminal_output_decode_failure.is_some() {
+        return;
+    }
+
+    let (preview_len, preview) = bounded_json_preview(output);
+    let (_, reason) = bounded_diagnostic_text(reason);
+    accumulator.terminal_output_decode_failure = Some(StreamTerminalOutputDecodeFailure {
+        reason,
+        preview_len,
+        preview,
+    });
+}
+
 async fn parse_streaming_http_response(
     response: &mut reqwest::Response,
     model: &str,
@@ -366,10 +410,12 @@ async fn parse_streaming_http_response(
 fn parse_streaming_response(body: &str) -> anyhow::Result<TurnResult> {
     let mut accumulator = StreamAccumulator::default();
     let mut sink = None;
+    let mut decoder = SseDecoder::default();
 
-    for data in sse_data_events(body) {
-        apply_stream_data(&mut accumulator, &data, &mut sink)?;
-    }
+    decoder.push(body.as_bytes(), &mut |data| {
+        apply_stream_data(&mut accumulator, data, &mut sink)
+    })?;
+    decoder.finish(&mut |data| apply_stream_data(&mut accumulator, data, &mut sink))?;
 
     ensure_stream_terminal(&accumulator)?;
     finalize_stream(accumulator)
@@ -411,23 +457,35 @@ fn apply_stream_event(
 ) -> anyhow::Result<Option<TextDeltaEvent>> {
     match event.get("type").and_then(serde_json::Value::as_str) {
         Some("response.output_text.delta") => Ok(apply_output_text_delta(accumulator, event)),
+        Some("response.refusal.delta") => {
+            apply_refusal_delta(accumulator, event);
+            Ok(None)
+        },
         Some("response.output_item.done") => {
             apply_output_item_done(accumulator, event);
             Ok(None)
         },
-        Some("response.completed") => {
-            apply_response_completed(accumulator, event)?;
-            Ok(None)
-        },
-        Some("response.incomplete") => {
-            apply_response_incomplete(accumulator, event)?;
-            Ok(None)
-        },
-        Some("response.failed") => {
-            apply_response_failed_event(accumulator, event)?;
+        Some(
+            kind @ ("response.completed" | "response.incomplete" | "response.failed" | "error"),
+        ) => {
+            apply_terminal_event(accumulator, event, kind)?;
             Ok(None)
         },
         _ => Ok(None),
+    }
+}
+
+fn apply_terminal_event(
+    accumulator: &mut StreamAccumulator,
+    event: &serde_json::Value,
+    kind: &str,
+) -> anyhow::Result<()> {
+    match kind {
+        "response.completed" => apply_response_completed(accumulator, event),
+        "response.incomplete" => apply_response_incomplete(accumulator, event),
+        "response.failed" => apply_response_failed_event(accumulator, event),
+        "error" => apply_stream_error_event(accumulator, event),
+        _ => Ok(()),
     }
 }
 
@@ -447,6 +505,16 @@ fn apply_output_text_delta(
             .map(str::to_owned),
         text: delta.to_string(),
     })
+}
+
+fn apply_refusal_delta(accumulator: &mut StreamAccumulator, event: &serde_json::Value) {
+    if event
+        .get("delta")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|delta| !delta.is_empty())
+    {
+        accumulator.streamed_refusal = true;
+    }
 }
 
 fn apply_output_item_done(accumulator: &mut StreamAccumulator, event: &serde_json::Value) {
@@ -508,6 +576,11 @@ fn apply_response_metadata(accumulator: &mut StreamAccumulator, response: &serde
         .get("status")
         .and_then(serde_json::Value::as_str)
         .map(str::to_string);
+    accumulator.incomplete_reason = response
+        .get("incomplete_details")
+        .and_then(|details| details.get("reason"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
     if let Some(usage) = response
         .get("usage")
         .cloned()
@@ -515,11 +588,16 @@ fn apply_response_metadata(accumulator: &mut StreamAccumulator, response: &serde
     {
         accumulator.usage = Some(usage);
     }
-    if let Some(items) = response.get("output").cloned()
-        && let Ok(items) = serde_json::from_value::<Vec<OutputMessage>>(items)
-        && !items.is_empty()
+    if let Some(output) = response.get("output")
+        && !output.is_null()
     {
-        accumulator.output = items;
+        match serde_json::from_value::<Vec<OutputMessage>>(output.clone()) {
+            Ok(items) if !items.is_empty() => accumulator.output = items,
+            Ok(_) => {},
+            Err(error) => {
+                record_terminal_output_decode_failure(accumulator, &error.to_string(), output);
+            },
+        }
     }
 }
 
@@ -531,13 +609,6 @@ fn apply_response_terminal(
     record_terminal(accumulator, terminal)?;
     let response = event.get("response").cloned().unwrap_or_default();
     apply_response_metadata(accumulator, &response);
-    if terminal == StreamTerminal::Incomplete {
-        accumulator.incomplete_reason = response
-            .get("incomplete_details")
-            .and_then(|details| details.get("reason"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
-    }
     Ok(())
 }
 
@@ -554,6 +625,54 @@ fn apply_response_failed_event(
 ) -> anyhow::Result<()> {
     record_terminal(accumulator, StreamTerminal::Failed)?;
     apply_response_failed(event)
+}
+
+fn apply_stream_error_event(
+    accumulator: &mut StreamAccumulator,
+    event: &serde_json::Value,
+) -> anyhow::Result<()> {
+    record_terminal(accumulator, StreamTerminal::Failed)?;
+    let nested_error = event.get("error").filter(|error| error.is_object());
+    let field = |key: &str| {
+        nested_error
+            .and_then(|error| error.get(key))
+            .or_else(|| event.get(key))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    let metadata = ResponsesFailedMetadata {
+        provider_request_id: event
+            .get("response_id")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                event
+                    .get("response")
+                    .and_then(|response| response.get("id"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .map(str::to_string),
+        error_type: nested_error
+            .and_then(|error| error.get("type"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        error_code: field("code"),
+        error_param: field("param"),
+        message: field("message"),
+    };
+    let response_id = metadata
+        .provider_request_id
+        .as_deref()
+        .or(accumulator.response_id.as_deref())
+        .unwrap_or("<missing id>");
+    let reported_usage = accumulator
+        .usage
+        .as_ref()
+        .map(|usage| map_usage(usage, response_id));
+    Err(anyhow::Error::new(ResponsesStreamFailed {
+        metadata,
+        retry_forbidden: false,
+        reported_usage,
+    }))
 }
 
 fn apply_response_failed(event: &serde_json::Value) -> anyhow::Result<()> {
@@ -594,6 +713,7 @@ fn apply_response_failed(event: &serde_json::Value) -> anyhow::Result<()> {
 
     Err(anyhow::Error::new(ResponsesStreamFailed {
         metadata,
+        retry_forbidden: false,
         reported_usage,
     }))
 }
@@ -615,6 +735,7 @@ fn stream_parse_error(error: anyhow::Error, accumulator: &StreamAccumulator) -> 
 /// the structured fields inform telemetry and retry policy.
 #[derive(Debug, thiserror::Error)]
 pub(super) struct ResponsesStreamFailed {
+    pub(super) retry_forbidden: bool,
     pub(super) metadata: ResponsesFailedMetadata,
     pub(super) reported_usage: Option<ReportedUsage>,
 }
@@ -673,6 +794,26 @@ fn malformed_stream_output_item_error(
     ))
 }
 
+fn malformed_stream_terminal_output_error(
+    failure: StreamTerminalOutputDecodeFailure,
+    response_id: &str,
+    usage: Option<ReportedUsage>,
+) -> anyhow::Error {
+    let (_, response_id) = bounded_diagnostic_text(response_id);
+    let error = MalformedStreamTerminalOutputError {
+        response_id,
+        reason: failure.reason,
+        preview_len: failure.preview_len,
+        preview: failure.preview,
+    };
+    let telemetry_detail = MalformedStreamTerminalOutputError::telemetry_detail();
+    anyhow::Error::new(ResponseParseError::new_with_telemetry_detail(
+        anyhow::Error::new(error),
+        usage,
+        telemetry_detail,
+    ))
+}
+
 /// Assembles the final `TurnResult` from the accumulated stream state.
 ///
 /// # Errors
@@ -714,6 +855,7 @@ fn finalize_stream(mut accumulator: StreamAccumulator) -> anyhow::Result<TurnRes
         .status
         .as_deref()
         .or_else(|| accumulator.terminal.status_fallback());
+    let contains_refusal = accumulator.streamed_refusal || response_contains_refusal(&api_response);
     let termination = responses_termination(
         status,
         api_response
@@ -721,26 +863,29 @@ fn finalize_stream(mut accumulator: StreamAccumulator) -> anyhow::Result<TurnRes
             .iter()
             .filter_map(|output| output.status.as_deref()),
         accumulator.incomplete_reason.as_deref(),
-        response_contains_refusal(&api_response),
+        contains_refusal,
     );
     let response_id = api_response.id.as_deref().unwrap_or("<missing id>");
     let usage = api_response
         .usage
         .as_ref()
         .map(|usage| map_usage(usage, response_id));
-    let items = accumulator.output_item_decode_failure.map_or_else(
-        || {
-            parse_output_items(&api_response)
-                .map_err(|error| anyhow::Error::new(ResponseParseError::new(error, usage)))
-        },
-        |failure| {
-            Err(malformed_stream_output_item_error(
-                failure,
-                response_id,
-                usage,
-            ))
-        },
-    )?;
+    let items = if let Some(failure) = accumulator.output_item_decode_failure {
+        Err(malformed_stream_output_item_error(
+            failure,
+            response_id,
+            usage,
+        ))
+    } else if let Some(failure) = accumulator.terminal_output_decode_failure {
+        Err(malformed_stream_terminal_output_error(
+            failure,
+            response_id,
+            usage,
+        ))
+    } else {
+        parse_output_items(&api_response)
+            .map_err(|error| anyhow::Error::new(ResponseParseError::new(error, usage)))
+    }?;
 
     Ok(TurnResult {
         items,
@@ -750,28 +895,8 @@ fn finalize_stream(mut accumulator: StreamAccumulator) -> anyhow::Result<TurnRes
         response_model: api_response.model,
         consumed_sources: Vec::new(),
         streamed_text,
+        streamed_message_ids: Vec::new(),
     })
-}
-
-fn sse_data_events(body: &str) -> Vec<String> {
-    let mut events = Vec::new();
-    let mut data = Vec::new();
-
-    for line in body.lines() {
-        if line.is_empty() {
-            if !data.is_empty() {
-                events.push(data.join("\n"));
-                data.clear();
-            }
-        } else if let Some(value) = line.strip_prefix("data:") {
-            data.push(value.strip_prefix(' ').unwrap_or(value).to_string());
-        }
-    }
-
-    if !data.is_empty() {
-        events.push(data.join("\n"));
-    }
-    events
 }
 
 fn looks_like_sse_body(body: &[u8]) -> bool {
