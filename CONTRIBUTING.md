@@ -44,7 +44,7 @@ Follow the [Auditing Binary Size runbook](docs/runbooks/auditing-binary-size.md)
 2. If the task will change repository files, work on `master` for a small or single-task change, or create a branch when the change needs isolation: `just branch <type>/<slug>`, or `just worktree <type>/<slug>` to work in a linked worktree beside other in-flight work. Read-only analysis, triage, or research that produces no repository changes can stay on the current branch.
 3. Read the implementation before editing.
 4. Make the smallest coherent change.
-5. Run `cargo check --all-targets` while iterating.
+5. Run `cargo check --all-targets` while iterating. When behavior changes, run `cargo build --profile optimized` and use `target/optimized/cake` for local checks. Reserve `just build` for release verification with `target/release/cake`.
 6. Format changed code and run `just check`.
 7. Review the diff for compatibility, security, and unnecessary complexity.
 8. Integrate the change. Maintainers push `master` when it is ready: fast-forward or squash-merge a local branch into `master`, push, and delete the branch. Do not open a GitHub pull request unless the user explicitly asks for one. External contributors push a branch and open a pull request with `just pr` when it is ready for review.

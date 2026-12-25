@@ -23,7 +23,8 @@ Verify a change by building and linting:
 
 - `cargo check --all-targets`
 - `just check` (format check, complexity gate, strict Clippy, and the layer, module-size, glossary, settings-docs, and comment lints)
-- `just build` for a release build when behavior changed
+- `cargo build --profile optimized` when behavior changes (`target/optimized/cake`)
+- `just build` for release verification (`target/release/cake`)
 - `just docs-check` for Markdown changes
 
 Report the exact commands you ran and anything you could not run, and why.
