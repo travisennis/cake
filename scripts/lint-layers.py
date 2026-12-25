@@ -40,6 +40,7 @@ RELATIVE_CHAIN = re.compile(
 USE_KEYWORD = re.compile(r"\buse\b")
 CRATE_PATH = re.compile(r"\bcrate\s*::\s*([A-Za-z_][A-Za-z0-9_]*)")
 UNSUPPORTED_CRATE_PATH = re.compile(r"\bcrate\s*::\s*(?:\{|\*)")
+RAW_STRING_START = re.compile(r"(?:br|cr|r)(#*)\"")
 CLI_IMPORTERS = {"cli", "exit_code"}
 
 
@@ -59,11 +60,13 @@ def _skip_quoted(text: str, index: int) -> int:
 
 def _raw_string_end(text: str, index: int) -> int | None:
     """Return the index past a raw string at `index`, or None."""
-    match = re.match(r"(?:br|cr|r)(#*)\"", text[index:])
+    if index >= len(text) or text[index] not in "bcr":
+        return None
+    match = RAW_STRING_START.match(text, index)
     if match is None:
         return None
     hashes = match.group(1)
-    start = index + match.end()
+    start = match.end()
     end = text.find('"' + hashes, start)
     return len(text) if end < 0 else end + len(hashes) + 1
 
