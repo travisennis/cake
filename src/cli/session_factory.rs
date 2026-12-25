@@ -209,20 +209,15 @@ fn build_reused_prefix(
 
 /// Build a map of skill file paths to skills for activation deduplication.
 pub fn skill_locations(skill_catalog: &SkillCatalog) -> HashMap<PathBuf, Skill> {
-    skill_catalog
-        .skills
-        .iter()
-        .map(|s| {
-            let skill = skill_catalog
-                .get_skill_by_location(&s.location)
-                .unwrap_or(s);
-            let location = s
-                .location
-                .canonicalize()
-                .unwrap_or_else(|_| s.location.clone());
-            (location, skill.clone())
-        })
-        .collect()
+    crate::concurrency::map_ordered(&skill_catalog.skills, |s| {
+        let location = s
+            .location
+            .canonicalize()
+            .unwrap_or_else(|_| s.location.clone());
+        (location, s.clone())
+    })
+    .into_iter()
+    .collect()
 }
 
 /// Warn once when a restored or forked history carries images the resolved

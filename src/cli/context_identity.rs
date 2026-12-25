@@ -348,7 +348,7 @@ fn file_identities(files: &[AgentsFile]) -> Vec<ContextFileIdentity> {
 }
 
 fn skill_identities(skill_catalog: &SkillCatalog) -> Vec<ContextSkillIdentity> {
-    skill_catalog.skills.iter().map(skill_identity).collect()
+    crate::concurrency::map_ordered(&skill_catalog.skills, skill_identity)
 }
 
 fn profile_identity(profile_name: Option<&str>, loaded: &LoadedSettings) -> ContextProfileIdentity {
