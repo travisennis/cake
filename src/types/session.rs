@@ -4,6 +4,7 @@
 //! and the live stream-json output. They are backend-agnostic and live with
 //! the other domain types in `crate::types`.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -37,8 +38,9 @@ pub struct GitState {
 /// snapshot of every resolved setting. Profiles and current settings still
 /// supply settings-level values; an explicit flag on a later invocation wins
 /// over the stored choice. Paths are absolute so a resume from another
-/// directory resolves them the same way.
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+/// directory resolves them the same way. A stored config that sets both
+/// `no_tools` and `tools`, or both `no_skills` and `skills`, is rejected.
+#[derive(Serialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionRunConfig {
     /// The selected behavior profile name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,6 +83,64 @@ pub struct SessionRunConfig {
 )]
 const fn is_false(value: &bool) -> bool {
     !*value
+}
+
+#[derive(Deserialize)]
+struct SessionRunConfigWire {
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    sandbox: Option<String>,
+    #[serde(default)]
+    add_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    toolbox_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    mcp_config: Vec<PathBuf>,
+    #[serde(default)]
+    tools: Option<String>,
+    #[serde(default)]
+    no_tools: bool,
+    #[serde(default)]
+    skills: Option<String>,
+    #[serde(default)]
+    no_skills: bool,
+    #[serde(default)]
+    system_prompt: Option<String>,
+    #[serde(default)]
+    no_runtime_context: bool,
+}
+
+impl<'de> Deserialize<'de> for SessionRunConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = SessionRunConfigWire::deserialize(deserializer)?;
+        if wire.no_tools && wire.tools.is_some() {
+            return Err(serde::de::Error::custom(
+                "session run_config cannot set both no_tools and tools",
+            ));
+        }
+        if wire.no_skills && wire.skills.is_some() {
+            return Err(serde::de::Error::custom(
+                "session run_config cannot set both no_skills and skills",
+            ));
+        }
+        Ok(Self {
+            profile: wire.profile,
+            sandbox: wire.sandbox,
+            add_dirs: wire.add_dirs,
+            toolbox_dirs: wire.toolbox_dirs,
+            mcp_config: wire.mcp_config,
+            tools: wire.tools,
+            no_tools: wire.no_tools,
+            skills: wire.skills,
+            no_skills: wire.no_skills,
+            system_prompt: wire.system_prompt,
+            no_runtime_context: wire.no_runtime_context,
+        })
+    }
 }
 
 /// How the leading prompt prefix for one task was produced.
@@ -561,6 +621,10 @@ pub struct FunctionCallData {
     pub replay: Option<ReplaySafety>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<Timestamp>,
+    /// Session identity if a persisted record carried one. Validated on read
+    /// and never serialized by current writers.
+    #[serde(default, skip_serializing)]
+    pub session_id: Option<String>,
 }
 
 /// Shared data for `FunctionCallOutput` records in both `StreamRecord` and `SessionRecord`.
@@ -587,6 +651,10 @@ pub struct FunctionCallOutputData {
     /// records written before images existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImagePart>,
+    /// Session identity if a persisted record carried one. Validated on read
+    /// and never serialized by current writers.
+    #[serde(default, skip_serializing)]
+    pub session_id: Option<String>,
 }
 
 impl FunctionCallOutputData {
@@ -1004,6 +1072,28 @@ fn json_compaction_status(
 }
 
 impl SessionRecord {
+    /// Return the session identity named by this record, when its shape
+    /// carries one.
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::SessionMeta { session_id, .. }
+            | Self::PromptContext { session_id, .. }
+            | Self::SkillActivated { session_id, .. }
+            | Self::McpToolsActivated { session_id, .. }
+            | Self::TaskStart(TaskStartData { session_id, .. })
+            | Self::TaskComplete(TaskCompleteData { session_id, .. })
+            | Self::TurnUsage(TurnUsageData { session_id, .. })
+            | Self::CompactionStart(CompactionStartData { session_id, .. })
+            | Self::CompactionEnd(CompactionEndData { session_id, .. })
+            | Self::Compaction(CompactionData { session_id, .. }) => Some(session_id),
+            Self::FunctionCall(FunctionCallData { session_id, .. })
+            | Self::FunctionCallOutput(FunctionCallOutputData { session_id, .. }) => {
+                session_id.as_deref()
+            },
+            Self::Message(_) | Self::HookEvent(_) | Self::Reasoning(_) => None,
+        }
+    }
+
     /// Return the sequence-relevant boundary represented by this record.
     pub(crate) fn sequence_event(&self) -> SessionRecordEvent<'_> {
         match self {
@@ -1049,6 +1139,9 @@ pub enum SessionSequenceError {
     /// The same task was started twice without a completion in between.
     #[error("task '{task_id}' was started while already open")]
     DuplicateTaskStart { task_id: String },
+    /// A later `task_start` reused a task id that an earlier task had started.
+    #[error("task '{task_id}' was started more than once in this session")]
+    DuplicateTaskId { task_id: String },
     /// A task reached completion without an open `task_start`.
     #[error("task '{task_id}' completed without an open task_start")]
     TaskCompleteWithoutTaskStart { task_id: String },
@@ -1115,18 +1208,24 @@ pub enum SessionSequenceError {
     NonCommittedCompactionAfterCheckpoint { checkpoint_id: String },
 }
 
+/// Synthetic task id assigned to a format-3 `result` record's task boundary.
+pub const LEGACY_RESULT_TASK_ID: &str = "legacy-result";
+
 /// The open task or compaction operation in a session record sequence.
 ///
 /// The state is advanced one record at a time. An open task or compaction at
 /// the end of a file is valid: an interrupted writer may leave either without
 /// its terminal record. A new task start abandons an open task and compaction;
 /// a completed task closes both, because an interrupted compaction cannot
-/// outlive the invocation that owned it.
+/// outlive the invocation that owned it. A task id opens at most one task,
+/// except the synthetic format-3 `legacy-result` id that can mark several
+/// result boundaries in one legacy file.
 #[derive(Debug)]
 pub struct SessionSequence {
     meta_seen: bool,
     task: TaskSequence,
     compaction: CompactionSequence,
+    started_tasks: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1152,6 +1251,7 @@ impl SessionSequence {
             meta_seen: false,
             task: TaskSequence::Idle,
             compaction: CompactionSequence::Idle,
+            started_tasks: BTreeSet::new(),
         }
     }
 
@@ -1201,6 +1301,11 @@ impl SessionSequence {
     fn observe_task_start(&mut self, task_id: &str) -> Result<(), SessionSequenceError> {
         if matches!(&self.task, TaskSequence::Open { task_id: open } if open == task_id) {
             return Err(SessionSequenceError::DuplicateTaskStart {
+                task_id: task_id.to_string(),
+            });
+        }
+        if task_id != LEGACY_RESULT_TASK_ID && !self.started_tasks.insert(task_id.to_string()) {
+            return Err(SessionSequenceError::DuplicateTaskId {
                 task_id: task_id.to_string(),
             });
         }
@@ -1864,6 +1969,7 @@ impl StreamRecord {
                     .map(|e| e.to_string()),
                 replay,
                 timestamp: *timestamp,
+                session_id: None,
             }),
             ConversationItem::FunctionCallOutput {
                 call_id,
@@ -1877,6 +1983,7 @@ impl StreamRecord {
                 replay,
                 timestamp: *timestamp,
                 images: images.clone(),
+                session_id: None,
             }),
             ConversationItem::Reasoning {
                 id,
@@ -2070,6 +2177,7 @@ impl SessionRecord {
                 arguments_parse_error: _,
                 replay: _,
                 timestamp,
+                session_id: _,
             }) => Some(ConversationItem::FunctionCall {
                 id: id.clone(),
                 call_id: call_id.clone(),
@@ -2084,6 +2192,7 @@ impl SessionRecord {
                 replay: _,
                 timestamp,
                 images,
+                session_id: _,
             }) => Some(ConversationItem::FunctionCallOutput {
                 call_id: call_id.clone(),
                 output: Arc::from(output.as_str()),

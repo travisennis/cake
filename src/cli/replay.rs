@@ -295,11 +295,14 @@ fn header_error(error: HeaderError, session_id: Uuid) -> ReplayError {
             session_id.to_string(),
             format!("invalid session record: {source}"),
         ),
+        HeaderError::InvalidSnapshot(message) => ReplayError::Corrupt(
+            session_id.to_string(),
+            format!("invalid session_meta snapshot: {message}"),
+        ),
     }
 }
 
-/// Validate a checkpoint's or lifecycle record's session envelope while
-/// replaying records.
+/// Validate a checkpoint's or record's session envelope while replaying.
 fn validate_record_envelope(record: &SessionRecord, session_id: &Uuid) -> Result<(), ReplayError> {
     let invalid = |kind: &str, found: &str| {
         ReplayError::Corrupt(
@@ -310,23 +313,32 @@ fn validate_record_envelope(record: &SessionRecord, session_id: &Uuid) -> Result
             ),
         )
     };
+    if let SessionRecord::Compaction(checkpoint) = record {
+        return ensure_checkpoint_matches_session(checkpoint, &session_id.to_string()).map_err(
+            |error| {
+                ReplayError::Corrupt(
+                    session_id.to_string(),
+                    format!("invalid compaction checkpoint: {error:#}"),
+                )
+            },
+        );
+    }
+    let expected = session_id.to_string();
+    let Some(found) = record.session_id() else {
+        return Ok(());
+    };
+    if found == expected {
+        return Ok(());
+    }
     match record {
-        SessionRecord::Compaction(checkpoint) => {
-            ensure_checkpoint_matches_session(checkpoint, &session_id.to_string()).map_err(
-                |error| {
-                    ReplayError::Corrupt(
-                        session_id.to_string(),
-                        format!("invalid compaction checkpoint: {error:#}"),
-                    )
-                },
-            )
-        },
-        SessionRecord::CompactionStart(data) if data.session_id != session_id.to_string() => {
-            Err(invalid("compaction_start", &data.session_id))
-        },
-        SessionRecord::CompactionEnd(data) if data.session_id != session_id.to_string() => {
-            Err(invalid("compaction_end", &data.session_id))
-        },
-        _ => Ok(()),
+        SessionRecord::CompactionStart(_) => Err(invalid("compaction_start", found)),
+        SessionRecord::CompactionEnd(_) => Err(invalid("compaction_end", found)),
+        _ => Err(ReplayError::Corrupt(
+            session_id.to_string(),
+            format!(
+                "invalid session record: session_id '{found}' does not match requested session \
+                 {session_id}"
+            ),
+        )),
     }
 }

@@ -678,6 +678,7 @@ impl RetainedConversationRecord {
                     .map(|error| error.to_string()),
                 replay,
                 timestamp: *timestamp,
+                session_id: None,
             }),
             ConversationItem::FunctionCallOutput {
                 call_id,
@@ -691,6 +692,7 @@ impl RetainedConversationRecord {
                 replay,
                 timestamp: *timestamp,
                 images: images.clone(),
+                session_id: None,
             }),
         }
     }

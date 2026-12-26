@@ -596,7 +596,9 @@ impl Session {
     ///
     /// The prompt text stays in `session_meta.system_prompt` and the first task
     /// of each owner's stable `PromptContext` records. Later hook and
-    /// output-schema context stays audit-only. Missing prefix metadata, a
+    /// output-schema context stays audit-only. Each `task_start` consumes the
+    /// Developer contents accumulated for its task id, so a repeated task id
+    /// cannot merge context from an earlier task. Missing prefix metadata, a
     /// missing system prompt, an incomplete stable group, or a hash mismatch
     /// skips that candidate so older complete candidates remain available.
     pub fn stored_prompt_prefixes(&self) -> Vec<StoredPromptPrefix> {
@@ -604,7 +606,7 @@ impl Session {
             return Vec::new();
         };
         let mut developer_by_task: HashMap<&str, Vec<&str>> = HashMap::new();
-        let mut task_starts = Vec::new();
+        let mut candidates = Vec::new();
         for record in &self.records {
             match record {
                 SessionRecord::PromptContext {
@@ -616,15 +618,20 @@ impl Session {
                     .entry(task_id.as_str())
                     .or_default()
                     .push(content.as_str()),
-                SessionRecord::TaskStart(task) => task_starts.push(task),
+                SessionRecord::TaskStart(task) => {
+                    let contents = developer_by_task
+                        .remove(task.task_id.as_str())
+                        .unwrap_or_default();
+                    if let Some(candidate) = prompt_prefix_candidate(task, system_prompt, &contents)
+                    {
+                        candidates.push(candidate);
+                    }
+                },
                 _ => {},
             }
         }
-        task_starts
-            .iter()
-            .rev()
-            .filter_map(|task| prompt_prefix_candidate(task, system_prompt, &developer_by_task))
-            .collect()
+        candidates.reverse();
+        candidates
     }
 
     /// Returns the names of skills activated during this session.
@@ -850,14 +857,10 @@ impl Session {
 fn prompt_prefix_candidate(
     task: &TaskStartData,
     system_prompt: &str,
-    developer_by_task: &HashMap<&str, Vec<&str>>,
+    developer_contents: &[&str],
 ) -> Option<StoredPromptPrefix> {
     let data = task.prompt_prefix.as_deref()?;
-    let empty: &[&str] = &[];
-    let contents = developer_by_task
-        .get(task.task_id.as_str())
-        .map_or(empty, Vec::as_slice);
-    let developer_messages = contents
+    let developer_messages = developer_contents
         .get(..data.stable_developer_count)?
         .iter()
         .map(|content| String::from(*content))
@@ -1034,6 +1037,10 @@ fn header_error(error: HeaderError, path: &Path) -> anyhow::Error {
             "Failed to parse session_meta record of session file: {}",
             path.display()
         )),
+        HeaderError::InvalidSnapshot(message) => anyhow::anyhow!(
+            "Invalid session_meta snapshot in session file {}: {message}",
+            path.display()
+        ),
     }
 }
 
@@ -1064,16 +1071,7 @@ fn read_session_records<R: std::io::BufRead>(
             Ok(parsed) => {
                 for mut record in parsed {
                     record.normalize_legacy_fields(session_timestamp);
-                    if let SessionRecord::Compaction(checkpoint) = &record {
-                        ensure_checkpoint_matches_session(checkpoint, &session_id).with_context(
-                            || {
-                                format!(
-                                    "Failed to validate compaction checkpoint in session file: {}",
-                                    path.display()
-                                )
-                            },
-                        )?;
-                    }
+                    validate_record_session_id(&record, &session_id, line.line_number, path)?;
                     records.push(record);
                 }
             },
@@ -1098,6 +1096,32 @@ fn read_session_records<R: std::io::BufRead>(
     }
 
     Ok(records)
+}
+
+fn validate_record_session_id(
+    record: &SessionRecord,
+    session_id: &str,
+    line_number: usize,
+    path: &Path,
+) -> anyhow::Result<()> {
+    let Some(found) = record.session_id() else {
+        return Ok(());
+    };
+    if found == session_id {
+        return Ok(());
+    }
+    if let SessionRecord::Compaction(checkpoint) = record {
+        ensure_checkpoint_matches_session(checkpoint, session_id).with_context(|| {
+            format!(
+                "Failed to validate compaction checkpoint in session file: {} (line {line_number})",
+                path.display()
+            )
+        })?;
+    }
+    anyhow::bail!(
+        "Invalid session record on line {line_number} of session file {}: session_id '{found}' does not match session {session_id}",
+        path.display()
+    )
 }
 
 /// Reject a checkpoint recorded for a different session.

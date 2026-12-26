@@ -507,7 +507,14 @@ fn scan_body(
         .next_record()
         .map_err(|error| anyhow::anyhow!("failed to read session file: {error}"))?
     {
-        if let Some(warning) = scan_line(path, &line, &mut sequence, &mut totals, &mut decoder)? {
+        if let Some(warning) = scan_line(
+            path,
+            &line,
+            &mut sequence,
+            &mut totals,
+            &mut decoder,
+            &header.session_id,
+        )? {
             partial_tail = Some(warning);
             break;
         }
@@ -525,6 +532,7 @@ fn scan_line(
     sequence: &mut SessionSequence,
     totals: &mut BodyTotals,
     decoder: &mut SessionRecordDecoder,
+    session_id: &str,
 ) -> anyhow::Result<Option<String>> {
     let Some(text) = line.text.as_deref() else {
         return Ok(Some(format!(
@@ -549,6 +557,15 @@ fn scan_line(
         },
     };
     for record in parsed {
+        if let Some(found) = record.session_id()
+            && found != session_id
+        {
+            return Err(anyhow::anyhow!(
+                "invalid session record on line {}: session_id '{}' does not match session {session_id}",
+                line.line_number,
+                found
+            ));
+        }
         sequence.observe(record.sequence_event()).map_err(|error| {
             anyhow::anyhow!(
                 "invalid session record sequence on line {}: {error}",
