@@ -16,6 +16,7 @@
 //! latest checkpoint into the provider request. Live runs and session restore
 //! both call it, so resume and fork cannot drift from a live request.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -26,6 +27,7 @@ use sha2::{Digest, Sha256};
 use crate::types::conversation::{ConversationItem, Role};
 use crate::types::session::{
     FunctionCallData, FunctionCallOutputData, MessageData, ReasoningData, ReplaySafety,
+    SessionRecord,
 };
 
 /// The only checkpoint record version this build writes and reads.
@@ -468,11 +470,88 @@ impl SummaryFailureClass {
     }
 }
 
+const fn trigger_name(trigger: CompactionTrigger) -> &'static str {
+    match trigger {
+        CompactionTrigger::Manual => "manual",
+        CompactionTrigger::Threshold => "threshold",
+        CompactionTrigger::Overflow => "overflow",
+    }
+}
+
+fn validate_compaction_metadata(
+    record: &str,
+    checkpoint_id: &str,
+    trigger: CompactionTrigger,
+    cause: Option<CompactionCause>,
+    strategy: Option<EffectiveCompactionStrategy>,
+    strategy_fallback: bool,
+) -> anyhow::Result<()> {
+    if trigger == CompactionTrigger::Manual {
+        anyhow::ensure!(
+            cause.is_none(),
+            "{record} '{checkpoint_id}' field cause: manual record must omit cause"
+        );
+        anyhow::ensure!(
+            strategy.is_none(),
+            "{record} '{checkpoint_id}' field strategy: manual record must omit strategy"
+        );
+        anyhow::ensure!(
+            !strategy_fallback,
+            "{record} '{checkpoint_id}' field strategy_fallback: manual record must not set strategy_fallback"
+        );
+    }
+    if let Some(cause) = cause {
+        anyhow::ensure!(
+            cause.trigger() == trigger,
+            "{record} '{checkpoint_id}' field cause: cause '{}' requires trigger '{}', not '{}'",
+            cause.as_str(),
+            trigger_name(cause.trigger()),
+            trigger_name(trigger)
+        );
+    }
+    if strategy_fallback {
+        anyhow::ensure!(
+            strategy == Some(EffectiveCompactionStrategy::Transcript),
+            "{record} '{checkpoint_id}' field strategy_fallback: strategy_fallback requires strategy 'transcript', not '{}'",
+            strategy.map_or("none", EffectiveCompactionStrategy::as_str)
+        );
+    }
+    Ok(())
+}
+
+fn validate_reduction_arithmetic(
+    record: &str,
+    checkpoint_id: &str,
+    before_tokens: Option<u64>,
+    after_tokens: Option<u64>,
+    reduction_tokens: Option<u64>,
+) -> anyhow::Result<()> {
+    let Some(reduction) = reduction_tokens else {
+        return Ok(());
+    };
+    let Some(after) = after_tokens else {
+        anyhow::bail!(
+            "{record} '{checkpoint_id}' field estimated_reduction_tokens: reduction requires estimated_after_tokens"
+        );
+    };
+    let Some(before) = before_tokens else {
+        anyhow::bail!(
+            "{record} '{checkpoint_id}' field estimated_reduction_tokens: reduction requires estimated_before_tokens"
+        );
+    };
+    let expected = before.saturating_sub(after);
+    anyhow::ensure!(
+        reduction == expected,
+        "{record} '{checkpoint_id}' field estimated_reduction_tokens: {reduction} does not equal estimated_before_tokens minus estimated_after_tokens ({expected})"
+    );
+    Ok(())
+}
+
 /// One attempted compaction before provider work starts.
 ///
 /// Start metadata is emitted only for a prepared candidate. A no-op or no-fit
 /// emits only [`CompactionEndData`].
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Debug, Clone)]
 pub struct CompactionStartData {
     pub session_id: String,
     pub task_id: String,
@@ -500,6 +579,93 @@ pub struct CompactionStartData {
     pub summary_instruction_provenance: Option<Box<SummaryInstructionProvenance>>,
 }
 
+#[derive(Deserialize)]
+struct CompactionStartDataWire {
+    session_id: String,
+    task_id: String,
+    checkpoint_id: String,
+    timestamp: Timestamp,
+    trigger: CompactionTrigger,
+    estimated_before_tokens: u64,
+    #[serde(default)]
+    estimated_after_tokens: Option<u64>,
+    #[serde(default)]
+    estimated_reduction_tokens: Option<u64>,
+    #[serde(default)]
+    context_window: Option<u32>,
+    #[serde(default)]
+    cause: Option<CompactionCause>,
+    #[serde(default)]
+    strategy: Option<EffectiveCompactionStrategy>,
+    #[serde(default)]
+    strategy_fallback: bool,
+    #[serde(default)]
+    summary_target_tokens: Option<u64>,
+    summary_instruction_version: u32,
+    #[serde(default)]
+    summary_instruction_provenance: Option<Box<SummaryInstructionProvenance>>,
+}
+
+impl From<CompactionStartDataWire> for CompactionStartData {
+    fn from(wire: CompactionStartDataWire) -> Self {
+        Self {
+            session_id: wire.session_id,
+            task_id: wire.task_id,
+            checkpoint_id: wire.checkpoint_id,
+            timestamp: wire.timestamp,
+            trigger: wire.trigger,
+            estimated_before_tokens: wire.estimated_before_tokens,
+            estimated_after_tokens: wire.estimated_after_tokens,
+            estimated_reduction_tokens: wire.estimated_reduction_tokens,
+            context_window: wire.context_window,
+            cause: wire.cause,
+            strategy: wire.strategy,
+            strategy_fallback: wire.strategy_fallback,
+            summary_target_tokens: wire.summary_target_tokens,
+            summary_instruction_version: wire.summary_instruction_version,
+            summary_instruction_provenance: wire.summary_instruction_provenance,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CompactionStartData {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let data = Self::from(CompactionStartDataWire::deserialize(deserializer)?);
+        data.validate().map_err(serde::de::Error::custom)?;
+        Ok(data)
+    }
+}
+
+impl CompactionStartData {
+    /// Validate field invariants recorded on one compaction start.
+    ///
+    /// # Errors
+    ///
+    /// Rejects trigger/cause inconsistency, manual lifecycle metadata, an
+    /// unpaired fallback flag, and reduction estimates inconsistent with the
+    /// before and after estimates.
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        validate_compaction_metadata(
+            "compaction_start",
+            &self.checkpoint_id,
+            self.trigger,
+            self.cause,
+            self.strategy,
+            self.strategy_fallback,
+        )?;
+        validate_reduction_arithmetic(
+            "compaction_start",
+            &self.checkpoint_id,
+            Some(self.estimated_before_tokens),
+            self.estimated_after_tokens,
+            self.estimated_reduction_tokens,
+        )
+    }
+}
+
 /// Terminal metadata for one attempted compaction.
 ///
 /// A committed checkpoint emits this after its checkpoint record. A skipped or
@@ -507,7 +673,7 @@ pub struct CompactionStartData {
 /// never projected into model context. `failure_class` classifies a summary
 /// generation failure; it is absent for skips, commits, and candidate
 /// validation failures.
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Debug, Clone)]
 pub struct CompactionEndData {
     pub session_id: String,
     pub task_id: String,
@@ -543,6 +709,154 @@ pub struct CompactionEndData {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_class: Option<SummaryFailureClass>,
+}
+
+#[derive(Deserialize)]
+struct CompactionEndDataWire {
+    session_id: String,
+    task_id: String,
+    checkpoint_id: String,
+    timestamp: Timestamp,
+    trigger: CompactionTrigger,
+    status: CompactionStatus,
+    #[serde(default)]
+    estimated_before_tokens: Option<u64>,
+    #[serde(default)]
+    estimated_after_tokens: Option<u64>,
+    #[serde(default)]
+    estimated_reduction_tokens: Option<u64>,
+    #[serde(default)]
+    basis: Option<EstimateBasis>,
+    #[serde(default)]
+    retired_count: Option<usize>,
+    #[serde(default)]
+    retained_count: Option<usize>,
+    #[serde(default)]
+    cause: Option<CompactionCause>,
+    #[serde(default)]
+    strategy: Option<EffectiveCompactionStrategy>,
+    #[serde(default)]
+    strategy_fallback: bool,
+    #[serde(default)]
+    summary_target_tokens: Option<u64>,
+    #[serde(default)]
+    estimated_summary_tokens: Option<u64>,
+    #[serde(default)]
+    elapsed_ms: Option<u64>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    failure_class: Option<SummaryFailureClass>,
+}
+
+impl From<CompactionEndDataWire> for CompactionEndData {
+    fn from(wire: CompactionEndDataWire) -> Self {
+        Self {
+            session_id: wire.session_id,
+            task_id: wire.task_id,
+            checkpoint_id: wire.checkpoint_id,
+            timestamp: wire.timestamp,
+            trigger: wire.trigger,
+            status: wire.status,
+            estimated_before_tokens: wire.estimated_before_tokens,
+            estimated_after_tokens: wire.estimated_after_tokens,
+            estimated_reduction_tokens: wire.estimated_reduction_tokens,
+            basis: wire.basis,
+            retired_count: wire.retired_count,
+            retained_count: wire.retained_count,
+            cause: wire.cause,
+            strategy: wire.strategy,
+            strategy_fallback: wire.strategy_fallback,
+            summary_target_tokens: wire.summary_target_tokens,
+            estimated_summary_tokens: wire.estimated_summary_tokens,
+            elapsed_ms: wire.elapsed_ms,
+            reason: wire.reason,
+            failure_class: wire.failure_class,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CompactionEndData {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let data = Self::from(CompactionEndDataWire::deserialize(deserializer)?);
+        data.validate().map_err(serde::de::Error::custom)?;
+        Ok(data)
+    }
+}
+
+impl CompactionEndData {
+    /// Validate field invariants recorded on one compaction terminal record.
+    ///
+    /// # Errors
+    ///
+    /// Rejects trigger/cause inconsistency, manual lifecycle metadata, an
+    /// unpaired fallback flag, reduction estimates inconsistent with the
+    /// before and after estimates, skipped attempts carrying after or
+    /// reduction estimates, failure class outside a failed status, and a
+    /// reason above the recorded byte ceiling.
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        validate_compaction_metadata(
+            "compaction_end",
+            &self.checkpoint_id,
+            self.trigger,
+            self.cause,
+            self.strategy,
+            self.strategy_fallback,
+        )?;
+        self.validate_skipped_estimates()?;
+        validate_reduction_arithmetic(
+            "compaction_end",
+            &self.checkpoint_id,
+            self.estimated_before_tokens,
+            self.estimated_after_tokens,
+            self.estimated_reduction_tokens,
+        )?;
+        self.validate_outcome_metadata()
+    }
+
+    fn validate_skipped_estimates(&self) -> anyhow::Result<()> {
+        if !matches!(
+            self.status,
+            CompactionStatus::NoOp | CompactionStatus::NoFit
+        ) {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.estimated_after_tokens.is_none(),
+            "compaction_end '{}' field estimated_after_tokens: status '{}' must omit estimated_after_tokens",
+            self.checkpoint_id,
+            self.status.as_str()
+        );
+        anyhow::ensure!(
+            self.estimated_reduction_tokens.is_none(),
+            "compaction_end '{}' field estimated_reduction_tokens: status '{}' must omit estimated_reduction_tokens",
+            self.checkpoint_id,
+            self.status.as_str()
+        );
+        Ok(())
+    }
+
+    fn validate_outcome_metadata(&self) -> anyhow::Result<()> {
+        if self.status != CompactionStatus::Failed {
+            anyhow::ensure!(
+                self.failure_class.is_none(),
+                "compaction_end '{}' field failure_class: only a failed status may carry failure_class",
+                self.checkpoint_id
+            );
+        }
+        if let Some(reason) = &self.reason {
+            anyhow::ensure!(
+                reason.len() <= MAX_COMPACTION_REASON_BYTES,
+                "compaction_end '{}' field reason: {} bytes exceeds the {MAX_COMPACTION_REASON_BYTES}-byte limit",
+                self.checkpoint_id,
+                reason.len()
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Estimated input tokens before and after the checkpoint, with their basis.
@@ -1076,6 +1390,7 @@ impl CompactionData {
                 "Compaction checkpoint {field} is empty"
             );
         }
+        self.validate_lifecycle_fields()?;
         if let Some(provenance) = self.summary_instruction_provenance.as_deref() {
             provenance.validate()?;
         }
@@ -1084,6 +1399,28 @@ impl CompactionData {
             retained.validate_provenance()?;
         }
         validate_complete_pairing(&self.retained)
+    }
+
+    fn validate_lifecycle_fields(&self) -> anyhow::Result<()> {
+        validate_compaction_metadata(
+            "compaction checkpoint",
+            &self.checkpoint_id,
+            self.trigger,
+            self.cause,
+            self.strategy,
+            self.strategy_fallback,
+        )?;
+        anyhow::ensure!(
+            self.estimated_input.after_tokens <= self.estimated_input.before_tokens,
+            "compaction checkpoint '{}' field estimated_input.after_tokens: {} exceeds estimated_input.before_tokens {}",
+            self.checkpoint_id,
+            self.estimated_input.after_tokens,
+            self.estimated_input.before_tokens
+        );
+        if let Some(usage) = &self.summary_usage {
+            validate_summary_usage(&self.checkpoint_id, usage)?;
+        }
+        Ok(())
     }
 
     /// Validate the checkpoint and serialize its exact framed JSONL record.
@@ -1147,6 +1484,564 @@ impl CompactionData {
             ..self.clone()
         }
     }
+}
+
+fn validate_summary_usage(checkpoint_id: &str, usage: &SummaryUsage) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        usage.cached_tokens <= usage.input_tokens,
+        "compaction checkpoint '{checkpoint_id}' field summary_usage.cached_tokens: {} exceeds summary_usage.input_tokens {}",
+        usage.cached_tokens,
+        usage.input_tokens
+    );
+    anyhow::ensure!(
+        usage.reasoning_tokens <= usage.output_tokens,
+        "compaction checkpoint '{checkpoint_id}' field summary_usage.reasoning_tokens: {} exceeds summary_usage.output_tokens {}",
+        usage.reasoning_tokens,
+        usage.output_tokens
+    );
+    let expected_visible = usage.output_tokens.saturating_sub(usage.reasoning_tokens);
+    anyhow::ensure!(
+        usage.summary_visible_tokens == expected_visible,
+        "compaction checkpoint '{checkpoint_id}' field summary_usage.summary_visible_tokens: {} does not equal output_tokens minus reasoning_tokens ({expected_visible})",
+        usage.summary_visible_tokens
+    );
+    if usage.cached_tokens_reported == Some(false) {
+        anyhow::ensure!(
+            usage.cached_tokens == 0,
+            "compaction checkpoint '{checkpoint_id}' field summary_usage.cached_tokens: {} must be zero when summary_usage.cached_tokens_reported is false",
+            usage.cached_tokens
+        );
+    }
+    if usage.reasoning_tokens_reported == Some(false) {
+        anyhow::ensure!(
+            usage.reasoning_tokens == 0,
+            "compaction checkpoint '{checkpoint_id}' field summary_usage.reasoning_tokens: {} must be zero when summary_usage.reasoning_tokens_reported is false",
+            usage.reasoning_tokens
+        );
+    }
+    Ok(())
+}
+
+/// One compaction lifecycle record passed to the shared pairing validator.
+#[derive(Debug, Clone, Copy)]
+pub enum CompactionRecord<'a> {
+    Start(&'a CompactionStartData),
+    Checkpoint(&'a CompactionData),
+    End(&'a CompactionEndData),
+}
+
+impl<'a> CompactionRecord<'a> {
+    pub const fn from_session_record(record: &'a SessionRecord) -> Option<Self> {
+        match record {
+            SessionRecord::CompactionStart(data) => Some(Self::Start(data)),
+            SessionRecord::Compaction(data) => Some(Self::Checkpoint(data)),
+            SessionRecord::CompactionEnd(data) => Some(Self::End(data)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompactionStartFacts {
+    task_id: String,
+    trigger: CompactionTrigger,
+    cause: Option<CompactionCause>,
+    before_tokens: u64,
+    summary_target_tokens: Option<u64>,
+    summary_instruction_version: u32,
+    summary_instruction_provenance: Option<SummaryInstructionProvenance>,
+    strategy: Option<EffectiveCompactionStrategy>,
+    strategy_fallback: bool,
+}
+
+impl From<&CompactionStartData> for CompactionStartFacts {
+    fn from(data: &CompactionStartData) -> Self {
+        Self {
+            task_id: data.task_id.clone(),
+            trigger: data.trigger,
+            cause: data.cause,
+            before_tokens: data.estimated_before_tokens,
+            summary_target_tokens: data.summary_target_tokens,
+            summary_instruction_version: data.summary_instruction_version,
+            summary_instruction_provenance: data.summary_instruction_provenance.as_deref().cloned(),
+            strategy: data.strategy,
+            strategy_fallback: data.strategy_fallback,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompactionCheckpointFacts {
+    task_id: String,
+    trigger: CompactionTrigger,
+    cause: Option<CompactionCause>,
+    before_tokens: u64,
+    after_tokens: u64,
+    basis: EstimateBasis,
+    summary_target_tokens: Option<u64>,
+    summary_instruction_version: u32,
+    summary_instruction_provenance: Option<SummaryInstructionProvenance>,
+    strategy: Option<EffectiveCompactionStrategy>,
+    strategy_fallback: bool,
+    estimated_summary_tokens: Option<u64>,
+    retained_len: usize,
+}
+
+impl From<&CompactionData> for CompactionCheckpointFacts {
+    fn from(data: &CompactionData) -> Self {
+        Self {
+            task_id: data.task_id.clone(),
+            trigger: data.trigger,
+            cause: data.cause,
+            before_tokens: data.estimated_input.before_tokens,
+            after_tokens: data.estimated_input.after_tokens,
+            basis: data.estimated_input.basis,
+            summary_target_tokens: data.summary_target_tokens,
+            summary_instruction_version: data.summary_instruction_version,
+            summary_instruction_provenance: data.summary_instruction_provenance.as_deref().cloned(),
+            strategy: data.strategy,
+            strategy_fallback: data.strategy_fallback,
+            estimated_summary_tokens: data.estimated_summary_tokens,
+            retained_len: data.retained.len(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompactionEndFacts {
+    task_id: String,
+    trigger: CompactionTrigger,
+    cause: Option<CompactionCause>,
+    status: CompactionStatus,
+    before_tokens: Option<u64>,
+    after_tokens: Option<u64>,
+    reduction_tokens: Option<u64>,
+    basis: Option<EstimateBasis>,
+    retained_count: Option<usize>,
+    strategy: Option<EffectiveCompactionStrategy>,
+    strategy_fallback: bool,
+    summary_target_tokens: Option<u64>,
+    estimated_summary_tokens: Option<u64>,
+}
+
+impl From<&CompactionEndData> for CompactionEndFacts {
+    fn from(data: &CompactionEndData) -> Self {
+        Self {
+            task_id: data.task_id.clone(),
+            trigger: data.trigger,
+            cause: data.cause,
+            status: data.status,
+            before_tokens: data.estimated_before_tokens,
+            after_tokens: data.estimated_after_tokens,
+            reduction_tokens: data.estimated_reduction_tokens,
+            basis: data.basis,
+            retained_count: data.retained_count,
+            strategy: data.strategy,
+            strategy_fallback: data.strategy_fallback,
+            summary_target_tokens: data.summary_target_tokens,
+            estimated_summary_tokens: data.estimated_summary_tokens,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct CompactionOperation {
+    start: Option<CompactionStartFacts>,
+    checkpoint: Option<CompactionCheckpointFacts>,
+    end: Option<CompactionEndFacts>,
+}
+
+/// Cross-record validator pairing compaction start, checkpoint, and end fields
+/// by `checkpoint_id`.
+///
+/// Optional legacy fields are compared only when both paired records carry
+/// them, so absent additive metadata stays readable. A committed end requires
+/// a checkpoint, a non-committed end may not follow one, and only the
+/// documented runtime continuation-to-transcript fallback may change the
+/// strategy between a start and a checkpoint or end.
+#[derive(Debug, Clone, Default)]
+pub struct CompactionRecordTracker {
+    operations: BTreeMap<String, CompactionOperation>,
+}
+
+impl CompactionRecordTracker {
+    pub(crate) fn observe_record(&mut self, record: &SessionRecord) -> anyhow::Result<()> {
+        if let Some(compaction) = CompactionRecord::from_session_record(record) {
+            self.observe(compaction)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn observe(&mut self, record: CompactionRecord<'_>) -> anyhow::Result<()> {
+        match record {
+            CompactionRecord::Start(data) => self.observe_start(data),
+            CompactionRecord::Checkpoint(data) => self.observe_checkpoint(data),
+            CompactionRecord::End(data) => self.observe_end(data),
+        }
+    }
+
+    fn observe_start(&mut self, data: &CompactionStartData) -> anyhow::Result<()> {
+        let facts = CompactionStartFacts::from(data);
+        if let Some(operation) = self.operations.get(&data.checkpoint_id) {
+            if let Some(checkpoint) = &operation.checkpoint {
+                compare_start_checkpoint(&data.checkpoint_id, &facts, checkpoint)?;
+            }
+            if let Some(end) = &operation.end {
+                compare_start_end(&data.checkpoint_id, &facts, end)?;
+            }
+        }
+        self.operations
+            .entry(data.checkpoint_id.clone())
+            .or_default()
+            .start = Some(facts);
+        Ok(())
+    }
+
+    fn observe_checkpoint(&mut self, data: &CompactionData) -> anyhow::Result<()> {
+        let facts = CompactionCheckpointFacts::from(data);
+        if let Some(operation) = self.operations.get(&data.checkpoint_id) {
+            if let Some(start) = &operation.start {
+                compare_start_checkpoint(&data.checkpoint_id, start, &facts)?;
+            }
+            if let Some(end) = &operation.end {
+                compare_checkpoint_end(&data.checkpoint_id, &facts, end)?;
+            }
+        }
+        self.operations
+            .entry(data.checkpoint_id.clone())
+            .or_default()
+            .checkpoint = Some(facts);
+        Ok(())
+    }
+
+    fn observe_end(&mut self, data: &CompactionEndData) -> anyhow::Result<()> {
+        let facts = CompactionEndFacts::from(data);
+        let mut checkpoint_present = false;
+        if let Some(operation) = self.operations.get(&data.checkpoint_id) {
+            if let Some(start) = &operation.start {
+                compare_start_end(&data.checkpoint_id, start, &facts)?;
+            }
+            if let Some(checkpoint) = &operation.checkpoint {
+                compare_checkpoint_end(&data.checkpoint_id, checkpoint, &facts)?;
+                checkpoint_present = true;
+            }
+        }
+        if facts.status == CompactionStatus::Committed && !checkpoint_present {
+            anyhow::bail!(
+                "compaction '{}' field status: committed end has no matching checkpoint",
+                data.checkpoint_id
+            );
+        }
+        self.operations
+            .entry(data.checkpoint_id.clone())
+            .or_default()
+            .end = Some(facts);
+        Ok(())
+    }
+}
+
+fn compare_text_field(
+    checkpoint_id: &str,
+    field: &str,
+    left: &str,
+    right: &str,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        left == right,
+        "compaction '{checkpoint_id}' field {field}: '{left}' does not match '{right}'"
+    );
+    Ok(())
+}
+
+fn compare_u64_field(
+    checkpoint_id: &str,
+    field: &str,
+    left: u64,
+    right: u64,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        left == right,
+        "compaction '{checkpoint_id}' field {field}: {left} does not match {right}"
+    );
+    Ok(())
+}
+
+fn compare_u32_field(
+    checkpoint_id: &str,
+    field: &str,
+    left: u32,
+    right: u32,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        left == right,
+        "compaction '{checkpoint_id}' field {field}: {left} does not match {right}"
+    );
+    Ok(())
+}
+
+fn compare_trigger(
+    checkpoint_id: &str,
+    left: CompactionTrigger,
+    right: CompactionTrigger,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        left == right,
+        "compaction '{checkpoint_id}' field trigger: '{}' does not match '{}'",
+        trigger_name(left),
+        trigger_name(right)
+    );
+    Ok(())
+}
+
+fn compare_optional_cause(
+    checkpoint_id: &str,
+    left: Option<CompactionCause>,
+    right: Option<CompactionCause>,
+) -> anyhow::Result<()> {
+    if let (Some(left), Some(right)) = (left, right) {
+        anyhow::ensure!(
+            left == right,
+            "compaction '{checkpoint_id}' field cause: '{}' does not match '{}'",
+            left.as_str(),
+            right.as_str()
+        );
+    }
+    Ok(())
+}
+
+fn compare_optional_u64(
+    checkpoint_id: &str,
+    field: &str,
+    left: Option<u64>,
+    right: Option<u64>,
+) -> anyhow::Result<()> {
+    if let (Some(left), Some(right)) = (left, right) {
+        anyhow::ensure!(
+            left == right,
+            "compaction '{checkpoint_id}' field {field}: {left} does not match {right}"
+        );
+    }
+    Ok(())
+}
+
+fn compare_optional_provenance(
+    checkpoint_id: &str,
+    left: Option<&SummaryInstructionProvenance>,
+    right: Option<&SummaryInstructionProvenance>,
+) -> anyhow::Result<()> {
+    if let (Some(left), Some(right)) = (left, right) {
+        anyhow::ensure!(
+            left == right,
+            "compaction '{checkpoint_id}' field summary_instruction_provenance: {left:?} does not match {right:?}"
+        );
+    }
+    Ok(())
+}
+
+fn validate_start_to_final_strategy(
+    checkpoint_id: &str,
+    final_label: &str,
+    start: Option<EffectiveCompactionStrategy>,
+    start_fallback: bool,
+    final_strategy: Option<EffectiveCompactionStrategy>,
+    final_fallback: bool,
+) -> anyhow::Result<()> {
+    let unchanged = start == final_strategy && start_fallback == final_fallback;
+    let runtime_fallback = start == Some(EffectiveCompactionStrategy::Continuation)
+        && !start_fallback
+        && final_strategy == Some(EffectiveCompactionStrategy::Transcript)
+        && final_fallback;
+    anyhow::ensure!(
+        unchanged || runtime_fallback,
+        "compaction '{checkpoint_id}' field strategy: {final_label} strategy '{}' (strategy_fallback {final_fallback}) is not allowed from start strategy '{}' (strategy_fallback {start_fallback})",
+        final_strategy.map_or("none", EffectiveCompactionStrategy::as_str),
+        start.map_or("none", EffectiveCompactionStrategy::as_str)
+    );
+    Ok(())
+}
+
+fn compare_start_checkpoint(
+    checkpoint_id: &str,
+    start: &CompactionStartFacts,
+    checkpoint: &CompactionCheckpointFacts,
+) -> anyhow::Result<()> {
+    compare_text_field(
+        checkpoint_id,
+        "task_id",
+        &checkpoint.task_id,
+        &start.task_id,
+    )?;
+    compare_trigger(checkpoint_id, checkpoint.trigger, start.trigger)?;
+    compare_optional_cause(checkpoint_id, checkpoint.cause, start.cause)?;
+    compare_u64_field(
+        checkpoint_id,
+        "estimated_before_tokens",
+        checkpoint.before_tokens,
+        start.before_tokens,
+    )?;
+    compare_optional_u64(
+        checkpoint_id,
+        "summary_target_tokens",
+        checkpoint.summary_target_tokens,
+        start.summary_target_tokens,
+    )?;
+    compare_u32_field(
+        checkpoint_id,
+        "summary_instruction_version",
+        checkpoint.summary_instruction_version,
+        start.summary_instruction_version,
+    )?;
+    compare_optional_provenance(
+        checkpoint_id,
+        checkpoint.summary_instruction_provenance.as_ref(),
+        start.summary_instruction_provenance.as_ref(),
+    )?;
+    validate_start_to_final_strategy(
+        checkpoint_id,
+        "checkpoint",
+        start.strategy,
+        start.strategy_fallback,
+        checkpoint.strategy,
+        checkpoint.strategy_fallback,
+    )
+}
+
+fn compare_start_end(
+    checkpoint_id: &str,
+    start: &CompactionStartFacts,
+    end: &CompactionEndFacts,
+) -> anyhow::Result<()> {
+    compare_text_field(checkpoint_id, "task_id", &end.task_id, &start.task_id)?;
+    compare_trigger(checkpoint_id, end.trigger, start.trigger)?;
+    compare_optional_cause(checkpoint_id, end.cause, start.cause)?;
+    compare_optional_u64(
+        checkpoint_id,
+        "estimated_before_tokens",
+        end.before_tokens,
+        Some(start.before_tokens),
+    )?;
+    compare_optional_u64(
+        checkpoint_id,
+        "summary_target_tokens",
+        end.summary_target_tokens,
+        start.summary_target_tokens,
+    )?;
+    validate_start_to_final_strategy(
+        checkpoint_id,
+        "end",
+        start.strategy,
+        start.strategy_fallback,
+        end.strategy,
+        end.strategy_fallback,
+    )
+}
+
+fn compare_checkpoint_end(
+    checkpoint_id: &str,
+    checkpoint: &CompactionCheckpointFacts,
+    end: &CompactionEndFacts,
+) -> anyhow::Result<()> {
+    if end.status != CompactionStatus::Committed {
+        anyhow::bail!(
+            "compaction '{checkpoint_id}' field status: non-committed end status '{}' contradicts its checkpoint",
+            end.status.as_str()
+        );
+    }
+    compare_text_field(checkpoint_id, "task_id", &end.task_id, &checkpoint.task_id)?;
+    compare_trigger(checkpoint_id, end.trigger, checkpoint.trigger)?;
+    compare_optional_cause(checkpoint_id, end.cause, checkpoint.cause)?;
+    compare_optional_u64(
+        checkpoint_id,
+        "estimated_before_tokens",
+        end.before_tokens,
+        Some(checkpoint.before_tokens),
+    )?;
+    compare_optional_u64(
+        checkpoint_id,
+        "summary_target_tokens",
+        end.summary_target_tokens,
+        checkpoint.summary_target_tokens,
+    )?;
+    compare_checkpoint_end_strategy(checkpoint_id, checkpoint, end)?;
+    compare_checkpoint_end_outcome(checkpoint_id, checkpoint, end)?;
+    compare_checkpoint_end_summary(checkpoint_id, checkpoint, end)
+}
+
+fn compare_checkpoint_end_strategy(
+    checkpoint_id: &str,
+    checkpoint: &CompactionCheckpointFacts,
+    end: &CompactionEndFacts,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        checkpoint.strategy == end.strategy,
+        "compaction '{checkpoint_id}' field strategy: end strategy '{}' does not match checkpoint strategy '{}'",
+        end.strategy
+            .map_or("none", EffectiveCompactionStrategy::as_str),
+        checkpoint
+            .strategy
+            .map_or("none", EffectiveCompactionStrategy::as_str)
+    );
+    anyhow::ensure!(
+        checkpoint.strategy_fallback == end.strategy_fallback,
+        "compaction '{checkpoint_id}' field strategy_fallback: end value {} does not match checkpoint {}",
+        end.strategy_fallback,
+        checkpoint.strategy_fallback
+    );
+    Ok(())
+}
+
+fn compare_checkpoint_end_outcome(
+    checkpoint_id: &str,
+    checkpoint: &CompactionCheckpointFacts,
+    end: &CompactionEndFacts,
+) -> anyhow::Result<()> {
+    if let Some(after) = end.after_tokens {
+        anyhow::ensure!(
+            after == checkpoint.after_tokens,
+            "compaction '{checkpoint_id}' field estimated_after_tokens: end value {after} does not match checkpoint {}",
+            checkpoint.after_tokens
+        );
+    }
+    if let Some(reduction) = end.reduction_tokens {
+        let expected = checkpoint
+            .before_tokens
+            .saturating_sub(checkpoint.after_tokens);
+        anyhow::ensure!(
+            reduction == expected,
+            "compaction '{checkpoint_id}' field estimated_reduction_tokens: end value {reduction} does not match checkpoint {expected}"
+        );
+    }
+    if let Some(basis) = end.basis {
+        anyhow::ensure!(
+            basis == checkpoint.basis,
+            "compaction '{checkpoint_id}' field basis: end value '{}' does not match checkpoint '{}'",
+            basis.as_str(),
+            checkpoint.basis.as_str()
+        );
+    }
+    Ok(())
+}
+
+fn compare_checkpoint_end_summary(
+    checkpoint_id: &str,
+    checkpoint: &CompactionCheckpointFacts,
+    end: &CompactionEndFacts,
+) -> anyhow::Result<()> {
+    if let Some(estimated) = end.estimated_summary_tokens {
+        anyhow::ensure!(
+            checkpoint.estimated_summary_tokens == Some(estimated),
+            "compaction '{checkpoint_id}' field estimated_summary_tokens: end value {estimated} does not match checkpoint {:?}",
+            checkpoint.estimated_summary_tokens
+        );
+    }
+    if let Some(retained) = end.retained_count {
+        anyhow::ensure!(
+            retained == checkpoint.retained_len,
+            "compaction '{checkpoint_id}' field retained_count: end value {retained} does not match checkpoint retained length {}",
+            checkpoint.retained_len
+        );
+    }
+    Ok(())
 }
 
 /// Retained messages must keep a role the projector can safely resend.

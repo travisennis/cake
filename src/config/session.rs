@@ -24,8 +24,8 @@ use fs4::{FileExt, TryLockError};
 
 use crate::types::ProviderIdentity;
 use crate::types::compaction::{
-    CompactionCause, CompactionEndData, CompactionRecoveryEvidence, CompactionStatus,
-    CompactionTrigger, SummaryFailureClass,
+    CompactionCause, CompactionEndData, CompactionRecord, CompactionRecordTracker,
+    CompactionRecoveryEvidence, CompactionStatus, CompactionTrigger, SummaryFailureClass,
 };
 use crate::types::session::{SessionRecordEvent, SessionSequence};
 use crate::types::{
@@ -68,6 +68,7 @@ enum SessionAppend {
     Healthy {
         buffer: BufWriter<File>,
         sequence: SessionSequence,
+        compaction: CompactionRecordTracker,
     },
     Failed {
         cause: String,
@@ -88,6 +89,7 @@ impl SessionAppend {
         Self::Healthy {
             buffer: BufWriter::new(file),
             sequence: SessionSequence::new(),
+            compaction: CompactionRecordTracker::default(),
         }
     }
 
@@ -152,10 +154,14 @@ impl SessionWriter {
     pub fn append_record(&self, record: &SessionRecord) -> anyhow::Result<()> {
         match record {
             SessionRecord::Compaction(checkpoint) => self.commit_checkpoint(checkpoint),
-            record => self.write_sequenced(record.sequence_event(), |buffer| {
-                let externalized = self.blobs.externalize_record(record)?;
-                Session::append_record(buffer, &externalized)
-            }),
+            record => {
+                record.validate_compaction_fields()?;
+                let tracked = CompactionRecord::from_session_record(record);
+                self.write_sequenced(tracked, record.sequence_event(), |buffer| {
+                    let externalized = self.blobs.externalize_record(record)?;
+                    Session::append_record(buffer, &externalized)
+                })
+            },
         }
     }
 
@@ -172,6 +178,7 @@ impl SessionWriter {
     pub fn commit_checkpoint(&self, checkpoint: &CompactionData) -> anyhow::Result<()> {
         checkpoint.validate_structure()?;
         self.write_sequenced(
+            Some(CompactionRecord::Checkpoint(checkpoint)),
             SessionRecordEvent::CompactionCheckpoint {
                 task_id: &checkpoint.task_id,
                 checkpoint_id: &checkpoint.checkpoint_id,
@@ -200,6 +207,7 @@ impl SessionWriter {
     /// bytes or sequence state were committed.
     fn write_sequenced(
         &self,
+        tracked: Option<CompactionRecord<'_>>,
         event: SessionRecordEvent<'_>,
         append: impl FnOnce(&mut BufWriter<File>) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
@@ -207,13 +215,34 @@ impl SessionWriter {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut next_tracker = None;
         let validation = match &mut *state {
-            SessionAppend::Healthy { sequence, .. } => Some(sequence.observe(event)),
+            SessionAppend::Healthy {
+                sequence,
+                compaction,
+                ..
+            } => {
+                if let Some(record) = tracked {
+                    let mut candidate = compaction.clone();
+                    if let Err(error) = candidate.observe(record) {
+                        return Err(error.context(
+                            "Rejected session record that violates compaction record pairing",
+                        ));
+                    }
+                    next_tracker = Some(candidate);
+                }
+                Some(sequence.observe(event))
+            },
             SessionAppend::Failed { .. } => None,
         };
         if let Some(Err(error)) = validation {
             return Err(anyhow::Error::new(error)
                 .context("Rejected session record that violates the session record grammar"));
+        }
+        if let Some(candidate) = next_tracker
+            && let SessionAppend::Healthy { compaction, .. } = &mut *state
+        {
+            *compaction = candidate;
         }
         let result = {
             let buffer = state.buffer()?;
@@ -825,6 +854,7 @@ impl Session {
     /// Accepts any `Write` implementor so callers can pass a `File` directly
     /// (e.g., during session creation) or a `BufWriter<File>` (shared writer).
     pub fn append_record(file: &mut impl Write, record: &SessionRecord) -> anyhow::Result<()> {
+        record.validate_compaction_fields()?;
         append_json_record(file, record).map_err(|error| match error {
             JsonlWriteError::Serialize(source) => {
                 anyhow::Error::new(source).context("Failed to serialize session record")
@@ -1047,6 +1077,7 @@ fn read_session_records<R: std::io::BufRead>(
 ) -> anyhow::Result<Vec<SessionRecord>> {
     let mut records = vec![meta];
     let session_id = session_id.to_string();
+    let mut compaction = CompactionRecordTracker::default();
 
     while let Some(line) = framer
         .next_record()
@@ -1074,6 +1105,13 @@ fn read_session_records<R: std::io::BufRead>(
                             },
                         )?;
                     }
+                    compaction.observe_record(&record).with_context(|| {
+                        format!(
+                            "Failed to validate compaction record on line {} of session file: {}",
+                            line.line_number,
+                            path.display()
+                        )
+                    })?;
                     records.push(record);
                 }
             },

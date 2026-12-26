@@ -36,7 +36,8 @@ use crate::config::session::CURRENT_FORMAT_VERSION;
 use crate::config::session_jsonl::{FramedSessionLine, SessionFormat, SessionFramer};
 use crate::config::{DataDir, SessionLiveness, probe_session_liveness};
 use crate::types::Timestamp;
-use crate::types::session::{SessionRecordEvent, SessionSequence};
+use crate::types::compaction::{CompactionRecord, CompactionRecordTracker};
+use crate::types::session::{SessionRecord, SessionRecordEvent, SessionSequence};
 
 /// Maximum number of slow operations retained in the report. The count of
 /// everything over the threshold is still reported.
@@ -1058,6 +1059,7 @@ impl TranscriptScan {
     fn scan_records(&mut self, file: fs::File, uuid: Uuid) {
         let mut framer = SessionFramer::new(BufReader::new(file));
         let mut sequence = SessionSequence::new();
+        let mut compaction = CompactionRecordTracker::default();
         loop {
             let line = match framer.next_record() {
                 Ok(Some(line)) => line,
@@ -1067,7 +1069,7 @@ impl TranscriptScan {
                     return;
                 },
             };
-            match self.scan_line(&line, uuid, &mut sequence) {
+            match self.scan_line(&line, uuid, &mut sequence, &mut compaction) {
                 Ok(true) => {},
                 Ok(false) => break,
                 Err(error) => {
@@ -1083,6 +1085,7 @@ impl TranscriptScan {
         line: &FramedSessionLine,
         uuid: Uuid,
         sequence: &mut SessionSequence,
+        compaction: &mut CompactionRecordTracker,
     ) -> Result<bool, String> {
         if line.partial_tail {
             self.partial_tail = true;
@@ -1103,22 +1106,72 @@ impl TranscriptScan {
             return Err(format!("record on line {} has no type", line.line_number));
         };
         if self.record_count == 0 {
-            if SessionFormat::for_header_type(record_type).is_none() {
-                return Err("first record is not a supported session header".to_string());
-            }
-            self.read_meta(&value, uuid, record_type);
-            if self.state != "ok" {
-                return Ok(false);
-            }
-            sequence
-                .observe(SessionRecordEvent::SessionMeta)
-                .map_err(|error| error.to_string())?;
-            self.record_count += 1;
-            increment(&mut self.record_types, record_type);
-            return Ok(true);
+            return self.scan_header_line(&value, record_type, uuid, sequence);
+        }
+        if !self.check_compaction_record(text, record_type, compaction, line)? {
+            return Ok(false);
         }
         self.consume_transcript_record(&value, record_type, sequence)
             .map_err(|error| format!("invalid record on line {}: {error}", line.line_number))?;
+        Ok(true)
+    }
+
+    fn scan_header_line(
+        &mut self,
+        value: &Value,
+        record_type: &str,
+        uuid: Uuid,
+        sequence: &mut SessionSequence,
+    ) -> Result<bool, String> {
+        if SessionFormat::for_header_type(record_type).is_none() {
+            return Err("first record is not a supported session header".to_string());
+        }
+        self.read_meta(value, uuid, record_type);
+        if self.state != "ok" {
+            return Ok(false);
+        }
+        sequence
+            .observe(SessionRecordEvent::SessionMeta)
+            .map_err(|error| error.to_string())?;
+        self.record_count += 1;
+        increment(&mut self.record_types, record_type);
+        Ok(true)
+    }
+
+    fn check_compaction_record(
+        &mut self,
+        text: &str,
+        record_type: &str,
+        compaction: &mut CompactionRecordTracker,
+        line: &FramedSessionLine,
+    ) -> Result<bool, String> {
+        if !matches!(
+            record_type,
+            "compaction_start" | "compaction" | "compaction_end"
+        ) {
+            return Ok(true);
+        }
+        let record: SessionRecord = match serde_json::from_str(text) {
+            Ok(record) => record,
+            Err(_) if line.partial_tail => {
+                self.ignored_partial_tail = true;
+                return Ok(false);
+            },
+            Err(error) => {
+                return Err(format!(
+                    "invalid compaction record on line {}: {error}",
+                    line.line_number
+                ));
+            },
+        };
+        if let Some(compaction_record) = CompactionRecord::from_session_record(&record) {
+            compaction.observe(compaction_record).map_err(|error| {
+                format!(
+                    "invalid compaction record on line {}: {error:#}",
+                    line.line_number
+                )
+            })?;
+        }
         Ok(true)
     }
 
