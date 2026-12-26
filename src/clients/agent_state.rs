@@ -14,7 +14,6 @@ use crate::types::compaction::{
     HistoricalSummaryLookup, MessageOrigin, PinReason, RetainedConversationRecord, RetainedRecord,
     SkillRead, historical_summary_record,
 };
-use crate::types::session::{FunctionCallData, FunctionCallOutputData, MessageData, ReasoningData};
 use crate::types::{
     CompactionData, ContextProvenance, ContextSeed, ConversationItem, ImagePart, ReplaySafety,
     Role, Usage, project_context,
@@ -1241,69 +1240,8 @@ fn retained_record_from_source(
     item: &ConversationItem,
     provenance: &RecordProvenance,
 ) -> RetainedRecord {
-    let record = match item {
-        ConversationItem::Message {
-            role,
-            content,
-            id,
-            status,
-            timestamp,
-            images,
-        } => RetainedConversationRecord::Message(MessageData {
-            role: *role,
-            content: content.clone(),
-            id: id.clone(),
-            status: status.clone(),
-            timestamp: *timestamp,
-            images: images.clone(),
-            undelivered: false,
-        }),
-        ConversationItem::Reasoning {
-            id,
-            summary,
-            encrypted_content,
-            content,
-            timestamp,
-        } => RetainedConversationRecord::Reasoning(ReasoningData {
-            id: id.clone(),
-            summary: summary.clone(),
-            encrypted_content: encrypted_content.clone(),
-            content: content.clone(),
-            timestamp: *timestamp,
-        }),
-        ConversationItem::FunctionCall {
-            id,
-            call_id,
-            name,
-            arguments,
-            timestamp,
-        } => RetainedConversationRecord::FunctionCall(FunctionCallData {
-            id: id.clone(),
-            call_id: call_id.clone(),
-            name: name.clone(),
-            arguments: arguments.clone(),
-            arguments_parse_error: serde_json::from_str::<serde_json::Value>(arguments)
-                .err()
-                .map(|error| error.to_string()),
-            replay: provenance.replay,
-            timestamp: *timestamp,
-        }),
-        ConversationItem::FunctionCallOutput {
-            call_id,
-            output,
-            timestamp,
-            images,
-        } => RetainedConversationRecord::FunctionCallOutput(FunctionCallOutputData {
-            call_id: call_id.clone(),
-            output: output.to_string(),
-            content_id: None,
-            replay: provenance.replay,
-            timestamp: *timestamp,
-            images: images.clone(),
-        }),
-    };
     RetainedRecord {
-        record,
+        record: RetainedConversationRecord::from_conversation_item(item, provenance.replay),
         pin: None,
         unconsumed_images: false,
         source_task: provenance.source_task.clone(),
