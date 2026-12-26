@@ -455,7 +455,7 @@ pub struct TaskStartData {
 }
 
 /// Shared data for `Message` records in both `StreamRecord` and `SessionRecord`.
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Debug, Clone)]
 pub struct MessageData {
     pub role: Role,
     pub content: String,
@@ -473,10 +473,54 @@ pub struct MessageData {
     /// request because its attachments could not be delivered.
     ///
     /// Audit-only: replay keeps the record, but resume, checkpoint preparation,
-    /// and provider projection skip it. Absent on every message that entered
-    /// conversation history.
+    /// and provider projection skip it. Decoding rejects `true` on any role
+    /// other than `user`. Absent on every message that entered conversation
+    /// history.
     #[serde(default, skip_serializing_if = "is_false")]
     pub undelivered: bool,
+}
+
+/// Deserialization twin for [`MessageData`].
+///
+/// Unknown fields stay tolerated so a session written by a newer Cake remains
+/// readable, and only a user-role message may carry `undelivered: true`.
+#[derive(Deserialize)]
+struct MessageDataWire {
+    role: Role,
+    content: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    timestamp: Option<Timestamp>,
+    #[serde(default)]
+    images: Vec<ImagePart>,
+    #[serde(default)]
+    undelivered: bool,
+}
+
+impl<'de> Deserialize<'de> for MessageData {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = MessageDataWire::deserialize(deserializer)?;
+        if wire.undelivered && wire.role != Role::User {
+            return Err(serde::de::Error::custom(
+                "message undelivered flag is only valid on a user-role message",
+            ));
+        }
+        Ok(Self {
+            role: wire.role,
+            content: wire.content,
+            id: wire.id,
+            status: wire.status,
+            timestamp: wire.timestamp,
+            images: wire.images,
+            undelivered: wire.undelivered,
+        })
+    }
 }
 
 /// One incremental assistant text update in a live stream-json event.

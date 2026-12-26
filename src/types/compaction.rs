@@ -1083,6 +1083,7 @@ impl CompactionData {
             validate_retained_message(retained)?;
             retained.validate_provenance()?;
         }
+        validate_user_input_pin_uniqueness(&self.retained)?;
         validate_complete_pairing(&self.retained)
     }
 
@@ -1167,6 +1168,26 @@ fn validate_retained_message(retained: &RetainedRecord) -> anyhow::Result<()> {
         !message.undelivered,
         "Compaction checkpoint retained a message marked undelivered; audit-only prompts \
          cannot enter retained history"
+    );
+    Ok(())
+}
+
+/// At most one retained `user_input` pin may carry `source_task` provenance.
+///
+/// Consumer selection resolves the authoritative prompt from the last
+/// `user_input` pin, so two provenance-bearing pins would make that choice
+/// ambiguous. Legacy checkpoints predate `source_task` and may carry several
+/// `user_input` pins without it; those never-expiring pins are deliberately
+/// kept readable, so only pins with `source_task: Some(_)` are counted.
+fn validate_user_input_pin_uniqueness(retained: &[RetainedRecord]) -> anyhow::Result<()> {
+    let provenance_pins = retained
+        .iter()
+        .filter(|record| record.pin == Some(PinReason::UserInput) && record.source_task.is_some())
+        .count();
+    anyhow::ensure!(
+        provenance_pins <= 1,
+        "Compaction checkpoint retained {provenance_pins} user_input pins with source_task \
+         provenance; at most one authoritative user prompt is allowed"
     );
     Ok(())
 }
