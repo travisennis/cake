@@ -135,3 +135,36 @@ fn add_counter(total: &mut Option<u64>, value: Option<u64>) {
         *total = Some(total.unwrap_or(0).saturating_add(value));
     }
 }
+
+impl Usage {
+    /// Validate that reported optional detail counters do not exceed their
+    /// parent token totals.
+    ///
+    /// Called by persisted record validation rather than by [`Usage`]'s own
+    /// `Deserialize`, so raw provider responses that report inconsistent
+    /// details remain decodable before they are normalized or rejected.
+    pub(crate) fn validate_details(&self) -> anyhow::Result<()> {
+        if let Some(cached_tokens) = self.input_tokens_details.cached_tokens {
+            anyhow::ensure!(
+                cached_tokens <= self.input_tokens,
+                "usage cached_tokens {cached_tokens} exceeds input_tokens {}",
+                self.input_tokens
+            );
+        }
+        if let Some(cache_write_tokens) = self.input_tokens_details.cache_write_tokens {
+            anyhow::ensure!(
+                cache_write_tokens <= self.input_tokens,
+                "usage cache_write_tokens {cache_write_tokens} exceeds input_tokens {}",
+                self.input_tokens
+            );
+        }
+        if let Some(reasoning_tokens) = self.output_tokens_details.reasoning_tokens {
+            anyhow::ensure!(
+                reasoning_tokens <= self.output_tokens,
+                "usage reasoning_tokens {reasoning_tokens} exceeds output_tokens {}",
+                self.output_tokens
+            );
+        }
+        Ok(())
+    }
+}

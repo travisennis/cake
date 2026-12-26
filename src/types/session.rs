@@ -688,7 +688,7 @@ pub enum TurnUsagePurpose {
 /// aggregate records (`task_complete.usage`) keep summing only reported
 /// values. Summary and compaction-attempt usage stays session and telemetry
 /// audit data and is never streamed as a context measurement.
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Debug, Clone)]
 pub struct TurnUsageData {
     pub session_id: String,
     pub task_id: String,
@@ -747,6 +747,169 @@ pub struct TurnUsageData {
     /// The 1-based logical summary request within a compaction operation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_step: Option<u32>,
+}
+
+/// Deserialization twin for [`TurnUsageData`].
+///
+/// Every read path validates the record as it is parsed, so a malformed usage
+/// record fails loudly in session loading, replay, and usage aggregation
+/// instead of letting each consumer trust a different subset of its fields.
+/// Unknown fields are ignored and historically absent optional fields remain
+/// absent.
+#[derive(Deserialize)]
+struct TurnUsageDataWire {
+    session_id: String,
+    task_id: String,
+    turn: u32,
+    usage: Usage,
+    timestamp: Timestamp,
+    #[serde(default)]
+    attempt: Option<u32>,
+    #[serde(default)]
+    terminal_class: Option<ApiAttemptTerminalClass>,
+    #[serde(default)]
+    usage_presence: Option<UsagePresence>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    response_model: Option<String>,
+    #[serde(default)]
+    provider_request_id: Option<String>,
+    #[serde(default)]
+    context_window: Option<u32>,
+    #[serde(default)]
+    remaining_context_tokens: Option<u64>,
+    #[serde(default)]
+    purpose: Option<TurnUsagePurpose>,
+    #[serde(default)]
+    compaction_id: Option<String>,
+    #[serde(default)]
+    summary_step: Option<u32>,
+}
+
+impl From<TurnUsageDataWire> for TurnUsageData {
+    fn from(wire: TurnUsageDataWire) -> Self {
+        Self {
+            session_id: wire.session_id,
+            task_id: wire.task_id,
+            turn: wire.turn,
+            usage: wire.usage,
+            timestamp: wire.timestamp,
+            attempt: wire.attempt,
+            terminal_class: wire.terminal_class,
+            usage_presence: wire.usage_presence,
+            model: wire.model,
+            response_model: wire.response_model,
+            provider_request_id: wire.provider_request_id,
+            context_window: wire.context_window,
+            remaining_context_tokens: wire.remaining_context_tokens,
+            purpose: wire.purpose,
+            compaction_id: wire.compaction_id,
+            summary_step: wire.summary_step,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TurnUsageData {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let data = Self::from(TurnUsageDataWire::deserialize(deserializer)?);
+        data.validate().map_err(serde::de::Error::custom)?;
+        Ok(data)
+    }
+}
+
+impl TurnUsageData {
+    /// Validate the record's attempt, purpose, budget, presence, and usage
+    /// detail invariants.
+    fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.turn >= 1,
+            "turn_usage turn must be 1-based, got {}",
+            self.turn
+        );
+        anyhow::ensure!(
+            self.usage_presence != Some(UsagePresence::Unreported),
+            "turn_usage usage_presence cannot be unreported"
+        );
+        self.usage.validate_details()?;
+        self.validate_budget()?;
+        self.validate_purpose()?;
+        self.validate_attempt()
+    }
+
+    fn validate_budget(&self) -> anyhow::Result<()> {
+        match (self.context_window, self.remaining_context_tokens) {
+            (None, None) => Ok(()),
+            (Some(_), None) | (None, Some(_)) => anyhow::bail!(
+                "turn_usage context_window and remaining_context_tokens must be present together"
+            ),
+            (Some(window), Some(remaining)) => {
+                anyhow::ensure!(
+                    !matches!(self.purpose, Some(TurnUsagePurpose::Compaction)),
+                    "compaction-purpose turn_usage records cannot carry a context budget"
+                );
+                anyhow::ensure!(
+                    self.usage_presence == Some(UsagePresence::Complete),
+                    "turn_usage context budget requires complete usage_presence"
+                );
+                let expected = u64::from(window).saturating_sub(self.usage.input_tokens);
+                anyhow::ensure!(
+                    remaining == expected,
+                    "turn_usage remaining_context_tokens {remaining} does not match \
+                     context_window {window} minus input_tokens {} (expected {expected})",
+                    self.usage.input_tokens
+                );
+                Ok(())
+            },
+        }
+    }
+
+    fn validate_purpose(&self) -> anyhow::Result<()> {
+        if matches!(self.purpose, Some(TurnUsagePurpose::Compaction)) {
+            anyhow::ensure!(
+                self.compaction_id.is_some(),
+                "compaction-purpose turn_usage record requires compaction_id"
+            );
+            let Some(step) = self.summary_step else {
+                anyhow::bail!("compaction-purpose turn_usage record requires summary_step");
+            };
+            anyhow::ensure!(
+                step >= 1,
+                "compaction-purpose turn_usage summary_step must be 1-based, got {step}"
+            );
+        } else {
+            anyhow::ensure!(
+                self.compaction_id.is_none() && self.summary_step.is_none(),
+                "main-agent turn_usage record cannot carry compaction_id or summary_step"
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_attempt(&self) -> anyhow::Result<()> {
+        match (self.attempt, self.terminal_class) {
+            (Some(attempt), Some(_)) => {
+                anyhow::ensure!(
+                    attempt >= 1,
+                    "turn_usage attempt must be 1-based, got {attempt}"
+                );
+                Ok(())
+            },
+            (None, None) => {
+                anyhow::ensure!(
+                    !matches!(self.purpose, Some(TurnUsagePurpose::Compaction)),
+                    "compaction-purpose turn_usage record requires attempt and terminal_class"
+                );
+                Ok(())
+            },
+            (Some(_), None) | (None, Some(_)) => {
+                anyhow::bail!("turn_usage attempt and terminal_class must be present together")
+            },
+        }
+    }
 }
 
 /// Shared data for `HookEvent` records in both `StreamRecord` and `SessionRecord`.
