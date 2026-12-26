@@ -84,10 +84,10 @@ enum SessionAppend {
 }
 
 impl SessionAppend {
-    fn new(file: File) -> Self {
+    fn new(file: File, sequence: SessionSequence) -> Self {
         Self::Healthy {
             buffer: BufWriter::new(file),
-            sequence: SessionSequence::new(),
+            sequence,
         }
     }
 
@@ -134,10 +134,11 @@ impl SessionAppend {
 }
 
 impl SessionWriter {
-    /// Create a writer that owns the locked append handle and payload store.
-    pub fn new(file: File, blobs: Arc<BlobStore>) -> Self {
+    /// Create a writer that owns the locked append handle and payload store,
+    /// continuing the sequence state of the records already in the file.
+    pub fn new(file: File, blobs: Arc<BlobStore>, sequence: SessionSequence) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(SessionAppend::new(file))),
+            inner: Arc::new(Mutex::new(SessionAppend::new(file, sequence))),
             blobs,
         }
     }
@@ -669,8 +670,9 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// Returns an error if the path is unsafe, the file cannot be opened, or
-    /// any line cannot be parsed as valid JSON.
+    /// Returns an error if the path is unsafe, the file cannot be opened, any
+    /// line cannot be parsed as valid JSON, or the records violate the session
+    /// record sequence.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         validate_session_parent(path, false, "load")?;
         validate_session_target(path, "load")?;
@@ -1045,6 +1047,10 @@ fn read_session_records<R: std::io::BufRead>(
     session_id: uuid::Uuid,
     decoder: &mut SessionRecordDecoder,
 ) -> anyhow::Result<Vec<SessionRecord>> {
+    let mut sequence = SessionSequence::new();
+    sequence
+        .observe(meta.sequence_event())
+        .map_err(|error| anyhow::anyhow!("invalid session record sequence: {error}"))?;
     let mut records = vec![meta];
     let session_id = session_id.to_string();
 
@@ -1061,22 +1067,15 @@ fn read_session_records<R: std::io::BufRead>(
             break;
         };
         match decoder.decode(text) {
-            Ok(parsed) => {
-                for mut record in parsed {
-                    record.normalize_legacy_fields(session_timestamp);
-                    if let SessionRecord::Compaction(checkpoint) = &record {
-                        ensure_checkpoint_matches_session(checkpoint, &session_id).with_context(
-                            || {
-                                format!(
-                                    "Failed to validate compaction checkpoint in session file: {}",
-                                    path.display()
-                                )
-                            },
-                        )?;
-                    }
-                    records.push(record);
-                }
-            },
+            Ok(parsed) => append_decoded_records(
+                parsed,
+                line.line_number,
+                session_timestamp,
+                &session_id,
+                path,
+                &mut sequence,
+                &mut records,
+            )?,
             Err(error) if line.partial_tail => {
                 tracing::warn!(
                     "Ignoring partial final session record in {}: {}",
@@ -1098,6 +1097,33 @@ fn read_session_records<R: std::io::BufRead>(
     }
 
     Ok(records)
+}
+
+fn append_decoded_records(
+    parsed: Vec<SessionRecord>,
+    line_number: usize,
+    session_timestamp: crate::types::Timestamp,
+    session_id: &str,
+    path: &Path,
+    sequence: &mut SessionSequence,
+    records: &mut Vec<SessionRecord>,
+) -> anyhow::Result<()> {
+    for mut record in parsed {
+        record.normalize_legacy_fields(session_timestamp);
+        if let SessionRecord::Compaction(checkpoint) = &record {
+            ensure_checkpoint_matches_session(checkpoint, session_id).with_context(|| {
+                format!(
+                    "Failed to validate compaction checkpoint in session file: {}",
+                    path.display()
+                )
+            })?;
+        }
+        sequence.observe(record.sequence_event()).map_err(|error| {
+            anyhow::anyhow!("invalid session record sequence on line {line_number}: {error}")
+        })?;
+        records.push(record);
+    }
+    Ok(())
 }
 
 /// Reject a checkpoint recorded for a different session.

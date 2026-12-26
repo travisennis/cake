@@ -13,8 +13,10 @@ use crate::cli::SessionPersistencePlan;
 use crate::config::blob_store::{RecoveryReport, referenced_content_ids};
 use crate::config::{DataDir, Session};
 use crate::types::SessionRecord;
+use crate::types::session::SessionSequence;
 
-/// Execute one persistence plan and return its locked append handle.
+/// Execute one persistence plan and return its locked append handle with the
+/// sequence state of the records already in the file.
 ///
 /// `None` is the complete no-file plan for an ephemeral run. A create plan
 /// writes metadata and every seed record before returning the same locked
@@ -24,12 +26,12 @@ pub fn execute_persistence_plan(
     data_dir: &DataDir,
     session: &Session,
     tools: Vec<String>,
-) -> anyhow::Result<Option<File>> {
+) -> anyhow::Result<Option<(File, SessionSequence)>> {
     let Some(plan) = plan else {
         return Ok(None);
     };
 
-    let file = match plan {
+    let handle = match plan {
         SessionPersistencePlan::Create {
             seed_records,
             blob_source,
@@ -44,20 +46,30 @@ pub fn execute_persistence_plan(
         )?,
         SessionPersistencePlan::Append => {
             let file = data_dir.open_session_for_append(session.id)?;
-            recover_append_blobs(data_dir, &file, session.id);
-            file
+            let session_path = data_dir.session_path(session.id);
+            let existing = Session::load_from_append_handle(&file, &session_path)
+                .with_context(|| format!("Failed to read session {} before append", session.id))?;
+            recover_append_blobs(data_dir, &existing.records, session.id);
+            let sequence =
+                SessionSequence::from_records(existing.records.iter()).with_context(|| {
+                    format!(
+                        "Failed to validate session record sequence for {}",
+                        session.id
+                    )
+                })?;
+            (file, sequence)
         },
     };
 
-    Ok(Some(file))
+    Ok(Some(handle))
 }
 
 /// Remove unreferenced payload blobs after an append lock and tail repair.
 ///
 /// Recovery is best-effort: a missing blob directory skips the scan, and a
 /// read, parse, or removal error is reported without failing the resume.
-fn recover_append_blobs(data_dir: &DataDir, file: &File, session_id: Uuid) {
-    match try_recover_append_blobs(data_dir, file, session_id) {
+fn recover_append_blobs(data_dir: &DataDir, records: &[SessionRecord], session_id: Uuid) {
+    match try_recover_append_blobs(data_dir, records, session_id) {
         Ok(Some(report)) => log_recovery_report(&report, session_id),
         Ok(None) => {},
         Err(error) => tracing::warn!(
@@ -70,7 +82,7 @@ fn recover_append_blobs(data_dir: &DataDir, file: &File, session_id: Uuid) {
 
 fn try_recover_append_blobs(
     data_dir: &DataDir,
-    file: &File,
+    records: &[SessionRecord],
     session_id: Uuid,
 ) -> anyhow::Result<Option<RecoveryReport>> {
     let blob_dir = data_dir.session_blob_dir(session_id);
@@ -85,11 +97,8 @@ fn try_recover_append_blobs(
         },
     }
 
-    let session_path = data_dir.session_path(session_id);
-    let session = Session::load_from_append_handle(file, &session_path)
-        .context("failed to read session references")?;
-    let referenced = referenced_content_ids(&session.records)
-        .context("failed to collect session payload references")?;
+    let referenced =
+        referenced_content_ids(records).context("failed to collect session payload references")?;
     data_dir
         .session_blob_store(session_id)
         .recover_unreferenced(&session_id.to_string(), &referenced)
@@ -157,14 +166,15 @@ impl SessionCreateTransaction {
         }
     }
 
-    /// Prepare fork blobs, create the JSONL file, and append the seed records.
+    /// Prepare fork blobs, create the JSONL file, append the seed records,
+    /// and derive the sequence state of the written records.
     fn provision(
         &mut self,
         data_dir: &DataDir,
         session: &Session,
         tools: Vec<String>,
         seed_records: &[SessionRecord],
-    ) -> anyhow::Result<File> {
+    ) -> anyhow::Result<(File, SessionSequence)> {
         let prepared_records = self
             .prepare_fork_records(data_dir, seed_records)
             .with_context(|| {
@@ -176,14 +186,21 @@ impl SessionCreateTransaction {
         let seed_records = prepared_records.as_deref().unwrap_or(seed_records);
 
         self.session_file_owned = path_is_absent(&self.session_path);
-        let mut file = data_dir
+        let (mut file, meta) = data_dir
             .create_session_file(session, tools)
             .with_context(|| format!("Failed to create new session {}", self.session_id))?;
         self.session_file_owned = true;
 
         Session::append_records(&mut file, seed_records)
             .with_context(|| format!("Failed to seed new session {}", self.session_id))?;
-        Ok(file)
+        let sequence = SessionSequence::from_records(std::iter::once(&meta).chain(seed_records))
+            .with_context(|| {
+                format!(
+                    "Failed to derive record sequence for new session {}",
+                    self.session_id
+                )
+            })?;
+        Ok((file, sequence))
     }
 
     fn prepare_fork_records(
@@ -235,7 +252,8 @@ impl Drop for SessionCreateTransaction {
     }
 }
 
-/// Create and seed a session under one lock.
+/// Create and seed a session under one lock, returning its append handle and
+/// the sequence state of its written records.
 ///
 /// A fork links the parent's referenced blobs into the child and externalizes
 /// any legacy inline seed payloads before the child file exists. Any failure
@@ -245,7 +263,7 @@ fn create_seeded_session_file(
     data_dir: &DataDir,
     session: &Session,
     request: SeedRequest<'_>,
-) -> anyhow::Result<File> {
+) -> anyhow::Result<(File, SessionSequence)> {
     let SeedRequest {
         tools,
         seed_records,
@@ -259,12 +277,12 @@ fn create_seeded_session_file(
     }
 
     let mut transaction = SessionCreateTransaction::new(data_dir, session.id, blob_source);
-    let file = match transaction.provision(data_dir, session, tools, seed_records) {
-        Ok(file) => file,
+    let handle = match transaction.provision(data_dir, session, tools, seed_records) {
+        Ok(handle) => handle,
         Err(error) => return Err(transaction.rollback(error)),
     };
     transaction.commit();
-    Ok(file)
+    Ok(handle)
 }
 
 fn path_is_absent(path: &Path) -> bool {

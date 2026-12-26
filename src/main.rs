@@ -1665,7 +1665,8 @@ impl CodingAssistant {
         session: &Session,
         plan: Option<SessionPersistencePlan>,
     ) -> anyhow::Result<(Agent, Option<crate::config::SessionWriter>)> {
-        let Some(file) = execute_persistence_plan(plan, data_dir, session, client.tool_names())?
+        let Some((file, sequence)) =
+            execute_persistence_plan(plan, data_dir, session, client.tool_names())?
         else {
             return Ok((client, None));
         };
@@ -1673,6 +1674,7 @@ impl CodingAssistant {
         let writer = crate::config::SessionWriter::new(
             file,
             Arc::new(data_dir.session_blob_store(session.id)),
+            sequence,
         );
         let writer_for_callback = writer.clone();
         let writer_for_health = writer.clone();

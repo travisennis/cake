@@ -1155,6 +1155,17 @@ impl SessionSequence {
         }
     }
 
+    /// Rebuild sequence state from records already written to a session file.
+    pub(crate) fn from_records<'a>(
+        records: impl IntoIterator<Item = &'a SessionRecord>,
+    ) -> Result<Self, SessionSequenceError> {
+        let mut sequence = Self::new();
+        for record in records {
+            sequence.observe(record.sequence_event())?;
+        }
+        Ok(sequence)
+    }
+
     /// Return the task opened by the most recent unmatched `task_start`.
     pub(crate) fn open_task_id(&self) -> Option<&str> {
         match &self.task {

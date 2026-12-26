@@ -309,15 +309,17 @@ impl DataDir {
         dirs
     }
 
-    /// Create a new session file and return a locked append handle.
+    /// Create a new session file and return a locked append handle with the
+    /// metadata record that was written.
     pub fn create_session_file(
         &self,
         session: &Session,
         tools: Vec<String>,
-    ) -> anyhow::Result<File> {
+    ) -> anyhow::Result<(File, SessionRecord)> {
         let session_path = self.session_path(session.id);
         let meta = session_meta_record(session, tools);
-        Session::create_on_disk(&session_path, &meta)
+        let file = Session::create_on_disk(&session_path, &meta)?;
+        Ok((file, meta))
     }
 
     /// Open an existing session file and return a locked append handle.
