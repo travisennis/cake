@@ -627,6 +627,75 @@ pub enum RetainedConversationRecord {
     FunctionCallOutput(FunctionCallOutputData),
 }
 
+impl RetainedConversationRecord {
+    pub(crate) fn from_conversation_item(
+        item: &ConversationItem,
+        replay: Option<ReplaySafety>,
+    ) -> Self {
+        match item {
+            ConversationItem::Message {
+                role,
+                content,
+                id,
+                status,
+                timestamp,
+                images,
+            } => Self::Message(MessageData {
+                role: *role,
+                content: content.clone(),
+                id: id.clone(),
+                status: status.clone(),
+                timestamp: *timestamp,
+                images: images.clone(),
+                undelivered: false,
+            }),
+            ConversationItem::Reasoning {
+                id,
+                summary,
+                encrypted_content,
+                content,
+                timestamp,
+            } => Self::Reasoning(ReasoningData {
+                id: id.clone(),
+                summary: summary.clone(),
+                encrypted_content: encrypted_content.clone(),
+                content: content.clone(),
+                timestamp: *timestamp,
+            }),
+            ConversationItem::FunctionCall {
+                id,
+                call_id,
+                name,
+                arguments,
+                timestamp,
+            } => Self::FunctionCall(FunctionCallData {
+                id: id.clone(),
+                call_id: call_id.clone(),
+                name: name.clone(),
+                arguments: arguments.clone(),
+                arguments_parse_error: serde_json::from_str::<serde_json::Value>(arguments)
+                    .err()
+                    .map(|error| error.to_string()),
+                replay,
+                timestamp: *timestamp,
+            }),
+            ConversationItem::FunctionCallOutput {
+                call_id,
+                output,
+                timestamp,
+                images,
+            } => Self::FunctionCallOutput(FunctionCallOutputData {
+                call_id: call_id.clone(),
+                output: output.to_string(),
+                content_id: None,
+                replay,
+                timestamp: *timestamp,
+                images: images.clone(),
+            }),
+        }
+    }
+}
+
 /// One retained payload plus checkpoint-local provenance.
 ///
 /// The provenance fields are additive record metadata. They survive ordinary
