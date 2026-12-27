@@ -25,6 +25,7 @@ use crate::config::DataDir;
 use crate::config::session_jsonl::{
     FramedSessionLine, SessionFramer, SessionHeader, SessionRecordDecoder,
 };
+use crate::types::compaction::CompactionRecordTracker;
 use crate::types::session::{SessionRecord, SessionSequence};
 use crate::types::{Timestamp, Usage};
 
@@ -500,6 +501,7 @@ fn scan_body(
         .observe(header.meta.sequence_event())
         .map_err(|error| anyhow::anyhow!("invalid session record sequence: {error}"))?;
     let mut decoder = SessionRecordDecoder::new(header);
+    let mut compaction = CompactionRecordTracker::default();
     let mut totals = BodyTotals::default();
     let mut partial_tail = None;
 
@@ -507,7 +509,15 @@ fn scan_body(
         .next_record()
         .map_err(|error| anyhow::anyhow!("failed to read session file: {error}"))?
     {
-        if let Some(warning) = scan_line(path, &line, &mut sequence, &mut totals, &mut decoder)? {
+        if let Some(warning) = scan_line(
+            path,
+            &line,
+            &mut sequence,
+            &mut totals,
+            &mut decoder,
+            &header.session_id,
+            &mut compaction,
+        )? {
             partial_tail = Some(warning);
             break;
         }
@@ -525,6 +535,8 @@ fn scan_line(
     sequence: &mut SessionSequence,
     totals: &mut BodyTotals,
     decoder: &mut SessionRecordDecoder,
+    session_id: &str,
+    compaction: &mut CompactionRecordTracker,
 ) -> anyhow::Result<Option<String>> {
     let Some(text) = line.text.as_deref() else {
         return Ok(Some(format!(
@@ -549,6 +561,21 @@ fn scan_line(
         },
     };
     for record in parsed {
+        if let Some(found) = record.session_id()
+            && found != session_id
+        {
+            return Err(anyhow::anyhow!(
+                "invalid session record on line {}: session_id '{}' does not match session {session_id}",
+                line.line_number,
+                found
+            ));
+        }
+        compaction.observe_record(&record).map_err(|error| {
+            anyhow::anyhow!(
+                "invalid compaction record on line {}: {error:#}",
+                line.line_number
+            )
+        })?;
         sequence.observe(record.sequence_event()).map_err(|error| {
             anyhow::anyhow!(
                 "invalid session record sequence on line {}: {error}",

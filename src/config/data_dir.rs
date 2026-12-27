@@ -172,6 +172,14 @@ pub enum SessionHeaderError {
         /// The session path.
         path: PathBuf,
     },
+    /// The header's snapshot fields contradict each other.
+    #[error("Invalid session_meta snapshot in {path}: {message}")]
+    InvalidSnapshot {
+        /// The session path.
+        path: PathBuf,
+        /// The field-level mismatch detail.
+        message: String,
+    },
 }
 
 /// Manages the data directory for session storage.
@@ -555,6 +563,10 @@ fn header_error(error: HeaderError, path: &Path) -> SessionHeaderError {
         HeaderError::Parse(source) => SessionHeaderError::Parse {
             path: path.to_path_buf(),
             source,
+        },
+        HeaderError::InvalidSnapshot(message) => SessionHeaderError::InvalidSnapshot {
+            path: path.to_path_buf(),
+            message,
         },
     }
 }

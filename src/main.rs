@@ -565,12 +565,13 @@ impl CodingAssistant {
         if self.profile.is_none() {
             self.profile.clone_from(&config.profile);
         }
-        if self.sandbox.is_none()
-            && let Some(label) = config.sandbox.as_deref()
-        {
-            self.sandbox = Some(SandboxPolicy::from_str(label, true).map_err(|error| {
+        if let Some(label) = config.sandbox.as_deref() {
+            let policy = SandboxPolicy::from_str(label, true).map_err(|error| {
                 anyhow::anyhow!("Session run config has invalid sandbox policy '{label}': {error}")
-            })?);
+            })?;
+            if self.sandbox.is_none() {
+                self.sandbox = Some(policy);
+            }
         }
         Ok(())
     }
@@ -1665,7 +1666,7 @@ impl CodingAssistant {
         session: &Session,
         plan: Option<SessionPersistencePlan>,
     ) -> anyhow::Result<(Agent, Option<crate::config::SessionWriter>)> {
-        let Some((file, sequence)) =
+        let Some((file, state)) =
             execute_persistence_plan(plan, data_dir, session, client.tool_names())?
         else {
             return Ok((client, None));
@@ -1674,7 +1675,7 @@ impl CodingAssistant {
         let writer = crate::config::SessionWriter::new(
             file,
             Arc::new(data_dir.session_blob_store(session.id)),
-            sequence,
+            state,
         );
         let writer_for_callback = writer.clone();
         let writer_for_health = writer.clone();

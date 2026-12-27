@@ -36,7 +36,8 @@ use crate::config::session::CURRENT_FORMAT_VERSION;
 use crate::config::session_jsonl::{FramedSessionLine, SessionFormat, SessionFramer};
 use crate::config::{DataDir, SessionLiveness, probe_session_liveness};
 use crate::types::Timestamp;
-use crate::types::session::{SessionRecordEvent, SessionSequence};
+use crate::types::compaction::{CompactionRecord, CompactionRecordTracker};
+use crate::types::session::{SessionRecord, SessionRecordEvent, SessionSequence};
 
 /// Maximum number of slow operations retained in the report. The count of
 /// everything over the threshold is still reported.
@@ -1058,6 +1059,8 @@ impl TranscriptScan {
     fn scan_records(&mut self, file: fs::File, uuid: Uuid) {
         let mut framer = SessionFramer::new(BufReader::new(file));
         let mut sequence = SessionSequence::new();
+        let expected_session_id = uuid.to_string();
+        let mut compaction = CompactionRecordTracker::default();
         loop {
             let line = match framer.next_record() {
                 Ok(Some(line)) => line,
@@ -1067,7 +1070,13 @@ impl TranscriptScan {
                     return;
                 },
             };
-            match self.scan_line(&line, uuid, &mut sequence) {
+            match self.scan_line(
+                &line,
+                uuid,
+                &expected_session_id,
+                &mut sequence,
+                &mut compaction,
+            ) {
                 Ok(true) => {},
                 Ok(false) => break,
                 Err(error) => {
@@ -1082,7 +1091,9 @@ impl TranscriptScan {
         &mut self,
         line: &FramedSessionLine,
         uuid: Uuid,
+        expected_session_id: &str,
         sequence: &mut SessionSequence,
+        compaction: &mut CompactionRecordTracker,
     ) -> Result<bool, String> {
         if line.partial_tail {
             self.partial_tail = true;
@@ -1103,22 +1114,72 @@ impl TranscriptScan {
             return Err(format!("record on line {} has no type", line.line_number));
         };
         if self.record_count == 0 {
-            if SessionFormat::for_header_type(record_type).is_none() {
-                return Err("first record is not a supported session header".to_string());
-            }
-            self.read_meta(&value, uuid, record_type);
-            if self.state != "ok" {
-                return Ok(false);
-            }
-            sequence
-                .observe(SessionRecordEvent::SessionMeta)
-                .map_err(|error| error.to_string())?;
-            self.record_count += 1;
-            increment(&mut self.record_types, record_type);
+            return self.scan_header_line(&value, record_type, uuid, sequence);
+        }
+        if !self.check_compaction_record(text, record_type, compaction, line)? {
+            return Ok(false);
+        }
+        self.consume_transcript_record(&value, record_type, expected_session_id, sequence)
+            .map_err(|error| format!("invalid record on line {}: {error}", line.line_number))?;
+        Ok(true)
+    }
+
+    fn scan_header_line(
+        &mut self,
+        value: &Value,
+        record_type: &str,
+        uuid: Uuid,
+        sequence: &mut SessionSequence,
+    ) -> Result<bool, String> {
+        if SessionFormat::for_header_type(record_type).is_none() {
+            return Err("first record is not a supported session header".to_string());
+        }
+        self.read_meta(value, uuid, record_type);
+        if self.state != "ok" {
+            return Ok(false);
+        }
+        sequence
+            .observe(SessionRecordEvent::SessionMeta)
+            .map_err(|error| error.to_string())?;
+        self.record_count += 1;
+        increment(&mut self.record_types, record_type);
+        Ok(true)
+    }
+
+    fn check_compaction_record(
+        &mut self,
+        text: &str,
+        record_type: &str,
+        compaction: &mut CompactionRecordTracker,
+        line: &FramedSessionLine,
+    ) -> Result<bool, String> {
+        if !matches!(
+            record_type,
+            "compaction_start" | "compaction" | "compaction_end"
+        ) {
             return Ok(true);
         }
-        self.consume_transcript_record(&value, record_type, sequence)
-            .map_err(|error| format!("invalid record on line {}: {error}", line.line_number))?;
+        let record: SessionRecord = match serde_json::from_str(text) {
+            Ok(record) => record,
+            Err(_) if line.partial_tail => {
+                self.ignored_partial_tail = true;
+                return Ok(false);
+            },
+            Err(error) => {
+                return Err(format!(
+                    "invalid compaction record on line {}: {error}",
+                    line.line_number
+                ));
+            },
+        };
+        if let Some(compaction_record) = CompactionRecord::from_session_record(&record) {
+            compaction.observe(compaction_record).map_err(|error| {
+                format!(
+                    "invalid compaction record on line {}: {error:#}",
+                    line.line_number
+                )
+            })?;
+        }
         Ok(true)
     }
 
@@ -1126,8 +1187,16 @@ impl TranscriptScan {
         &mut self,
         value: &Value,
         record_type: &str,
+        expected_session_id: &str,
         sequence: &mut SessionSequence,
     ) -> Result<(), String> {
+        if let Some(found) = string_field(value, "session_id")
+            && found != expected_session_id
+        {
+            return Err(format!(
+                "session_id '{found}' does not match requested session {expected_session_id}"
+            ));
+        }
         let current_task = sequence
             .open_task_id()
             .and_then(|task_id| self.tasks.iter().position(|task| task.task_id == task_id));
@@ -1239,6 +1308,10 @@ impl TranscriptScan {
             self.state = "corrupt";
             self.error =
                 Some("session_meta session_id does not match the requested session".to_string());
+            return;
+        }
+        if let Some(message) = header_snapshot_mismatch(value) {
+            self.mark_corrupt(format!("invalid session_meta snapshot: {message}"));
         }
     }
 
@@ -2504,6 +2577,53 @@ fn sort_slow_operations(operations: &mut [SlowOperationRow]) {
 
 fn increment(map: &mut BTreeMap<String, usize>, key: &str) {
     *map.entry(key.to_string()).or_insert(0) += 1;
+}
+
+fn header_snapshot_mismatch(value: &Value) -> Option<String> {
+    let build_commit = value.get("build_commit").filter(|field| !field.is_null());
+    let build_dirty = value.get("build_dirty").filter(|field| !field.is_null());
+    if build_dirty.is_some() && build_commit.is_none() {
+        return Some("session_meta build_dirty is present without build_commit".to_string());
+    }
+    if let Some(identity) = value
+        .get("provider_identity")
+        .filter(|field| !field.is_null())
+        && let Some(message) = provider_snapshot_mismatch(value, identity)
+    {
+        return Some(message);
+    }
+    let identity = value
+        .get("context_identity")
+        .filter(|field| !field.is_null())?;
+    context_snapshot_mismatch(value, identity)
+}
+
+fn provider_snapshot_mismatch(value: &Value, identity: &Value) -> Option<String> {
+    if let Some(model) = string_field(value, "model")
+        && let Some(identity_model) = string_field(identity, "model")
+        && model != identity_model
+    {
+        return Some(format!(
+            "session_meta model '{model}' does not match provider_identity model '{identity_model}'"
+        ));
+    }
+    let model_config = string_field(value, "model_config")?;
+    let identity_model_config = string_field(identity, "model_config")?;
+    (model_config != identity_model_config).then(|| {
+        format!(
+            "session_meta model_config '{model_config}' does not match provider_identity model_config '{identity_model_config}'"
+        )
+    })
+}
+
+fn context_snapshot_mismatch(value: &Value, identity: &Value) -> Option<String> {
+    let working_directory = string_field(value, "working_directory")?;
+    let identity_working_directory = string_field(identity, "working_directory")?;
+    (working_directory != identity_working_directory).then(|| {
+        format!(
+            "session_meta working_directory '{working_directory}' does not match context_identity working_directory '{identity_working_directory}'"
+        )
+    })
 }
 
 fn string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {

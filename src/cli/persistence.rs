@@ -11,12 +11,12 @@ use uuid::Uuid;
 
 use crate::cli::SessionPersistencePlan;
 use crate::config::blob_store::{RecoveryReport, referenced_content_ids};
+use crate::config::session::SessionWriterState;
 use crate::config::{DataDir, Session};
 use crate::types::SessionRecord;
-use crate::types::session::SessionSequence;
 
 /// Execute one persistence plan and return its locked append handle with the
-/// sequence state of the records already in the file.
+/// writer state derived from the records already in the file.
 ///
 /// `None` is the complete no-file plan for an ephemeral run. A create plan
 /// writes metadata and every seed record before returning the same locked
@@ -26,7 +26,7 @@ pub fn execute_persistence_plan(
     data_dir: &DataDir,
     session: &Session,
     tools: Vec<String>,
-) -> anyhow::Result<Option<(File, SessionSequence)>> {
+) -> anyhow::Result<Option<(File, SessionWriterState)>> {
     let Some(plan) = plan else {
         return Ok(None);
     };
@@ -50,14 +50,11 @@ pub fn execute_persistence_plan(
             let existing = Session::load_from_append_handle(&file, &session_path)
                 .with_context(|| format!("Failed to read session {} before append", session.id))?;
             recover_append_blobs(data_dir, &existing.records, session.id);
-            let sequence =
-                SessionSequence::from_records(existing.records.iter()).with_context(|| {
-                    format!(
-                        "Failed to validate session record sequence for {}",
-                        session.id
-                    )
+            let state =
+                SessionWriterState::from_records(existing.records.iter()).with_context(|| {
+                    format!("Failed to derive session writer state for {}", session.id)
                 })?;
-            (file, sequence)
+            (file, state)
         },
     };
 
@@ -167,14 +164,14 @@ impl SessionCreateTransaction {
     }
 
     /// Prepare fork blobs, create the JSONL file, append the seed records,
-    /// and derive the sequence state of the written records.
+    /// and derive the writer state of the written records.
     fn provision(
         &mut self,
         data_dir: &DataDir,
         session: &Session,
         tools: Vec<String>,
         seed_records: &[SessionRecord],
-    ) -> anyhow::Result<(File, SessionSequence)> {
+    ) -> anyhow::Result<(File, SessionWriterState)> {
         let prepared_records = self
             .prepare_fork_records(data_dir, seed_records)
             .with_context(|| {
@@ -193,14 +190,14 @@ impl SessionCreateTransaction {
 
         Session::append_records(&mut file, seed_records)
             .with_context(|| format!("Failed to seed new session {}", self.session_id))?;
-        let sequence = SessionSequence::from_records(std::iter::once(&meta).chain(seed_records))
+        let state = SessionWriterState::from_records(std::iter::once(&meta).chain(seed_records))
             .with_context(|| {
                 format!(
-                    "Failed to derive record sequence for new session {}",
+                    "Failed to derive writer state for new session {}",
                     self.session_id
                 )
             })?;
-        Ok((file, sequence))
+        Ok((file, state))
     }
 
     fn prepare_fork_records(
@@ -253,7 +250,7 @@ impl Drop for SessionCreateTransaction {
 }
 
 /// Create and seed a session under one lock, returning its append handle and
-/// the sequence state of its written records.
+/// the writer state of its written records.
 ///
 /// A fork links the parent's referenced blobs into the child and externalizes
 /// any legacy inline seed payloads before the child file exists. Any failure
@@ -263,7 +260,7 @@ fn create_seeded_session_file(
     data_dir: &DataDir,
     session: &Session,
     request: SeedRequest<'_>,
-) -> anyhow::Result<(File, SessionSequence)> {
+) -> anyhow::Result<(File, SessionWriterState)> {
     let SeedRequest {
         tools,
         seed_records,

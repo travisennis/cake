@@ -579,6 +579,13 @@ impl SessionAssembly<'_> {
             .with_image_policy(self.inputs.images)
     }
 
+    fn fork_provider_identity(&self, restored: &Session) -> Option<ProviderIdentity> {
+        restored
+            .provider_identity
+            .as_ref()
+            .map(|_| self.effective_provider_identity.clone())
+    }
+
     fn assemble(self, origin: RunOrigin<'_>) -> anyhow::Result<RunSession> {
         let compaction_recovery = origin.compaction_recovery();
         let restored_session_id = match &origin {
@@ -645,7 +652,7 @@ impl SessionAssembly<'_> {
                 SessionSeed {
                     id,
                     working_dir: self.inputs.current_dir.clone(),
-                    provider_identity: restored.provider_identity.clone(),
+                    provider_identity: self.fork_provider_identity(restored),
                     context_identity: None,
                     stored_prompt_prefixes,
                     prompt_prefix_decision: PromptPrefixDecision::Rebuilt,

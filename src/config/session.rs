@@ -24,8 +24,8 @@ use fs4::{FileExt, TryLockError};
 
 use crate::types::ProviderIdentity;
 use crate::types::compaction::{
-    CompactionCause, CompactionEndData, CompactionRecoveryEvidence, CompactionStatus,
-    CompactionTrigger, SummaryFailureClass,
+    CompactionCause, CompactionEndData, CompactionRecord, CompactionRecordTracker,
+    CompactionRecoveryEvidence, CompactionStatus, CompactionTrigger, SummaryFailureClass,
 };
 use crate::types::session::{SessionRecordEvent, SessionSequence};
 use crate::types::{
@@ -68,6 +68,7 @@ enum SessionAppend {
     Healthy {
         buffer: BufWriter<File>,
         sequence: SessionSequence,
+        compaction: CompactionRecordTracker,
     },
     Failed {
         cause: String,
@@ -84,10 +85,11 @@ enum SessionAppend {
 }
 
 impl SessionAppend {
-    fn new(file: File, sequence: SessionSequence) -> Self {
+    fn new(file: File, state: SessionWriterState) -> Self {
         Self::Healthy {
             buffer: BufWriter::new(file),
-            sequence,
+            sequence: state.sequence,
+            compaction: state.compaction,
         }
     }
 
@@ -133,12 +135,46 @@ impl SessionAppend {
     }
 }
 
+/// Writer state continued from the records already written to a session file.
+///
+/// Pairs the task and compaction sequence with the compaction record pairing
+/// state so a resumed or seeded writer validates new appends against the full
+/// history of the file.
+pub struct SessionWriterState {
+    sequence: SessionSequence,
+    compaction: CompactionRecordTracker,
+}
+
+impl SessionWriterState {
+    /// Rebuild writer state by validating records in file order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the records violate the task or compaction sequence
+    /// grammar or compaction record pairing rules.
+    pub(crate) fn from_records<'a>(
+        records: impl IntoIterator<Item = &'a SessionRecord>,
+    ) -> anyhow::Result<Self> {
+        let mut sequence = SessionSequence::new();
+        let mut compaction = CompactionRecordTracker::default();
+        for record in records {
+            sequence.observe(record.sequence_event())?;
+            compaction.observe_record(record)?;
+        }
+        Ok(Self {
+            sequence,
+            compaction,
+        })
+    }
+}
+
 impl SessionWriter {
     /// Create a writer that owns the locked append handle and payload store,
-    /// continuing the sequence state of the records already in the file.
-    pub fn new(file: File, blobs: Arc<BlobStore>, sequence: SessionSequence) -> Self {
+    /// continuing the sequence and compaction state of the records already in
+    /// the file.
+    pub fn new(file: File, blobs: Arc<BlobStore>, state: SessionWriterState) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(SessionAppend::new(file, sequence))),
+            inner: Arc::new(Mutex::new(SessionAppend::new(file, state))),
             blobs,
         }
     }
@@ -153,10 +189,14 @@ impl SessionWriter {
     pub fn append_record(&self, record: &SessionRecord) -> anyhow::Result<()> {
         match record {
             SessionRecord::Compaction(checkpoint) => self.commit_checkpoint(checkpoint),
-            record => self.write_sequenced(record.sequence_event(), |buffer| {
-                let externalized = self.blobs.externalize_record(record)?;
-                Session::append_record(buffer, &externalized)
-            }),
+            record => {
+                record.validate_compaction_fields()?;
+                let tracked = CompactionRecord::from_session_record(record);
+                self.write_sequenced(tracked, record.sequence_event(), |buffer| {
+                    let externalized = self.blobs.externalize_record(record)?;
+                    Session::append_record(buffer, &externalized)
+                })
+            },
         }
     }
 
@@ -173,9 +213,11 @@ impl SessionWriter {
     pub fn commit_checkpoint(&self, checkpoint: &CompactionData) -> anyhow::Result<()> {
         checkpoint.validate_structure()?;
         self.write_sequenced(
+            Some(CompactionRecord::Checkpoint(checkpoint)),
             SessionRecordEvent::CompactionCheckpoint {
                 task_id: &checkpoint.task_id,
                 checkpoint_id: &checkpoint.checkpoint_id,
+                trigger: checkpoint.trigger,
             },
             |buffer| {
                 let externalized = self.blobs.externalize_checkpoint(checkpoint)?;
@@ -201,6 +243,7 @@ impl SessionWriter {
     /// bytes or sequence state were committed.
     fn write_sequenced(
         &self,
+        tracked: Option<CompactionRecord<'_>>,
         event: SessionRecordEvent<'_>,
         append: impl FnOnce(&mut BufWriter<File>) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
@@ -208,13 +251,34 @@ impl SessionWriter {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut next_tracker = None;
         let validation = match &mut *state {
-            SessionAppend::Healthy { sequence, .. } => Some(sequence.observe(event)),
+            SessionAppend::Healthy {
+                sequence,
+                compaction,
+                ..
+            } => {
+                if let Some(record) = tracked {
+                    let mut candidate = compaction.clone();
+                    if let Err(error) = candidate.observe(record) {
+                        return Err(error.context(
+                            "Rejected session record that violates compaction record pairing",
+                        ));
+                    }
+                    next_tracker = Some(candidate);
+                }
+                Some(sequence.observe(event))
+            },
             SessionAppend::Failed { .. } => None,
         };
         if let Some(Err(error)) = validation {
             return Err(anyhow::Error::new(error)
                 .context("Rejected session record that violates the session record grammar"));
+        }
+        if let Some(candidate) = next_tracker
+            && let SessionAppend::Healthy { compaction, .. } = &mut *state
+        {
+            *compaction = candidate;
         }
         let result = {
             let buffer = state.buffer()?;
@@ -597,7 +661,9 @@ impl Session {
     ///
     /// The prompt text stays in `session_meta.system_prompt` and the first task
     /// of each owner's stable `PromptContext` records. Later hook and
-    /// output-schema context stays audit-only. Missing prefix metadata, a
+    /// output-schema context stays audit-only. Each `task_start` consumes the
+    /// Developer contents accumulated for its task id, so a repeated task id
+    /// cannot merge context from an earlier task. Missing prefix metadata, a
     /// missing system prompt, an incomplete stable group, or a hash mismatch
     /// skips that candidate so older complete candidates remain available.
     pub fn stored_prompt_prefixes(&self) -> Vec<StoredPromptPrefix> {
@@ -605,7 +671,7 @@ impl Session {
             return Vec::new();
         };
         let mut developer_by_task: HashMap<&str, Vec<&str>> = HashMap::new();
-        let mut task_starts = Vec::new();
+        let mut candidates = Vec::new();
         for record in &self.records {
             match record {
                 SessionRecord::PromptContext {
@@ -617,15 +683,20 @@ impl Session {
                     .entry(task_id.as_str())
                     .or_default()
                     .push(content.as_str()),
-                SessionRecord::TaskStart(task) => task_starts.push(task),
+                SessionRecord::TaskStart(task) => {
+                    let contents = developer_by_task
+                        .remove(task.task_id.as_str())
+                        .unwrap_or_default();
+                    if let Some(candidate) = prompt_prefix_candidate(task, system_prompt, &contents)
+                    {
+                        candidates.push(candidate);
+                    }
+                },
                 _ => {},
             }
         }
-        task_starts
-            .iter()
-            .rev()
-            .filter_map(|task| prompt_prefix_candidate(task, system_prompt, &developer_by_task))
-            .collect()
+        candidates.reverse();
+        candidates
     }
 
     /// Returns the names of skills activated during this session.
@@ -827,6 +898,7 @@ impl Session {
     /// Accepts any `Write` implementor so callers can pass a `File` directly
     /// (e.g., during session creation) or a `BufWriter<File>` (shared writer).
     pub fn append_record(file: &mut impl Write, record: &SessionRecord) -> anyhow::Result<()> {
+        record.validate_compaction_fields()?;
         append_json_record(file, record).map_err(|error| match error {
             JsonlWriteError::Serialize(source) => {
                 anyhow::Error::new(source).context("Failed to serialize session record")
@@ -852,14 +924,10 @@ impl Session {
 fn prompt_prefix_candidate(
     task: &TaskStartData,
     system_prompt: &str,
-    developer_by_task: &HashMap<&str, Vec<&str>>,
+    developer_contents: &[&str],
 ) -> Option<StoredPromptPrefix> {
     let data = task.prompt_prefix.as_deref()?;
-    let empty: &[&str] = &[];
-    let contents = developer_by_task
-        .get(task.task_id.as_str())
-        .map_or(empty, Vec::as_slice);
-    let developer_messages = contents
+    let developer_messages = developer_contents
         .get(..data.stable_developer_count)?
         .iter()
         .map(|content| String::from(*content))
@@ -1036,6 +1104,10 @@ fn header_error(error: HeaderError, path: &Path) -> anyhow::Error {
             "Failed to parse session_meta record of session file: {}",
             path.display()
         )),
+        HeaderError::InvalidSnapshot(message) => anyhow::anyhow!(
+            "Invalid session_meta snapshot in session file {}: {message}",
+            path.display()
+        ),
     }
 }
 
@@ -1053,6 +1125,7 @@ fn read_session_records<R: std::io::BufRead>(
         .map_err(|error| anyhow::anyhow!("invalid session record sequence: {error}"))?;
     let mut records = vec![meta];
     let session_id = session_id.to_string();
+    let mut compaction = CompactionRecordTracker::default();
 
     while let Some(line) = framer
         .next_record()
@@ -1067,15 +1140,20 @@ fn read_session_records<R: std::io::BufRead>(
             break;
         };
         match decoder.decode(text) {
-            Ok(parsed) => append_decoded_records(
-                parsed,
-                line.line_number,
-                session_timestamp,
-                &session_id,
-                path,
-                &mut sequence,
-                &mut records,
-            )?,
+            Ok(parsed) => {
+                for mut record in parsed {
+                    validate_decoded_record(
+                        &mut record,
+                        line.line_number,
+                        session_timestamp,
+                        &session_id,
+                        path,
+                        &mut sequence,
+                        &mut compaction,
+                    )?;
+                    records.push(record);
+                }
+            },
             Err(error) if line.partial_tail => {
                 tracing::warn!(
                     "Ignoring partial final session record in {}: {}",
@@ -1099,31 +1177,52 @@ fn read_session_records<R: std::io::BufRead>(
     Ok(records)
 }
 
-fn append_decoded_records(
-    parsed: Vec<SessionRecord>,
+fn validate_decoded_record(
+    record: &mut SessionRecord,
     line_number: usize,
     session_timestamp: crate::types::Timestamp,
     session_id: &str,
     path: &Path,
     sequence: &mut SessionSequence,
-    records: &mut Vec<SessionRecord>,
+    compaction: &mut CompactionRecordTracker,
 ) -> anyhow::Result<()> {
-    for mut record in parsed {
-        record.normalize_legacy_fields(session_timestamp);
-        if let SessionRecord::Compaction(checkpoint) = &record {
-            ensure_checkpoint_matches_session(checkpoint, session_id).with_context(|| {
-                format!(
-                    "Failed to validate compaction checkpoint in session file: {}",
-                    path.display()
-                )
-            })?;
-        }
-        sequence.observe(record.sequence_event()).map_err(|error| {
-            anyhow::anyhow!("invalid session record sequence on line {line_number}: {error}")
-        })?;
-        records.push(record);
+    record.normalize_legacy_fields(session_timestamp);
+    validate_record_session_id(record, session_id, line_number, path)?;
+    compaction.observe_record(record).with_context(|| {
+        format!(
+            "Failed to validate compaction record on line {line_number} of session file: {}",
+            path.display()
+        )
+    })?;
+    sequence.observe(record.sequence_event()).map_err(|error| {
+        anyhow::anyhow!("invalid session record sequence on line {line_number}: {error}")
+    })
+}
+
+fn validate_record_session_id(
+    record: &SessionRecord,
+    session_id: &str,
+    line_number: usize,
+    path: &Path,
+) -> anyhow::Result<()> {
+    let Some(found) = record.session_id() else {
+        return Ok(());
+    };
+    if found == session_id {
+        return Ok(());
     }
-    Ok(())
+    if let SessionRecord::Compaction(checkpoint) = record {
+        ensure_checkpoint_matches_session(checkpoint, session_id).with_context(|| {
+            format!(
+                "Failed to validate compaction checkpoint in session file: {} (line {line_number})",
+                path.display()
+            )
+        })?;
+    }
+    anyhow::bail!(
+        "Invalid session record on line {line_number} of session file {}: session_id '{found}' does not match session {session_id}",
+        path.display()
+    )
 }
 
 /// Reject a checkpoint recorded for a different session.

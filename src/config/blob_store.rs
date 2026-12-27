@@ -27,7 +27,9 @@ use sha2::{Digest, Sha256};
 use crate::config::owner_only;
 use crate::config::session_jsonl::{FramedSessionLine, HeaderError, SessionFramer, SessionHeader};
 use crate::types::ImagePart;
-use crate::types::compaction::{CompactionData, RetainedConversationRecord};
+use crate::types::compaction::{
+    CompactionData, CompactionRecordTracker, RetainedConversationRecord,
+};
 use crate::types::session::{FunctionCallOutputData, SessionRecord};
 
 /// Prefix reserved for temporary files inside a session blob directory.
@@ -1391,6 +1393,7 @@ fn scan_session_records(
     if header.format.is_legacy() {
         return true;
     }
+    let mut compaction = CompactionRecordTracker::default();
     loop {
         let line = match framer.next_record() {
             Ok(Some(line)) => line,
@@ -1403,7 +1406,7 @@ fn scan_session_records(
                 break;
             },
         };
-        if !scan_session_record(&line, path, scan) {
+        if !scan_session_record(&line, path, scan, &mut compaction) {
             break;
         }
     }
@@ -1414,6 +1417,7 @@ fn scan_session_record(
     line: &FramedSessionLine,
     path: &Path,
     scan: &mut SessionReferenceScan,
+    compaction: &mut CompactionRecordTracker,
 ) -> bool {
     let Some(text) = line.text.as_deref() else {
         scan.fail(format!(
@@ -1425,6 +1429,14 @@ fn scan_session_record(
     };
     match serde_json::from_str::<SessionRecord>(text) {
         Ok(record) => {
+            if let Err(error) = compaction.observe_record(&record) {
+                scan.fail(format!(
+                    "session file '{}' line {} has an invalid compaction record: {error:#}",
+                    path.display(),
+                    line.line_number
+                ));
+                return false;
+            }
             collect_record_content_ids(&record, path, line.line_number, scan);
             true
         },

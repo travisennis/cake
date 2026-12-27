@@ -30,6 +30,7 @@ use crate::types::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::types::session::LEGACY_RESULT_TASK_ID;
 use crate::types::{
     ContextIdentity, GitState, ProviderIdentity, SessionRecord, SessionRunConfig, TaskCompleteData,
     TaskOutcome, TaskStartData, Usage,
@@ -37,9 +38,6 @@ use crate::types::{
 
 /// Current on-disk session format version.
 pub const CURRENT_FORMAT_VERSION: u32 = 4;
-
-/// Synthetic task id assigned to a format-3 `result` record's task boundary.
-const LEGACY_RESULT_TASK_ID: &str = "legacy-result";
 
 /// Source on-disk format of a session JSONL file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,6 +235,7 @@ impl SessionHeader {
         };
         let value: serde_json::Value = serde_json::from_str(text).map_err(HeaderError::Parse)?;
         let (format, meta) = decode_header_meta(value)?;
+        validate_header_snapshots(&meta)?;
         let SessionRecord::SessionMeta {
             session_id,
             timestamp,
@@ -345,6 +344,64 @@ const fn validate_header_version(
     }
 }
 
+fn validate_header_snapshots(meta: &SessionRecord) -> std::result::Result<(), HeaderError> {
+    let SessionRecord::SessionMeta {
+        working_directory,
+        model,
+        model_config,
+        provider_identity,
+        build_commit,
+        build_dirty,
+        context_identity,
+        ..
+    } = meta
+    else {
+        return Err(HeaderError::NotSessionMeta);
+    };
+    if let Some(identity) = provider_identity.as_deref() {
+        validate_provider_snapshot(model.as_deref(), model_config.as_deref(), identity)?;
+    }
+    if let Some(identity) = context_identity.as_deref()
+        && working_directory != &identity.working_directory
+    {
+        return Err(HeaderError::InvalidSnapshot(format!(
+            "session_meta working_directory '{}' does not match context_identity working_directory '{}'",
+            working_directory.display(),
+            identity.working_directory.display()
+        )));
+    }
+    if build_dirty.is_some() && build_commit.is_none() {
+        return Err(HeaderError::InvalidSnapshot(
+            "session_meta build_dirty is present without build_commit".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_provider_snapshot(
+    model: Option<&str>,
+    model_config: Option<&str>,
+    identity: &ProviderIdentity,
+) -> std::result::Result<(), HeaderError> {
+    if let Some(model) = model
+        && model != identity.model
+    {
+        return Err(HeaderError::InvalidSnapshot(format!(
+            "session_meta model '{model}' does not match provider_identity model '{}'",
+            identity.model
+        )));
+    }
+    if let Some(model_config) = model_config
+        && model_config != identity.model_config
+    {
+        return Err(HeaderError::InvalidSnapshot(format!(
+            "session_meta model_config '{model_config}' does not match provider_identity model_config '{}'",
+            identity.model_config
+        )));
+    }
+    Ok(())
+}
+
 /// Header fields used to identify unsupported formats before full decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeaderFormatProbe {
@@ -408,6 +465,9 @@ pub enum HeaderError {
     /// The header record was not valid JSON for `session_meta`.
     #[error("Failed to parse session_meta record")]
     Parse(#[source] serde_json::Error),
+    /// Two `session_meta` snapshot fields contradicted each other.
+    #[error("Invalid session_meta snapshot: {0}")]
+    InvalidSnapshot(String),
 }
 
 /// Stateful decoder for session body lines across supported format versions.
