@@ -374,6 +374,12 @@ impl ProviderUsage for ApiUsage {
     }
 }
 
+fn bounded_detail(parent: Option<u64>, detail: Option<u64>) -> Option<u64> {
+    let parent = parent?;
+    let detail = detail?;
+    (detail <= parent).then_some(detail)
+}
+
 pub(super) fn map_usage<U: ProviderUsage>(api_usage: &U, response_id: &str) -> ReportedUsage {
     let input_tokens = api_usage.input_tokens();
     let output_tokens = api_usage.output_tokens();
@@ -414,11 +420,11 @@ pub(super) fn map_usage<U: ProviderUsage>(api_usage: &U, response_id: &str) -> R
             output_tokens: output_tokens.unwrap_or(0),
             total_tokens: total_tokens.unwrap_or(0),
             input_tokens_details: InputTokensDetails {
-                cached_tokens: api_usage.cached_tokens(),
-                cache_write_tokens: api_usage.cache_write_tokens(),
+                cached_tokens: bounded_detail(input_tokens, api_usage.cached_tokens()),
+                cache_write_tokens: bounded_detail(input_tokens, api_usage.cache_write_tokens()),
             },
             output_tokens_details: OutputTokensDetails {
-                reasoning_tokens: api_usage.reasoning_tokens(),
+                reasoning_tokens: bounded_detail(output_tokens, api_usage.reasoning_tokens()),
             },
         },
         presence,
