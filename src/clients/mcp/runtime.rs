@@ -385,10 +385,13 @@ impl McpRuntime {
     /// Every server currently connected, in configuration order.
     #[must_use]
     pub fn connected_servers(&self) -> Vec<McpServer> {
+        self.refresh_health();
         self.servers
             .iter()
             .filter_map(|server| match server.connection.state() {
-                McpConnectionState::Connected(connected) => Some((*connected).clone()),
+                McpConnectionState::Connected(connected) if connected.client.is_connected() => {
+                    Some((*connected).clone())
+                },
                 _ => None,
             })
             .collect()

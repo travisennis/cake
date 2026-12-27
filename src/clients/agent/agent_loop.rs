@@ -11,7 +11,7 @@ use crate::clients::agent::invocation::{
 use crate::clients::agent::stream::MessageDeltaSink;
 use crate::clients::agent::{Agent, RequestCapture, TurnResult, record_turn_usage};
 use crate::clients::agent_runner::AttemptState;
-use crate::clients::agent_state::{RecordProvenance, accumulate_usage};
+use crate::clients::agent_state::{CallReplay, RecordProvenance, accumulate_usage};
 use crate::clients::backend::FinalOutputConstraint;
 use crate::clients::compaction::{MeasuredInput, MeasuredSurface};
 use crate::clients::image_budget::{ImagePlanEntry, plan_prompt_images, prune_request_with_plan};
@@ -1130,7 +1130,10 @@ impl Agent {
                 &result.call_id,
                 &result.compensation_events,
             );
-            let replay = Some(self.tools.replay_safety(&result.telemetry.name));
+            let replay = match self.conversation.tool_call_replay(&result.call_id) {
+                CallReplay::Recorded(replay) => replay,
+                CallReplay::Unmatched => Some(self.tools.replay_safety(&result.telemetry.name)),
+            };
             let tool_name = result.telemetry.name.clone();
             self.append_tool_call_telemetry(result.telemetry);
             self.record_compensation_events(result.compensation_events);

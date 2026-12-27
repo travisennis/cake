@@ -150,6 +150,16 @@ impl MeasurementSource<'_> {
     }
 }
 
+/// The replay declaration recorded with a tool call, or the absence of a
+/// matching call in raw history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CallReplay {
+    /// No function call with the requested id is present in raw history.
+    Unmatched,
+    /// The latest matching call recorded this declaration, which may be absent.
+    Recorded(Option<ReplaySafety>),
+}
+
 /// Raw conversation items with the two side tables indexed by the same position.
 ///
 /// History can grow only through [`Self::append`], which pushes one provenance
@@ -277,6 +287,20 @@ impl ConversationRecords {
             provenance.image_consumption = ImageConsumption::Consumed;
         }
         dropped
+    }
+
+    fn tool_call_replay(&self, call_id: &str) -> CallReplay {
+        self.items
+            .iter()
+            .zip(&self.provenance)
+            .rev()
+            .find_map(|(item, provenance)| match item {
+                ConversationItem::FunctionCall { call_id: found, .. } if found == call_id => {
+                    Some(CallReplay::Recorded(provenance.replay))
+                },
+                _ => None,
+            })
+            .unwrap_or(CallReplay::Unmatched)
     }
 }
 
@@ -1193,6 +1217,12 @@ impl ConversationState {
                 .checkpoint
                 .as_mut()
                 .map_or(0, ActiveCheckpoint::drop_images)
+    }
+
+    /// The replay declaration recorded with the latest function call matching
+    /// `call_id`, or [`CallReplay::Unmatched`] when no call matches.
+    pub(super) fn tool_call_replay(&self, call_id: &str) -> CallReplay {
+        self.records.tool_call_replay(call_id)
     }
 
     pub(super) fn push_tool_output(

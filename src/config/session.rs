@@ -595,7 +595,8 @@ impl Session {
                         && data.trigger == CompactionTrigger::Threshold
                         && data.cause.is_none_or(CompactionCause::arms_next_task_retry) =>
                 {
-                    return data.status == CompactionStatus::Failed;
+                    return data.status == CompactionStatus::Failed
+                        && data.estimated_before_tokens.is_some();
                 },
                 _ => {},
             }
