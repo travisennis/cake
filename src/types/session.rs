@@ -869,9 +869,12 @@ impl TurnUsageData {
 
     fn validate_purpose(&self) -> anyhow::Result<()> {
         if matches!(self.purpose, Some(TurnUsagePurpose::Compaction)) {
+            let Some(compaction_id) = self.compaction_id.as_deref() else {
+                anyhow::bail!("compaction-purpose turn_usage record requires compaction_id");
+            };
             anyhow::ensure!(
-                self.compaction_id.is_some(),
-                "compaction-purpose turn_usage record requires compaction_id"
+                !compaction_id.trim().is_empty(),
+                "compaction-purpose turn_usage record requires nonempty compaction_id"
             );
             let Some(step) = self.summary_step else {
                 anyhow::bail!("compaction-purpose turn_usage record requires summary_step");
