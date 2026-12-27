@@ -1,15 +1,20 @@
 //! Capture the cake build's git identity at compile time.
 //!
-//! The build script writes empty values when git is unavailable so a source
-//! tarball or a non-git build still compiles and omits the metadata.
+//! The build script writes empty values when git is unavailable or has no
+//! commit yet so a source tarball, a non-git build, or an unborn repository
+//! still compiles and omits the metadata.
 
 use std::process::Command;
 
 fn main() {
     let commit = git(&["rev-parse", "HEAD"]).unwrap_or_default();
-    let dirty = git(&["status", "--porcelain", "--untracked-files=no"])
-        .map(|status| (!status.is_empty()).to_string())
-        .unwrap_or_default();
+    let dirty = if commit.is_empty() {
+        String::new()
+    } else {
+        git(&["status", "--porcelain", "--untracked-files=no"])
+            .map(|status| (!status.is_empty()).to_string())
+            .unwrap_or_default()
+    };
 
     println!("cargo:rustc-env=CAKE_BUILD_COMMIT={commit}");
     println!("cargo:rustc-env=CAKE_BUILD_DIRTY={dirty}");

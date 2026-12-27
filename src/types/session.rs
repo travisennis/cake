@@ -4,6 +4,7 @@
 //! and the live stream-json output. They are backend-agnostic and live with
 //! the other domain types in `crate::types`.
 
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::types::compaction::{
-    CompactionData, CompactionEndData, CompactionStartData, CompactionStatus,
+    CompactionData, CompactionEndData, CompactionStartData, CompactionStatus, CompactionTrigger,
     RetainedConversationRecord,
 };
 use crate::types::context_identity::ContextIdentity;
@@ -37,8 +38,9 @@ pub struct GitState {
 /// snapshot of every resolved setting. Profiles and current settings still
 /// supply settings-level values; an explicit flag on a later invocation wins
 /// over the stored choice. Paths are absolute so a resume from another
-/// directory resolves them the same way.
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+/// directory resolves them the same way. A stored config that sets both
+/// `no_tools` and `tools`, or both `no_skills` and `skills`, is rejected.
+#[derive(Serialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionRunConfig {
     /// The selected behavior profile name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,6 +83,64 @@ pub struct SessionRunConfig {
 )]
 const fn is_false(value: &bool) -> bool {
     !*value
+}
+
+#[derive(Deserialize)]
+struct SessionRunConfigWire {
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    sandbox: Option<String>,
+    #[serde(default)]
+    add_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    toolbox_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    mcp_config: Vec<PathBuf>,
+    #[serde(default)]
+    tools: Option<String>,
+    #[serde(default)]
+    no_tools: bool,
+    #[serde(default)]
+    skills: Option<String>,
+    #[serde(default)]
+    no_skills: bool,
+    #[serde(default)]
+    system_prompt: Option<String>,
+    #[serde(default)]
+    no_runtime_context: bool,
+}
+
+impl<'de> Deserialize<'de> for SessionRunConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = SessionRunConfigWire::deserialize(deserializer)?;
+        if wire.no_tools && wire.tools.is_some() {
+            return Err(serde::de::Error::custom(
+                "session run_config cannot set both no_tools and tools",
+            ));
+        }
+        if wire.no_skills && wire.skills.is_some() {
+            return Err(serde::de::Error::custom(
+                "session run_config cannot set both no_skills and skills",
+            ));
+        }
+        Ok(Self {
+            profile: wire.profile,
+            sandbox: wire.sandbox,
+            add_dirs: wire.add_dirs,
+            toolbox_dirs: wire.toolbox_dirs,
+            mcp_config: wire.mcp_config,
+            tools: wire.tools,
+            no_tools: wire.no_tools,
+            skills: wire.skills,
+            no_skills: wire.no_skills,
+            system_prompt: wire.system_prompt,
+            no_runtime_context: wire.no_runtime_context,
+        })
+    }
 }
 
 /// How the leading prompt prefix for one task was produced.
@@ -538,7 +598,7 @@ pub struct TaskStartData {
 }
 
 /// Shared data for `Message` records in both `StreamRecord` and `SessionRecord`.
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Debug, Clone)]
 pub struct MessageData {
     pub role: Role,
     pub content: String,
@@ -556,10 +616,54 @@ pub struct MessageData {
     /// request because its attachments could not be delivered.
     ///
     /// Audit-only: replay keeps the record, but resume, checkpoint preparation,
-    /// and provider projection skip it. Absent on every message that entered
-    /// conversation history.
+    /// and provider projection skip it. Decoding rejects `true` on any role
+    /// other than `user`. Absent on every message that entered conversation
+    /// history.
     #[serde(default, skip_serializing_if = "is_false")]
     pub undelivered: bool,
+}
+
+/// Deserialization twin for [`MessageData`].
+///
+/// Unknown fields stay tolerated so a session written by a newer Cake remains
+/// readable, and only a user-role message may carry `undelivered: true`.
+#[derive(Deserialize)]
+struct MessageDataWire {
+    role: Role,
+    content: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    timestamp: Option<Timestamp>,
+    #[serde(default)]
+    images: Vec<ImagePart>,
+    #[serde(default)]
+    undelivered: bool,
+}
+
+impl<'de> Deserialize<'de> for MessageData {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = MessageDataWire::deserialize(deserializer)?;
+        if wire.undelivered && wire.role != Role::User {
+            return Err(serde::de::Error::custom(
+                "message undelivered flag is only valid on a user-role message",
+            ));
+        }
+        Ok(Self {
+            role: wire.role,
+            content: wire.content,
+            id: wire.id,
+            status: wire.status,
+            timestamp: wire.timestamp,
+            images: wire.images,
+            undelivered: wire.undelivered,
+        })
+    }
 }
 
 /// One incremental assistant text update in a live stream-json event.
@@ -644,6 +748,10 @@ pub struct FunctionCallData {
     pub replay: Option<ReplaySafety>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<Timestamp>,
+    /// Session identity if a persisted record carried one. Validated on read
+    /// and never serialized by current writers.
+    #[serde(default, skip_serializing)]
+    pub session_id: Option<String>,
 }
 
 /// Shared data for `FunctionCallOutput` records in both `StreamRecord` and `SessionRecord`.
@@ -670,6 +778,10 @@ pub struct FunctionCallOutputData {
     /// records written before images existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImagePart>,
+    /// Session identity if a persisted record carried one. Validated on read
+    /// and never serialized by current writers.
+    #[serde(default, skip_serializing)]
+    pub session_id: Option<String>,
 }
 
 impl FunctionCallOutputData {
@@ -771,7 +883,7 @@ pub enum TurnUsagePurpose {
 /// aggregate records (`task_complete.usage`) keep summing only reported
 /// values. Summary and compaction-attempt usage stays session and telemetry
 /// audit data and is never streamed as a context measurement.
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Debug, Clone)]
 pub struct TurnUsageData {
     pub session_id: String,
     pub task_id: String,
@@ -830,6 +942,172 @@ pub struct TurnUsageData {
     /// The 1-based logical summary request within a compaction operation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_step: Option<u32>,
+}
+
+/// Deserialization twin for [`TurnUsageData`].
+///
+/// Every read path validates the record as it is parsed, so a malformed usage
+/// record fails loudly in session loading, replay, and usage aggregation
+/// instead of letting each consumer trust a different subset of its fields.
+/// Unknown fields are ignored and historically absent optional fields remain
+/// absent.
+#[derive(Deserialize)]
+struct TurnUsageDataWire {
+    session_id: String,
+    task_id: String,
+    turn: u32,
+    usage: Usage,
+    timestamp: Timestamp,
+    #[serde(default)]
+    attempt: Option<u32>,
+    #[serde(default)]
+    terminal_class: Option<ApiAttemptTerminalClass>,
+    #[serde(default)]
+    usage_presence: Option<UsagePresence>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    response_model: Option<String>,
+    #[serde(default)]
+    provider_request_id: Option<String>,
+    #[serde(default)]
+    context_window: Option<u32>,
+    #[serde(default)]
+    remaining_context_tokens: Option<u64>,
+    #[serde(default)]
+    purpose: Option<TurnUsagePurpose>,
+    #[serde(default)]
+    compaction_id: Option<String>,
+    #[serde(default)]
+    summary_step: Option<u32>,
+}
+
+impl From<TurnUsageDataWire> for TurnUsageData {
+    fn from(wire: TurnUsageDataWire) -> Self {
+        Self {
+            session_id: wire.session_id,
+            task_id: wire.task_id,
+            turn: wire.turn,
+            usage: wire.usage,
+            timestamp: wire.timestamp,
+            attempt: wire.attempt,
+            terminal_class: wire.terminal_class,
+            usage_presence: wire.usage_presence,
+            model: wire.model,
+            response_model: wire.response_model,
+            provider_request_id: wire.provider_request_id,
+            context_window: wire.context_window,
+            remaining_context_tokens: wire.remaining_context_tokens,
+            purpose: wire.purpose,
+            compaction_id: wire.compaction_id,
+            summary_step: wire.summary_step,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TurnUsageData {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let data = Self::from(TurnUsageDataWire::deserialize(deserializer)?);
+        data.validate().map_err(serde::de::Error::custom)?;
+        Ok(data)
+    }
+}
+
+impl TurnUsageData {
+    /// Validate the record's attempt, purpose, budget, presence, and usage
+    /// detail invariants.
+    fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.turn >= 1,
+            "turn_usage turn must be 1-based, got {}",
+            self.turn
+        );
+        anyhow::ensure!(
+            self.usage_presence != Some(UsagePresence::Unreported),
+            "turn_usage usage_presence cannot be unreported"
+        );
+        self.usage.validate_details()?;
+        self.validate_budget()?;
+        self.validate_purpose()?;
+        self.validate_attempt()
+    }
+
+    fn validate_budget(&self) -> anyhow::Result<()> {
+        match (self.context_window, self.remaining_context_tokens) {
+            (None, None) => Ok(()),
+            (Some(_), None) | (None, Some(_)) => anyhow::bail!(
+                "turn_usage context_window and remaining_context_tokens must be present together"
+            ),
+            (Some(window), Some(remaining)) => {
+                anyhow::ensure!(
+                    !matches!(self.purpose, Some(TurnUsagePurpose::Compaction)),
+                    "compaction-purpose turn_usage records cannot carry a context budget"
+                );
+                anyhow::ensure!(
+                    self.usage_presence == Some(UsagePresence::Complete),
+                    "turn_usage context budget requires complete usage_presence"
+                );
+                let expected = u64::from(window).saturating_sub(self.usage.input_tokens);
+                anyhow::ensure!(
+                    remaining == expected,
+                    "turn_usage remaining_context_tokens {remaining} does not match \
+                     context_window {window} minus input_tokens {} (expected {expected})",
+                    self.usage.input_tokens
+                );
+                Ok(())
+            },
+        }
+    }
+
+    fn validate_purpose(&self) -> anyhow::Result<()> {
+        if matches!(self.purpose, Some(TurnUsagePurpose::Compaction)) {
+            let Some(compaction_id) = self.compaction_id.as_deref() else {
+                anyhow::bail!("compaction-purpose turn_usage record requires compaction_id");
+            };
+            anyhow::ensure!(
+                !compaction_id.trim().is_empty(),
+                "compaction-purpose turn_usage record requires nonempty compaction_id"
+            );
+            let Some(step) = self.summary_step else {
+                anyhow::bail!("compaction-purpose turn_usage record requires summary_step");
+            };
+            anyhow::ensure!(
+                step >= 1,
+                "compaction-purpose turn_usage summary_step must be 1-based, got {step}"
+            );
+        } else {
+            anyhow::ensure!(
+                self.compaction_id.is_none() && self.summary_step.is_none(),
+                "main-agent turn_usage record cannot carry compaction_id or summary_step"
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_attempt(&self) -> anyhow::Result<()> {
+        match (self.attempt, self.terminal_class) {
+            (Some(attempt), Some(_)) => {
+                anyhow::ensure!(
+                    attempt >= 1,
+                    "turn_usage attempt must be 1-based, got {attempt}"
+                );
+                Ok(())
+            },
+            (None, None) => {
+                anyhow::ensure!(
+                    !matches!(self.purpose, Some(TurnUsagePurpose::Compaction)),
+                    "compaction-purpose turn_usage record requires attempt and terminal_class"
+                );
+                Ok(())
+            },
+            (Some(_), None) | (None, Some(_)) => {
+                anyhow::bail!("turn_usage attempt and terminal_class must be present together")
+            },
+        }
+    }
 }
 
 /// Shared data for `HookEvent` records in both `StreamRecord` and `SessionRecord`.
@@ -990,6 +1268,7 @@ pub enum SessionRecordEvent<'a> {
     CompactionCheckpoint {
         task_id: &'a str,
         checkpoint_id: &'a str,
+        trigger: CompactionTrigger,
     },
     /// A compaction operation reached a terminal status.
     CompactionEnd {
@@ -1043,6 +1322,7 @@ impl<'a> SessionRecordEvent<'a> {
         Ok(Self::CompactionCheckpoint {
             task_id: json_record_field(value, record_type, "task_id")?,
             checkpoint_id: json_record_field(value, record_type, "checkpoint_id")?,
+            trigger: json_compaction_trigger(value, record_type)?,
         })
     }
 
@@ -1086,7 +1366,57 @@ fn json_compaction_status(
     }
 }
 
+fn json_compaction_trigger(
+    value: &serde_json::Value,
+    record_type: &str,
+) -> Result<CompactionTrigger, String> {
+    match json_record_field(value, record_type, "trigger")? {
+        "manual" => Ok(CompactionTrigger::Manual),
+        "threshold" => Ok(CompactionTrigger::Threshold),
+        "overflow" => Ok(CompactionTrigger::Overflow),
+        other => Err(format!(
+            "{record_type} record has unknown trigger '{other}'"
+        )),
+    }
+}
+
 impl SessionRecord {
+    /// Return the session identity named by this record, when its shape
+    /// carries one.
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::SessionMeta { session_id, .. }
+            | Self::PromptContext { session_id, .. }
+            | Self::SkillActivated { session_id, .. }
+            | Self::McpToolsActivated { session_id, .. }
+            | Self::TaskStart(TaskStartData { session_id, .. })
+            | Self::TaskComplete(TaskCompleteData { session_id, .. })
+            | Self::TurnUsage(TurnUsageData { session_id, .. })
+            | Self::CompactionStart(CompactionStartData { session_id, .. })
+            | Self::CompactionEnd(CompactionEndData { session_id, .. })
+            | Self::Compaction(CompactionData { session_id, .. }) => Some(session_id),
+            Self::FunctionCall(FunctionCallData { session_id, .. })
+            | Self::FunctionCallOutput(FunctionCallOutputData { session_id, .. }) => {
+                session_id.as_deref()
+            },
+            Self::Message(_) | Self::HookEvent(_) | Self::Reasoning(_) => None,
+        }
+    }
+
+    /// Validate compaction field invariants before serialization.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an invalid compaction start, end, or checkpoint record.
+    pub(crate) fn validate_compaction_fields(&self) -> anyhow::Result<()> {
+        match self {
+            Self::CompactionStart(data) => data.validate(),
+            Self::CompactionEnd(data) => data.validate(),
+            Self::Compaction(checkpoint) => checkpoint.validate_structure(),
+            _ => Ok(()),
+        }
+    }
+
     /// Return the sequence-relevant boundary represented by this record.
     pub(crate) fn sequence_event(&self) -> SessionRecordEvent<'_> {
         match self {
@@ -1104,6 +1434,7 @@ impl SessionRecord {
             Self::Compaction(checkpoint) => SessionRecordEvent::CompactionCheckpoint {
                 task_id: &checkpoint.task_id,
                 checkpoint_id: &checkpoint.checkpoint_id,
+                trigger: checkpoint.trigger,
             },
             Self::CompactionEnd(data) => SessionRecordEvent::CompactionEnd {
                 task_id: &data.task_id,
@@ -1132,6 +1463,9 @@ pub enum SessionSequenceError {
     /// The same task was started twice without a completion in between.
     #[error("task '{task_id}' was started while already open")]
     DuplicateTaskStart { task_id: String },
+    /// A later `task_start` reused a task id that an earlier task had started.
+    #[error("task '{task_id}' was started more than once in this session")]
+    DuplicateTaskId { task_id: String },
     /// A task reached completion without an open `task_start`.
     #[error("task '{task_id}' completed without an open task_start")]
     TaskCompleteWithoutTaskStart { task_id: String },
@@ -1154,9 +1488,17 @@ pub enum SessionSequenceError {
         task_id: String,
         open_task_id: String,
     },
-    /// A compaction operation was started twice with the same identity.
-    #[error("compaction '{checkpoint_id}' was started while already open")]
-    DuplicateCompactionStart { checkpoint_id: String },
+    /// A compaction operation was started while another operation was open.
+    #[error(
+        "compaction '{checkpoint_id}' started while compaction '{open_checkpoint_id}' was open"
+    )]
+    CompactionStartWhileOpen {
+        open_checkpoint_id: String,
+        checkpoint_id: String,
+    },
+    /// A lifecycle record reused a checkpoint identity already recorded.
+    #[error("checkpoint id '{checkpoint_id}' was already recorded in this session")]
+    CheckpointIdReuse { checkpoint_id: String },
     /// A compaction checkpoint named a task other than the open task.
     #[error(
         "checkpoint '{checkpoint_id}' named task '{task_id}' while task '{open_task_id}' was open"
@@ -1169,6 +1511,16 @@ pub enum SessionSequenceError {
     /// One compaction operation appended more than one checkpoint.
     #[error("compaction '{checkpoint_id}' appended more than one checkpoint")]
     DuplicateCompactionCheckpoint { checkpoint_id: String },
+    /// An automatic checkpoint appeared inside an open task without its start.
+    #[error(
+        "automatic '{trigger}' checkpoint '{checkpoint_id}' has no open compaction_start while \
+         task '{open_task_id}' was open"
+    )]
+    CompactionCheckpointWithoutStart {
+        checkpoint_id: String,
+        open_task_id: String,
+        trigger: &'static str,
+    },
     /// A compaction end arrived while a different operation was open.
     #[error(
         "compaction end '{checkpoint_id}' arrived while compaction '{open_checkpoint_id}' was open"
@@ -1198,18 +1550,27 @@ pub enum SessionSequenceError {
     NonCommittedCompactionAfterCheckpoint { checkpoint_id: String },
 }
 
+/// Synthetic task id assigned to a format-3 `result` record's task boundary.
+pub const LEGACY_RESULT_TASK_ID: &str = "legacy-result";
+
 /// The open task or compaction operation in a session record sequence.
 ///
 /// The state is advanced one record at a time. An open task or compaction at
 /// the end of a file is valid: an interrupted writer may leave either without
 /// its terminal record. A new task start abandons an open task and compaction;
 /// a completed task closes both, because an interrupted compaction cannot
-/// outlive the invocation that owned it.
+/// outlive the invocation that owned it. Only one compaction operation may be
+/// open at a time, and a checkpoint identity may belong to only one operation.
+/// A task id opens at most one task, except the synthetic format-3
+/// `legacy-result` id that can mark several result boundaries in one legacy
+/// file.
 #[derive(Debug)]
 pub struct SessionSequence {
     meta_seen: bool,
     task: TaskSequence,
     compaction: CompactionSequence,
+    started_tasks: BTreeSet<String>,
+    seen_checkpoints: HashSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1230,11 +1591,13 @@ enum CompactionSequence {
 
 impl SessionSequence {
     /// Start a sequence at the beginning of a session file or writer lifetime.
-    pub(crate) const fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             meta_seen: false,
             task: TaskSequence::Idle,
             compaction: CompactionSequence::Idle,
+            started_tasks: BTreeSet::new(),
+            seen_checkpoints: HashSet::new(),
         }
     }
 
@@ -1263,7 +1626,8 @@ impl SessionSequence {
             SessionRecordEvent::CompactionCheckpoint {
                 task_id,
                 checkpoint_id,
-            } => self.observe_compaction_checkpoint(task_id, checkpoint_id),
+                trigger,
+            } => self.observe_compaction_checkpoint(task_id, checkpoint_id, trigger),
             SessionRecordEvent::CompactionEnd {
                 task_id,
                 checkpoint_id,
@@ -1284,6 +1648,11 @@ impl SessionSequence {
     fn observe_task_start(&mut self, task_id: &str) -> Result<(), SessionSequenceError> {
         if matches!(&self.task, TaskSequence::Open { task_id: open } if open == task_id) {
             return Err(SessionSequenceError::DuplicateTaskStart {
+                task_id: task_id.to_string(),
+            });
+        }
+        if task_id != LEGACY_RESULT_TASK_ID && !self.started_tasks.insert(task_id.to_string()) {
+            return Err(SessionSequenceError::DuplicateTaskId {
                 task_id: task_id.to_string(),
             });
         }
@@ -1328,14 +1697,22 @@ impl SessionSequence {
                 open_task_id: open_task_id.to_string(),
             });
         }
-        if matches!(
-            &self.compaction,
-            CompactionSequence::Started { checkpoint_id: open, .. } if open == checkpoint_id
-        ) {
-            return Err(SessionSequenceError::DuplicateCompactionStart {
+        if let CompactionSequence::Started {
+            checkpoint_id: open_checkpoint_id,
+            ..
+        } = &self.compaction
+        {
+            return Err(SessionSequenceError::CompactionStartWhileOpen {
+                open_checkpoint_id: open_checkpoint_id.clone(),
                 checkpoint_id: checkpoint_id.to_string(),
             });
         }
+        if self.seen_checkpoints.contains(checkpoint_id) {
+            return Err(SessionSequenceError::CheckpointIdReuse {
+                checkpoint_id: checkpoint_id.to_string(),
+            });
+        }
+        self.seen_checkpoints.insert(checkpoint_id.to_string());
         self.compaction = CompactionSequence::Started {
             task_id: task_id.to_string(),
             checkpoint_id: checkpoint_id.to_string(),
@@ -1348,15 +1725,23 @@ impl SessionSequence {
         &mut self,
         task_id: &str,
         checkpoint_id: &str,
+        trigger: CompactionTrigger,
     ) -> Result<(), SessionSequenceError> {
         let continues_start = matches!(
             &self.compaction,
             CompactionSequence::Started { checkpoint_id: open, .. } if open == checkpoint_id
         );
-        if !continues_start {
-            self.compaction = CompactionSequence::Idle;
-            return Ok(());
+        if continues_start {
+            return self.record_started_checkpoint(task_id, checkpoint_id);
         }
+        self.record_abandoned_or_orphan_checkpoint(checkpoint_id, trigger)
+    }
+
+    fn record_started_checkpoint(
+        &mut self,
+        task_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<(), SessionSequenceError> {
         let CompactionSequence::Started {
             task_id: open_task_id,
             checkpoint_seen,
@@ -1381,6 +1766,45 @@ impl SessionSequence {
         Ok(())
     }
 
+    fn record_abandoned_or_orphan_checkpoint(
+        &mut self,
+        checkpoint_id: &str,
+        trigger: CompactionTrigger,
+    ) -> Result<(), SessionSequenceError> {
+        if self.seen_checkpoints.contains(checkpoint_id) {
+            return Err(SessionSequenceError::CheckpointIdReuse {
+                checkpoint_id: checkpoint_id.to_string(),
+            });
+        }
+        let abandons_start = matches!(&self.compaction, CompactionSequence::Started { .. });
+        if !abandons_start {
+            self.validate_orphan_checkpoint(checkpoint_id, trigger)?;
+        }
+        self.seen_checkpoints.insert(checkpoint_id.to_string());
+        if abandons_start {
+            self.compaction = CompactionSequence::Idle;
+        }
+        Ok(())
+    }
+
+    fn validate_orphan_checkpoint(
+        &self,
+        checkpoint_id: &str,
+        trigger: CompactionTrigger,
+    ) -> Result<(), SessionSequenceError> {
+        let Some(open_task_id) = self.open_task_id() else {
+            return Ok(());
+        };
+        if trigger == CompactionTrigger::Manual {
+            return Ok(());
+        }
+        Err(SessionSequenceError::CompactionCheckpointWithoutStart {
+            checkpoint_id: checkpoint_id.to_string(),
+            open_task_id: open_task_id.to_string(),
+            trigger: compaction_trigger_name(trigger),
+        })
+    }
+
     fn observe_compaction_end(
         &mut self,
         task_id: &str,
@@ -1391,7 +1815,7 @@ impl SessionSequence {
         if self.observe_started_compaction_end(task_id, checkpoint_id, status)? {
             self.compaction = CompactionSequence::Idle;
         } else {
-            Self::observe_standalone_compaction_end(
+            self.observe_standalone_compaction_end(
                 task_id,
                 checkpoint_id,
                 status,
@@ -1444,6 +1868,7 @@ impl SessionSequence {
     }
 
     fn observe_standalone_compaction_end(
+        &mut self,
         task_id: &str,
         checkpoint_id: &str,
         status: CompactionStatus,
@@ -1463,7 +1888,23 @@ impl SessionSequence {
                 open_task_id: open_task_id.to_string(),
             });
         }
+        if self.seen_checkpoints.contains(checkpoint_id) {
+            return Err(
+                SessionSequenceError::NonCommittedCompactionAfterCheckpoint {
+                    checkpoint_id: checkpoint_id.to_string(),
+                },
+            );
+        }
+        self.seen_checkpoints.insert(checkpoint_id.to_string());
         Ok(())
+    }
+}
+
+const fn compaction_trigger_name(trigger: CompactionTrigger) -> &'static str {
+    match trigger {
+        CompactionTrigger::Manual => "manual",
+        CompactionTrigger::Threshold => "threshold",
+        CompactionTrigger::Overflow => "overflow",
     }
 }
 
@@ -1947,6 +2388,7 @@ impl StreamRecord {
                     .map(|e| e.to_string()),
                 replay,
                 timestamp: *timestamp,
+                session_id: None,
             }),
             ConversationItem::FunctionCallOutput {
                 call_id,
@@ -1960,6 +2402,7 @@ impl StreamRecord {
                 replay,
                 timestamp: *timestamp,
                 images: images.clone(),
+                session_id: None,
             }),
             ConversationItem::Reasoning {
                 id,
@@ -2153,6 +2596,7 @@ impl SessionRecord {
                 arguments_parse_error: _,
                 replay: _,
                 timestamp,
+                session_id: _,
             }) => Some(ConversationItem::FunctionCall {
                 id: id.clone(),
                 call_id: call_id.clone(),
@@ -2167,6 +2611,7 @@ impl SessionRecord {
                 replay: _,
                 timestamp,
                 images,
+                session_id: _,
             }) => Some(ConversationItem::FunctionCallOutput {
                 call_id: call_id.clone(),
                 output: Arc::from(output.as_str()),

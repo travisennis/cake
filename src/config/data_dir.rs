@@ -172,6 +172,14 @@ pub enum SessionHeaderError {
         /// The session path.
         path: PathBuf,
     },
+    /// The header's snapshot fields contradict each other.
+    #[error("Invalid session_meta snapshot in {path}: {message}")]
+    InvalidSnapshot {
+        /// The session path.
+        path: PathBuf,
+        /// The field-level mismatch detail.
+        message: String,
+    },
 }
 
 /// Manages the data directory for session storage.
@@ -309,15 +317,17 @@ impl DataDir {
         dirs
     }
 
-    /// Create a new session file and return a locked append handle.
+    /// Create a new session file and return a locked append handle with the
+    /// metadata record that was written.
     pub fn create_session_file(
         &self,
         session: &Session,
         tools: Vec<String>,
-    ) -> anyhow::Result<File> {
+    ) -> anyhow::Result<(File, SessionRecord)> {
         let session_path = self.session_path(session.id);
         let meta = session_meta_record(session, tools);
-        Session::create_on_disk(&session_path, &meta)
+        let file = Session::create_on_disk(&session_path, &meta)?;
+        Ok((file, meta))
     }
 
     /// Open an existing session file and return a locked append handle.
@@ -553,6 +563,10 @@ fn header_error(error: HeaderError, path: &Path) -> SessionHeaderError {
         HeaderError::Parse(source) => SessionHeaderError::Parse {
             path: path.to_path_buf(),
             source,
+        },
+        HeaderError::InvalidSnapshot(message) => SessionHeaderError::InvalidSnapshot {
+            path: path.to_path_buf(),
+            message,
         },
     }
 }
