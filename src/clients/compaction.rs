@@ -2999,20 +2999,24 @@ fn validated_summary_text(
 /// Add one reported usage to the checkpoint summary aggregate.
 fn add_summary_usage(total: &mut SummaryUsage, usage: Usage) {
     total.input_tokens = total.input_tokens.saturating_add(usage.input_tokens);
-    let cached = usage.input_tokens_details.cached_tokens;
+    let cached = usage
+        .input_tokens_details
+        .cached_tokens
+        .filter(|&value| value <= usage.input_tokens);
     total.cached_tokens = total.cached_tokens.saturating_add(cached.unwrap_or(0));
     total.cached_tokens_reported =
         Some(total.cached_tokens_reported.unwrap_or(false) || cached.is_some());
     total.output_tokens = total.output_tokens.saturating_add(usage.output_tokens);
-    let reasoning = usage.output_tokens_details.reasoning_tokens;
+    let reasoning = usage
+        .output_tokens_details
+        .reasoning_tokens
+        .filter(|&value| value <= usage.output_tokens);
     total.reasoning_tokens = total
         .reasoning_tokens
         .saturating_add(reasoning.unwrap_or(0));
     total.reasoning_tokens_reported =
         Some(total.reasoning_tokens_reported.unwrap_or(false) || reasoning.is_some());
-    total.summary_visible_tokens = total
-        .summary_visible_tokens
-        .saturating_add(usage.output_tokens.saturating_sub(reasoning.unwrap_or(0)));
+    total.summary_visible_tokens = total.output_tokens.saturating_sub(total.reasoning_tokens);
     total.total_tokens = total.total_tokens.saturating_add(usage.total_tokens);
 }
 
