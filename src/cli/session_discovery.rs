@@ -143,5 +143,8 @@ pub fn header_error(error: HeaderError) -> anyhow::Error {
         HeaderError::Parse(source) => {
             anyhow::anyhow!("failed to parse session header: {source}")
         },
+        HeaderError::InvalidSnapshot(message) => {
+            anyhow::anyhow!("invalid session_meta snapshot: {message}")
+        },
     }
 }
