@@ -1158,7 +1158,7 @@ pub enum SessionSequenceError {
 /// its terminal record. A new task start abandons an open task and compaction;
 /// a completed task closes both, because an interrupted compaction cannot
 /// outlive the invocation that owned it. Only one compaction operation may be
-/// open at a time, and a checkpoint identity may be recorded only once.
+/// open at a time, and a checkpoint identity may belong to only one operation.
 #[derive(Debug)]
 pub struct SessionSequence {
     meta_seen: bool,
@@ -1300,6 +1300,7 @@ impl SessionSequence {
                 checkpoint_id: checkpoint_id.to_string(),
             });
         }
+        self.seen_checkpoints.insert(checkpoint_id.to_string());
         self.compaction = CompactionSequence::Started {
             task_id: task_id.to_string(),
             checkpoint_id: checkpoint_id.to_string(),
@@ -1349,13 +1350,7 @@ impl SessionSequence {
                 checkpoint_id: checkpoint_id.to_string(),
             });
         }
-        if self.seen_checkpoints.contains(checkpoint_id) {
-            return Err(SessionSequenceError::CheckpointIdReuse {
-                checkpoint_id: checkpoint_id.to_string(),
-            });
-        }
         *checkpoint_seen = true;
-        self.seen_checkpoints.insert(checkpoint_id.to_string());
         Ok(())
     }
 
@@ -1461,7 +1456,7 @@ impl SessionSequence {
     }
 
     fn observe_standalone_compaction_end(
-        &self,
+        &mut self,
         task_id: &str,
         checkpoint_id: &str,
         status: CompactionStatus,
@@ -1488,6 +1483,7 @@ impl SessionSequence {
                 },
             );
         }
+        self.seen_checkpoints.insert(checkpoint_id.to_string());
         Ok(())
     }
 }
