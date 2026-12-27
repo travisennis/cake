@@ -1021,6 +1021,20 @@ fn json_compaction_trigger(
 }
 
 impl SessionRecord {
+    /// Validate compaction field invariants before serialization.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an invalid compaction start, end, or checkpoint record.
+    pub(crate) fn validate_compaction_fields(&self) -> anyhow::Result<()> {
+        match self {
+            Self::CompactionStart(data) => data.validate(),
+            Self::CompactionEnd(data) => data.validate(),
+            Self::Compaction(checkpoint) => checkpoint.validate_structure(),
+            _ => Ok(()),
+        }
+    }
+
     /// Return the sequence-relevant boundary represented by this record.
     pub(crate) fn sequence_event(&self) -> SessionRecordEvent<'_> {
         match self {
