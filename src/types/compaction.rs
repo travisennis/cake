@@ -526,6 +526,12 @@ fn validate_reduction_arithmetic(
     after_tokens: Option<u64>,
     reduction_tokens: Option<u64>,
 ) -> anyhow::Result<()> {
+    if let (Some(before), Some(after)) = (before_tokens, after_tokens) {
+        anyhow::ensure!(
+            after <= before,
+            "{record} '{checkpoint_id}' field estimated_after_tokens: {after} exceeds estimated_before_tokens {before}"
+        );
+    }
     let Some(reduction) = reduction_tokens else {
         return Ok(());
     };
@@ -2000,6 +2006,12 @@ fn compare_checkpoint_end_outcome(
     checkpoint: &CompactionCheckpointFacts,
     end: &CompactionEndFacts,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        checkpoint.after_tokens <= checkpoint.before_tokens,
+        "compaction '{checkpoint_id}' field estimated_after_tokens: {} exceeds estimated_before_tokens {}",
+        checkpoint.after_tokens,
+        checkpoint.before_tokens
+    );
     if let Some(after) = end.after_tokens {
         anyhow::ensure!(
             after == checkpoint.after_tokens,
