@@ -85,11 +85,11 @@ enum SessionAppend {
 }
 
 impl SessionAppend {
-    fn new(file: File) -> Self {
+    fn new(file: File, state: SessionWriterState) -> Self {
         Self::Healthy {
             buffer: BufWriter::new(file),
-            sequence: SessionSequence::new(),
-            compaction: CompactionRecordTracker::default(),
+            sequence: state.sequence,
+            compaction: state.compaction,
         }
     }
 
@@ -135,11 +135,46 @@ impl SessionAppend {
     }
 }
 
+/// Writer state continued from the records already written to a session file.
+///
+/// Pairs the task and compaction sequence with the compaction record pairing
+/// state so a resumed or seeded writer validates new appends against the full
+/// history of the file.
+pub struct SessionWriterState {
+    sequence: SessionSequence,
+    compaction: CompactionRecordTracker,
+}
+
+impl SessionWriterState {
+    /// Rebuild writer state by validating records in file order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the records violate the task or compaction sequence
+    /// grammar or compaction record pairing rules.
+    pub(crate) fn from_records<'a>(
+        records: impl IntoIterator<Item = &'a SessionRecord>,
+    ) -> anyhow::Result<Self> {
+        let mut sequence = SessionSequence::new();
+        let mut compaction = CompactionRecordTracker::default();
+        for record in records {
+            sequence.observe(record.sequence_event())?;
+            compaction.observe_record(record)?;
+        }
+        Ok(Self {
+            sequence,
+            compaction,
+        })
+    }
+}
+
 impl SessionWriter {
-    /// Create a writer that owns the locked append handle and payload store.
-    pub fn new(file: File, blobs: Arc<BlobStore>) -> Self {
+    /// Create a writer that owns the locked append handle and payload store,
+    /// continuing the sequence and compaction state of the records already in
+    /// the file.
+    pub fn new(file: File, blobs: Arc<BlobStore>, state: SessionWriterState) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(SessionAppend::new(file))),
+            inner: Arc::new(Mutex::new(SessionAppend::new(file, state))),
             blobs,
         }
     }
@@ -706,8 +741,9 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// Returns an error if the path is unsafe, the file cannot be opened, or
-    /// any line cannot be parsed as valid JSON.
+    /// Returns an error if the path is unsafe, the file cannot be opened, any
+    /// line cannot be parsed as valid JSON, or the records violate the session
+    /// record sequence.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         validate_session_parent(path, false, "load")?;
         validate_session_target(path, "load")?;
@@ -1083,6 +1119,10 @@ fn read_session_records<R: std::io::BufRead>(
     session_id: uuid::Uuid,
     decoder: &mut SessionRecordDecoder,
 ) -> anyhow::Result<Vec<SessionRecord>> {
+    let mut sequence = SessionSequence::new();
+    sequence
+        .observe(meta.sequence_event())
+        .map_err(|error| anyhow::anyhow!("invalid session record sequence: {error}"))?;
     let mut records = vec![meta];
     let session_id = session_id.to_string();
     let mut compaction = CompactionRecordTracker::default();
@@ -1102,15 +1142,15 @@ fn read_session_records<R: std::io::BufRead>(
         match decoder.decode(text) {
             Ok(parsed) => {
                 for mut record in parsed {
-                    record.normalize_legacy_fields(session_timestamp);
-                    validate_record_session_id(&record, &session_id, line.line_number, path)?;
-                    compaction.observe_record(&record).with_context(|| {
-                        format!(
-                            "Failed to validate compaction record on line {} of session file: {}",
-                            line.line_number,
-                            path.display()
-                        )
-                    })?;
+                    validate_decoded_record(
+                        &mut record,
+                        line.line_number,
+                        session_timestamp,
+                        &session_id,
+                        path,
+                        &mut sequence,
+                        &mut compaction,
+                    )?;
                     records.push(record);
                 }
             },
@@ -1135,6 +1175,28 @@ fn read_session_records<R: std::io::BufRead>(
     }
 
     Ok(records)
+}
+
+fn validate_decoded_record(
+    record: &mut SessionRecord,
+    line_number: usize,
+    session_timestamp: crate::types::Timestamp,
+    session_id: &str,
+    path: &Path,
+    sequence: &mut SessionSequence,
+    compaction: &mut CompactionRecordTracker,
+) -> anyhow::Result<()> {
+    record.normalize_legacy_fields(session_timestamp);
+    validate_record_session_id(record, session_id, line_number, path)?;
+    compaction.observe_record(record).with_context(|| {
+        format!(
+            "Failed to validate compaction record on line {line_number} of session file: {}",
+            path.display()
+        )
+    })?;
+    sequence.observe(record.sequence_event()).map_err(|error| {
+        anyhow::anyhow!("invalid session record sequence on line {line_number}: {error}")
+    })
 }
 
 fn validate_record_session_id(
