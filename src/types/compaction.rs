@@ -1220,13 +1220,18 @@ impl RetainedRecord {
 ///
 /// The flat shape carries the provider's reported token counters. The object
 /// is optional on a checkpoint because a record may not carry summary usage.
-/// `cached_tokens` is a subset of `input_tokens`; `summary_visible_tokens` is
+/// Each attempt's `cached_tokens` counts only when reported at or below that
+/// attempt's `input_tokens`, and its `reasoning_tokens` only when reported at
+/// or below that attempt's `output_tokens`; an over-parent detail is treated
+/// as unreported. `cached_tokens` is therefore a subset of `input_tokens`,
+/// and `summary_visible_tokens` is derived from the accumulated totals as
 /// `output_tokens - reasoning_tokens` clamped at zero; `total_tokens` is the
 /// provider-reported total. `cached_tokens_reported` and
-/// `reasoning_tokens_reported` are additive presence markers: `false`
-/// distinguishes an unreported provider detail from a measured zero, and
-/// `null` (absent) marks a record written before the markers existed or one
-/// written without them.
+/// `reasoning_tokens_reported` are additive presence markers: `true` means
+/// at least one attempt reported a valid detail, `false` distinguishes an
+/// unreported provider detail from a measured zero, and `null` (absent)
+/// marks a record written before the markers existed or one written without
+/// them.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct SummaryUsage {
