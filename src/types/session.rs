@@ -4,6 +4,7 @@
 //! and the live stream-json output. They are backend-agnostic and live with
 //! the other domain types in `crate::types`.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::types::compaction::{
-    CompactionData, CompactionEndData, CompactionStartData, CompactionStatus,
+    CompactionData, CompactionEndData, CompactionStartData, CompactionStatus, CompactionTrigger,
     RetainedConversationRecord,
 };
 use crate::types::context_identity::ContextIdentity;
@@ -907,6 +908,7 @@ pub enum SessionRecordEvent<'a> {
     CompactionCheckpoint {
         task_id: &'a str,
         checkpoint_id: &'a str,
+        trigger: CompactionTrigger,
     },
     /// A compaction operation reached a terminal status.
     CompactionEnd {
@@ -960,6 +962,7 @@ impl<'a> SessionRecordEvent<'a> {
         Ok(Self::CompactionCheckpoint {
             task_id: json_record_field(value, record_type, "task_id")?,
             checkpoint_id: json_record_field(value, record_type, "checkpoint_id")?,
+            trigger: json_compaction_trigger(value, record_type)?,
         })
     }
 
@@ -1003,6 +1006,20 @@ fn json_compaction_status(
     }
 }
 
+fn json_compaction_trigger(
+    value: &serde_json::Value,
+    record_type: &str,
+) -> Result<CompactionTrigger, String> {
+    match json_record_field(value, record_type, "trigger")? {
+        "manual" => Ok(CompactionTrigger::Manual),
+        "threshold" => Ok(CompactionTrigger::Threshold),
+        "overflow" => Ok(CompactionTrigger::Overflow),
+        other => Err(format!(
+            "{record_type} record has unknown trigger '{other}'"
+        )),
+    }
+}
+
 impl SessionRecord {
     /// Validate compaction field invariants before serialization.
     ///
@@ -1035,6 +1052,7 @@ impl SessionRecord {
             Self::Compaction(checkpoint) => SessionRecordEvent::CompactionCheckpoint {
                 task_id: &checkpoint.task_id,
                 checkpoint_id: &checkpoint.checkpoint_id,
+                trigger: checkpoint.trigger,
             },
             Self::CompactionEnd(data) => SessionRecordEvent::CompactionEnd {
                 task_id: &data.task_id,
@@ -1085,9 +1103,17 @@ pub enum SessionSequenceError {
         task_id: String,
         open_task_id: String,
     },
-    /// A compaction operation was started twice with the same identity.
-    #[error("compaction '{checkpoint_id}' was started while already open")]
-    DuplicateCompactionStart { checkpoint_id: String },
+    /// A compaction operation was started while another operation was open.
+    #[error(
+        "compaction '{checkpoint_id}' started while compaction '{open_checkpoint_id}' was open"
+    )]
+    CompactionStartWhileOpen {
+        open_checkpoint_id: String,
+        checkpoint_id: String,
+    },
+    /// A lifecycle record reused a checkpoint identity already recorded.
+    #[error("checkpoint id '{checkpoint_id}' was already recorded in this session")]
+    CheckpointIdReuse { checkpoint_id: String },
     /// A compaction checkpoint named a task other than the open task.
     #[error(
         "checkpoint '{checkpoint_id}' named task '{task_id}' while task '{open_task_id}' was open"
@@ -1100,6 +1126,16 @@ pub enum SessionSequenceError {
     /// One compaction operation appended more than one checkpoint.
     #[error("compaction '{checkpoint_id}' appended more than one checkpoint")]
     DuplicateCompactionCheckpoint { checkpoint_id: String },
+    /// An automatic checkpoint appeared inside an open task without its start.
+    #[error(
+        "automatic '{trigger}' checkpoint '{checkpoint_id}' has no open compaction_start while \
+         task '{open_task_id}' was open"
+    )]
+    CompactionCheckpointWithoutStart {
+        checkpoint_id: String,
+        open_task_id: String,
+        trigger: &'static str,
+    },
     /// A compaction end arrived while a different operation was open.
     #[error(
         "compaction end '{checkpoint_id}' arrived while compaction '{open_checkpoint_id}' was open"
@@ -1135,12 +1171,14 @@ pub enum SessionSequenceError {
 /// the end of a file is valid: an interrupted writer may leave either without
 /// its terminal record. A new task start abandons an open task and compaction;
 /// a completed task closes both, because an interrupted compaction cannot
-/// outlive the invocation that owned it.
+/// outlive the invocation that owned it. Only one compaction operation may be
+/// open at a time, and a checkpoint identity may belong to only one operation.
 #[derive(Debug)]
 pub struct SessionSequence {
     meta_seen: bool,
     task: TaskSequence,
     compaction: CompactionSequence,
+    seen_checkpoints: HashSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1161,11 +1199,12 @@ enum CompactionSequence {
 
 impl SessionSequence {
     /// Start a sequence at the beginning of a session file or writer lifetime.
-    pub(crate) const fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             meta_seen: false,
             task: TaskSequence::Idle,
             compaction: CompactionSequence::Idle,
+            seen_checkpoints: HashSet::new(),
         }
     }
 
@@ -1194,7 +1233,8 @@ impl SessionSequence {
             SessionRecordEvent::CompactionCheckpoint {
                 task_id,
                 checkpoint_id,
-            } => self.observe_compaction_checkpoint(task_id, checkpoint_id),
+                trigger,
+            } => self.observe_compaction_checkpoint(task_id, checkpoint_id, trigger),
             SessionRecordEvent::CompactionEnd {
                 task_id,
                 checkpoint_id,
@@ -1259,14 +1299,22 @@ impl SessionSequence {
                 open_task_id: open_task_id.to_string(),
             });
         }
-        if matches!(
-            &self.compaction,
-            CompactionSequence::Started { checkpoint_id: open, .. } if open == checkpoint_id
-        ) {
-            return Err(SessionSequenceError::DuplicateCompactionStart {
+        if let CompactionSequence::Started {
+            checkpoint_id: open_checkpoint_id,
+            ..
+        } = &self.compaction
+        {
+            return Err(SessionSequenceError::CompactionStartWhileOpen {
+                open_checkpoint_id: open_checkpoint_id.clone(),
                 checkpoint_id: checkpoint_id.to_string(),
             });
         }
+        if self.seen_checkpoints.contains(checkpoint_id) {
+            return Err(SessionSequenceError::CheckpointIdReuse {
+                checkpoint_id: checkpoint_id.to_string(),
+            });
+        }
+        self.seen_checkpoints.insert(checkpoint_id.to_string());
         self.compaction = CompactionSequence::Started {
             task_id: task_id.to_string(),
             checkpoint_id: checkpoint_id.to_string(),
@@ -1279,15 +1327,23 @@ impl SessionSequence {
         &mut self,
         task_id: &str,
         checkpoint_id: &str,
+        trigger: CompactionTrigger,
     ) -> Result<(), SessionSequenceError> {
         let continues_start = matches!(
             &self.compaction,
             CompactionSequence::Started { checkpoint_id: open, .. } if open == checkpoint_id
         );
-        if !continues_start {
-            self.compaction = CompactionSequence::Idle;
-            return Ok(());
+        if continues_start {
+            return self.record_started_checkpoint(task_id, checkpoint_id);
         }
+        self.record_abandoned_or_orphan_checkpoint(checkpoint_id, trigger)
+    }
+
+    fn record_started_checkpoint(
+        &mut self,
+        task_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<(), SessionSequenceError> {
         let CompactionSequence::Started {
             task_id: open_task_id,
             checkpoint_seen,
@@ -1312,6 +1368,45 @@ impl SessionSequence {
         Ok(())
     }
 
+    fn record_abandoned_or_orphan_checkpoint(
+        &mut self,
+        checkpoint_id: &str,
+        trigger: CompactionTrigger,
+    ) -> Result<(), SessionSequenceError> {
+        if self.seen_checkpoints.contains(checkpoint_id) {
+            return Err(SessionSequenceError::CheckpointIdReuse {
+                checkpoint_id: checkpoint_id.to_string(),
+            });
+        }
+        let abandons_start = matches!(&self.compaction, CompactionSequence::Started { .. });
+        if !abandons_start {
+            self.validate_orphan_checkpoint(checkpoint_id, trigger)?;
+        }
+        self.seen_checkpoints.insert(checkpoint_id.to_string());
+        if abandons_start {
+            self.compaction = CompactionSequence::Idle;
+        }
+        Ok(())
+    }
+
+    fn validate_orphan_checkpoint(
+        &self,
+        checkpoint_id: &str,
+        trigger: CompactionTrigger,
+    ) -> Result<(), SessionSequenceError> {
+        let Some(open_task_id) = self.open_task_id() else {
+            return Ok(());
+        };
+        if trigger == CompactionTrigger::Manual {
+            return Ok(());
+        }
+        Err(SessionSequenceError::CompactionCheckpointWithoutStart {
+            checkpoint_id: checkpoint_id.to_string(),
+            open_task_id: open_task_id.to_string(),
+            trigger: compaction_trigger_name(trigger),
+        })
+    }
+
     fn observe_compaction_end(
         &mut self,
         task_id: &str,
@@ -1322,7 +1417,7 @@ impl SessionSequence {
         if self.observe_started_compaction_end(task_id, checkpoint_id, status)? {
             self.compaction = CompactionSequence::Idle;
         } else {
-            Self::observe_standalone_compaction_end(
+            self.observe_standalone_compaction_end(
                 task_id,
                 checkpoint_id,
                 status,
@@ -1375,6 +1470,7 @@ impl SessionSequence {
     }
 
     fn observe_standalone_compaction_end(
+        &mut self,
         task_id: &str,
         checkpoint_id: &str,
         status: CompactionStatus,
@@ -1394,7 +1490,23 @@ impl SessionSequence {
                 open_task_id: open_task_id.to_string(),
             });
         }
+        if self.seen_checkpoints.contains(checkpoint_id) {
+            return Err(
+                SessionSequenceError::NonCommittedCompactionAfterCheckpoint {
+                    checkpoint_id: checkpoint_id.to_string(),
+                },
+            );
+        }
+        self.seen_checkpoints.insert(checkpoint_id.to_string());
         Ok(())
+    }
+}
+
+const fn compaction_trigger_name(trigger: CompactionTrigger) -> &'static str {
+    match trigger {
+        CompactionTrigger::Manual => "manual",
+        CompactionTrigger::Threshold => "threshold",
+        CompactionTrigger::Overflow => "overflow",
     }
 }
 

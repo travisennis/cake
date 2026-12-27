@@ -182,6 +182,7 @@ impl SessionWriter {
             SessionRecordEvent::CompactionCheckpoint {
                 task_id: &checkpoint.task_id,
                 checkpoint_id: &checkpoint.checkpoint_id,
+                trigger: checkpoint.trigger,
             },
             |buffer| {
                 let externalized = self.blobs.externalize_checkpoint(checkpoint)?;
