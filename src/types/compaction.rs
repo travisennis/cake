@@ -1174,13 +1174,13 @@ fn validate_retained_message(retained: &RetainedRecord) -> anyhow::Result<()> {
 
 /// Retained `user_input` pins may name at most one `source_task` provenance.
 ///
-/// Consumer selection resolves the authoritative prompt from the last
-/// `user_input` pin, so pins carrying distinct `source_task` values would make
-/// that choice ambiguous. A task may pin several of its own prompts, as when a
-/// Stop-hook follow-up reuses the task id. Legacy checkpoints predate
-/// `source_task` and may carry several `user_input` pins without it; those
-/// never-expiring pins are deliberately kept readable alongside pins that carry
-/// provenance.
+/// A checkpoint belongs to one task, and that task may pin several of its own
+/// prompts, as when a Stop-hook follow-up reuses the task id. Pins from
+/// different source tasks cannot coexist in a retained tail; consumer
+/// selection still resolves the authoritative prompt from the last
+/// `user_input` pin. Legacy checkpoints predate `source_task` and may carry
+/// several `user_input` pins without it; those never-expiring pins are
+/// deliberately kept readable alongside pins that carry provenance.
 fn validate_user_input_pin_uniqueness(retained: &[RetainedRecord]) -> anyhow::Result<()> {
     let tasks: std::collections::BTreeSet<&str> = retained
         .iter()
