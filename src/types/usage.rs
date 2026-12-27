@@ -140,9 +140,11 @@ impl Usage {
     /// Validate that reported optional detail counters do not exceed their
     /// parent token totals.
     ///
-    /// Called by persisted record validation rather than by [`Usage`]'s own
-    /// `Deserialize`, so raw provider responses that report inconsistent
-    /// details remain decodable before they are normalized or rejected.
+    /// The provider usage mapper normalizes live provider usage before
+    /// persistence, so an out-of-range detail in a persisted record is
+    /// corrupt. Persisted-record validation calls this at decode time rather
+    /// than in [`Usage`]'s own `Deserialize`, which keeps raw provider
+    /// responses decodable until the mapper normalizes them.
     pub(crate) fn validate_details(&self) -> anyhow::Result<()> {
         if let Some(cached_tokens) = self.input_tokens_details.cached_tokens {
             anyhow::ensure!(
