@@ -1172,22 +1172,25 @@ fn validate_retained_message(retained: &RetainedRecord) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// At most one retained `user_input` pin may carry `source_task` provenance.
+/// Retained `user_input` pins may name at most one `source_task` provenance.
 ///
 /// Consumer selection resolves the authoritative prompt from the last
-/// `user_input` pin, so two provenance-bearing pins would make that choice
-/// ambiguous. Legacy checkpoints predate `source_task` and may carry several
-/// `user_input` pins without it; those never-expiring pins are deliberately
-/// kept readable, so only pins with `source_task: Some(_)` are counted.
+/// `user_input` pin, so pins carrying distinct `source_task` values would make
+/// that choice ambiguous. A task may pin several of its own prompts, as when a
+/// Stop-hook follow-up reuses the task id. Legacy checkpoints predate
+/// `source_task` and may carry several `user_input` pins without it; those
+/// never-expiring pins are deliberately kept readable alongside pins that carry
+/// provenance.
 fn validate_user_input_pin_uniqueness(retained: &[RetainedRecord]) -> anyhow::Result<()> {
-    let provenance_pins = retained
+    let tasks: std::collections::BTreeSet<&str> = retained
         .iter()
-        .filter(|record| record.pin == Some(PinReason::UserInput) && record.source_task.is_some())
-        .count();
+        .filter(|record| record.pin == Some(PinReason::UserInput))
+        .filter_map(|record| record.source_task.as_deref())
+        .collect();
     anyhow::ensure!(
-        provenance_pins <= 1,
-        "Compaction checkpoint retained {provenance_pins} user_input pins with source_task \
-         provenance; at most one authoritative user prompt is allowed"
+        tasks.len() <= 1,
+        "Compaction checkpoint retained user_input pins with conflicting source_task values: {}",
+        tasks.into_iter().collect::<Vec<_>>().join(", ")
     );
     Ok(())
 }
