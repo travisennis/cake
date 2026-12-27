@@ -1059,6 +1059,7 @@ impl TranscriptScan {
     fn scan_records(&mut self, file: fs::File, uuid: Uuid) {
         let mut framer = SessionFramer::new(BufReader::new(file));
         let mut sequence = SessionSequence::new();
+        let expected_session_id = uuid.to_string();
         let mut compaction = CompactionRecordTracker::default();
         loop {
             let line = match framer.next_record() {
@@ -1069,7 +1070,13 @@ impl TranscriptScan {
                     return;
                 },
             };
-            match self.scan_line(&line, uuid, &mut sequence, &mut compaction) {
+            match self.scan_line(
+                &line,
+                uuid,
+                &expected_session_id,
+                &mut sequence,
+                &mut compaction,
+            ) {
                 Ok(true) => {},
                 Ok(false) => break,
                 Err(error) => {
@@ -1084,6 +1091,7 @@ impl TranscriptScan {
         &mut self,
         line: &FramedSessionLine,
         uuid: Uuid,
+        expected_session_id: &str,
         sequence: &mut SessionSequence,
         compaction: &mut CompactionRecordTracker,
     ) -> Result<bool, String> {
@@ -1111,7 +1119,7 @@ impl TranscriptScan {
         if !self.check_compaction_record(text, record_type, compaction, line)? {
             return Ok(false);
         }
-        self.consume_transcript_record(&value, record_type, sequence)
+        self.consume_transcript_record(&value, record_type, expected_session_id, sequence)
             .map_err(|error| format!("invalid record on line {}: {error}", line.line_number))?;
         Ok(true)
     }
@@ -1179,8 +1187,16 @@ impl TranscriptScan {
         &mut self,
         value: &Value,
         record_type: &str,
+        expected_session_id: &str,
         sequence: &mut SessionSequence,
     ) -> Result<(), String> {
+        if let Some(found) = string_field(value, "session_id")
+            && found != expected_session_id
+        {
+            return Err(format!(
+                "session_id '{found}' does not match requested session {expected_session_id}"
+            ));
+        }
         let current_task = sequence
             .open_task_id()
             .and_then(|task_id| self.tasks.iter().position(|task| task.task_id == task_id));
@@ -1292,6 +1308,10 @@ impl TranscriptScan {
             self.state = "corrupt";
             self.error =
                 Some("session_meta session_id does not match the requested session".to_string());
+            return;
+        }
+        if let Some(message) = header_snapshot_mismatch(value) {
+            self.mark_corrupt(format!("invalid session_meta snapshot: {message}"));
         }
     }
 
@@ -2557,6 +2577,53 @@ fn sort_slow_operations(operations: &mut [SlowOperationRow]) {
 
 fn increment(map: &mut BTreeMap<String, usize>, key: &str) {
     *map.entry(key.to_string()).or_insert(0) += 1;
+}
+
+fn header_snapshot_mismatch(value: &Value) -> Option<String> {
+    let build_commit = value.get("build_commit").filter(|field| !field.is_null());
+    let build_dirty = value.get("build_dirty").filter(|field| !field.is_null());
+    if build_dirty.is_some() && build_commit.is_none() {
+        return Some("session_meta build_dirty is present without build_commit".to_string());
+    }
+    if let Some(identity) = value
+        .get("provider_identity")
+        .filter(|field| !field.is_null())
+        && let Some(message) = provider_snapshot_mismatch(value, identity)
+    {
+        return Some(message);
+    }
+    let identity = value
+        .get("context_identity")
+        .filter(|field| !field.is_null())?;
+    context_snapshot_mismatch(value, identity)
+}
+
+fn provider_snapshot_mismatch(value: &Value, identity: &Value) -> Option<String> {
+    if let Some(model) = string_field(value, "model")
+        && let Some(identity_model) = string_field(identity, "model")
+        && model != identity_model
+    {
+        return Some(format!(
+            "session_meta model '{model}' does not match provider_identity model '{identity_model}'"
+        ));
+    }
+    let model_config = string_field(value, "model_config")?;
+    let identity_model_config = string_field(identity, "model_config")?;
+    (model_config != identity_model_config).then(|| {
+        format!(
+            "session_meta model_config '{model_config}' does not match provider_identity model_config '{identity_model_config}'"
+        )
+    })
+}
+
+fn context_snapshot_mismatch(value: &Value, identity: &Value) -> Option<String> {
+    let working_directory = string_field(value, "working_directory")?;
+    let identity_working_directory = string_field(identity, "working_directory")?;
+    (working_directory != identity_working_directory).then(|| {
+        format!(
+            "session_meta working_directory '{working_directory}' does not match context_identity working_directory '{identity_working_directory}'"
+        )
+    })
 }
 
 fn string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {

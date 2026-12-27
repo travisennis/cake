@@ -565,12 +565,13 @@ impl CodingAssistant {
         if self.profile.is_none() {
             self.profile.clone_from(&config.profile);
         }
-        if self.sandbox.is_none()
-            && let Some(label) = config.sandbox.as_deref()
-        {
-            self.sandbox = Some(SandboxPolicy::from_str(label, true).map_err(|error| {
+        if let Some(label) = config.sandbox.as_deref() {
+            let policy = SandboxPolicy::from_str(label, true).map_err(|error| {
                 anyhow::anyhow!("Session run config has invalid sandbox policy '{label}': {error}")
-            })?);
+            })?;
+            if self.sandbox.is_none() {
+                self.sandbox = Some(policy);
+            }
         }
         Ok(())
     }

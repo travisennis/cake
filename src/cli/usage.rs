@@ -515,6 +515,7 @@ fn scan_body(
             &mut sequence,
             &mut totals,
             &mut decoder,
+            &header.session_id,
             &mut compaction,
         )? {
             partial_tail = Some(warning);
@@ -534,6 +535,7 @@ fn scan_line(
     sequence: &mut SessionSequence,
     totals: &mut BodyTotals,
     decoder: &mut SessionRecordDecoder,
+    session_id: &str,
     compaction: &mut CompactionRecordTracker,
 ) -> anyhow::Result<Option<String>> {
     let Some(text) = line.text.as_deref() else {
@@ -559,6 +561,15 @@ fn scan_line(
         },
     };
     for record in parsed {
+        if let Some(found) = record.session_id()
+            && found != session_id
+        {
+            return Err(anyhow::anyhow!(
+                "invalid session record on line {}: session_id '{}' does not match session {session_id}",
+                line.line_number,
+                found
+            ));
+        }
         compaction.observe_record(&record).map_err(|error| {
             anyhow::anyhow!(
                 "invalid compaction record on line {}: {error:#}",

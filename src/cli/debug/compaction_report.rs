@@ -918,8 +918,19 @@ fn load_session(data_dir: &DataDir, uuid: Uuid) -> Result<Session, CompactionDia
             ));
         },
     }
-    Session::load(&path)
-        .map_err(|error| CompactionDiagnosticError::Corrupt(session_id, format!("{error:#}")))
+    let session = Session::load(&path).map_err(|error| {
+        CompactionDiagnosticError::Corrupt(session_id.clone(), format!("{error:#}"))
+    })?;
+    if session.id != uuid {
+        return Err(CompactionDiagnosticError::Corrupt(
+            session_id,
+            format!(
+                "session_meta session_id '{}' does not match requested session {uuid}",
+                session.id
+            ),
+        ));
+    }
+    Ok(session)
 }
 
 fn hydrate_session(session: &mut Session, data_dir: &DataDir, uuid: Uuid) -> HydrationReport {
