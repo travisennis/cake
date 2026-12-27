@@ -229,6 +229,37 @@ pub enum TaskCompleteSubtype {
     LimitExceeded,
 }
 
+impl TaskCompleteSubtype {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::ErrorDuringExecution => "error_during_execution",
+            Self::ErrorOutputSchema => "error_output_schema",
+            Self::Interrupted => "interrupted",
+            Self::CutOff => "cut_off",
+            Self::LimitExceeded => "limit_exceeded",
+        }
+    }
+
+    const fn allows_result(self) -> bool {
+        matches!(self, Self::Success | Self::LimitExceeded)
+    }
+
+    const fn allows_error(self) -> bool {
+        matches!(
+            self,
+            Self::ErrorDuringExecution
+                | Self::ErrorOutputSchema
+                | Self::CutOff
+                | Self::LimitExceeded
+        )
+    }
+
+    const fn allows_limit(self) -> bool {
+        matches!(self, Self::LimitExceeded)
+    }
+}
+
 /// Outcome of a completed task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskOutcome {
@@ -372,8 +403,60 @@ impl OwnedTaskOutcomeFields {
         if self.is_error.is_none() && self.success.is_none() {
             return Err(E::custom("task completion outcome requires is_error"));
         }
+        self.validate_fields()
+    }
+
+    fn validate_fields<E: serde::de::Error>(&self) -> Result<(), E> {
+        reject_unexpected_field::<E>(
+            self.result.is_some(),
+            self.subtype.allows_result(),
+            self.subtype,
+            "result",
+        )?;
+        reject_unexpected_field::<E>(
+            self.error.is_some(),
+            self.subtype.allows_error(),
+            self.subtype,
+            "error",
+        )?;
+        reject_unexpected_field::<E>(
+            self.limit.is_some(),
+            self.subtype.allows_limit(),
+            self.subtype,
+            "limit",
+        )?;
+        self.validate_limit_key()
+    }
+
+    fn validate_limit_key<E: serde::de::Error>(&self) -> Result<(), E> {
+        if self.subtype != TaskCompleteSubtype::LimitExceeded {
+            return Ok(());
+        }
+        if let Some(limit) = self.limit.as_deref()
+            && !matches!(limit, "max_turns" | "max_tool_calls")
+        {
+            return Err(E::custom(format!(
+                "task completion limit_exceeded outcome requires limit to be max_turns or \
+                 max_tool_calls, found '{limit}'"
+            )));
+        }
         Ok(())
     }
+}
+
+fn reject_unexpected_field<E: serde::de::Error>(
+    present: bool,
+    allowed: bool,
+    subtype: TaskCompleteSubtype,
+    field: &str,
+) -> Result<(), E> {
+    if present && !allowed {
+        return Err(E::custom(format!(
+            "task completion {} outcome does not allow {field}",
+            subtype.label()
+        )));
+    }
+    Ok(())
 }
 
 fn required_task_field<E: serde::de::Error>(
