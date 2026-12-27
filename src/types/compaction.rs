@@ -1411,6 +1411,7 @@ impl CompactionData {
             validate_retained_message(retained)?;
             retained.validate_provenance()?;
         }
+        validate_user_input_pin_uniqueness(&self.retained)?;
         validate_complete_pairing(&self.retained)
     }
 
@@ -2081,6 +2082,29 @@ fn validate_retained_message(retained: &RetainedRecord) -> anyhow::Result<()> {
         !message.undelivered,
         "Compaction checkpoint retained a message marked undelivered; audit-only prompts \
          cannot enter retained history"
+    );
+    Ok(())
+}
+
+/// Retained `user_input` pins may name at most one `source_task` provenance.
+///
+/// A checkpoint belongs to one task, and that task may pin several of its own
+/// prompts, as when a Stop-hook follow-up reuses the task id. Pins from
+/// different source tasks cannot coexist in a retained tail; consumer
+/// selection still resolves the authoritative prompt from the last
+/// `user_input` pin. Legacy checkpoints predate `source_task` and may carry
+/// several `user_input` pins without it; those never-expiring pins are
+/// deliberately kept readable alongside pins that carry provenance.
+fn validate_user_input_pin_uniqueness(retained: &[RetainedRecord]) -> anyhow::Result<()> {
+    let tasks: std::collections::BTreeSet<&str> = retained
+        .iter()
+        .filter(|record| record.pin == Some(PinReason::UserInput))
+        .filter_map(|record| record.source_task.as_deref())
+        .collect();
+    anyhow::ensure!(
+        tasks.len() <= 1,
+        "Compaction checkpoint retained user_input pins with conflicting source_task values: {}",
+        tasks.into_iter().collect::<Vec<_>>().join(", ")
     );
     Ok(())
 }
