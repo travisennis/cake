@@ -193,11 +193,22 @@ impl MacOsSandbox {
             "^/private/tmp/com\\.apple\\.launchd\\..*/Listeners$",
         );
         if let Some(sock_path) = ssh_auth_sock_path() {
-            for path in resolved_path_variants(&sock_path) {
-                profile.allow_literal("file-read* file-write*", &path);
+            let SshAgentGrants {
+                socket_paths,
+                symlink_paths,
+            } = ssh_agent_grants(&sock_path);
+            let mut read_only = std::collections::BTreeSet::new();
+            for path in socket_paths.iter().chain(&symlink_paths) {
                 if let Some(parent) = path.parent() {
-                    profile.allow_literal("file-read*", parent);
+                    read_only.insert(parent.to_path_buf());
                 }
+            }
+            read_only.extend(symlink_paths);
+            for path in &socket_paths {
+                profile.allow_literal("file-read* file-write*", path);
+            }
+            for path in read_only {
+                profile.allow_literal("file-read*", &path);
             }
         }
         profile.blank();
@@ -432,20 +443,84 @@ fn ssh_auth_sock_path() -> Option<PathBuf> {
     metadata.file_type().is_socket().then_some(path)
 }
 
-/// Return `path` plus its canonical spelling when the two differ.
+/// Maximum symlink hops followed while resolving an SSH agent socket.
+const SSH_AGENT_SYMLINK_LIMIT: usize = 32;
+
+struct SshAgentGrants {
+    socket_paths: Vec<PathBuf>,
+    symlink_paths: Vec<PathBuf>,
+}
+
+/// Return the socket spellings and intermediate symlink paths that the
+/// macOS SSH agent profile must allow.
 ///
-/// Seatbelt matches resolved vnode paths, while `SSH_AUTH_SOCK` and the
-/// conventional agent paths can spell the macOS `/tmp` and `/var/run`
-/// symlinks literally. Emitting both spellings keeps the socket reachable
-/// without widening the grant to a directory.
-fn resolved_path_variants(path: &Path) -> Vec<PathBuf> {
-    let mut paths = vec![path.to_path_buf()];
+/// `SSH_AUTH_SOCK` can reach the socket through multiple symlink hops, such
+/// as per-session links managed by an agent router. Seatbelt checks each link
+/// during path resolution, so every intermediate link needs read-only access
+/// plus traversal of its parent directory; only the original and canonical
+/// socket spellings receive write access. The walk is bounded to avoid
+/// following a racing loop.
+fn ssh_agent_grants(path: &Path) -> SshAgentGrants {
+    let mut socket_paths = vec![path.to_path_buf()];
     if let Ok(resolved) = path.canonicalize()
         && resolved != path
     {
-        paths.push(resolved);
+        socket_paths.push(resolved);
     }
-    paths
+
+    let mut symlink_paths = Vec::new();
+    let mut seen: std::collections::BTreeSet<PathBuf> = socket_paths.iter().cloned().collect();
+    if let Some(normalized) = normalized_symlink_path(path)
+        && seen.insert(normalized.clone())
+    {
+        symlink_paths.push(normalized);
+    }
+    let Ok(first_target) = std::fs::read_link(path) else {
+        return SshAgentGrants {
+            socket_paths,
+            symlink_paths,
+        };
+    };
+    let mut current = resolve_symlink_target(path, first_target);
+    for _ in 0..SSH_AGENT_SYMLINK_LIMIT {
+        let Ok(target) = std::fs::read_link(&current) else {
+            break;
+        };
+        if !seen.insert(current.clone()) {
+            break;
+        }
+        symlink_paths.push(current.clone());
+        if let Some(normalized) = normalized_symlink_path(&current)
+            && seen.insert(normalized.clone())
+        {
+            symlink_paths.push(normalized);
+        }
+        current = resolve_symlink_target(&current, target);
+    }
+
+    SshAgentGrants {
+        socket_paths,
+        symlink_paths,
+    }
+}
+
+/// Return `path` with symlinks in its parent resolved and its final component
+/// left untouched, so an intermediate link can be named by the vnode path
+/// Seatbelt evaluates.
+fn normalized_symlink_path(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?.canonicalize().ok()?;
+    Some(parent.join(path.file_name()?))
+}
+
+/// Resolve a symlink target relative to the link's parent when needed.
+fn resolve_symlink_target(link: &Path, target: PathBuf) -> PathBuf {
+    if target.is_absolute() {
+        return target;
+    }
+    match link.parent() {
+        Some(parent) => parent.join(target),
+        None => target,
+    }
 }
 
 struct SeatbeltProfileBuilder {
