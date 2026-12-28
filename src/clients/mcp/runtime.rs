@@ -229,17 +229,6 @@ pub enum McpReconnectError {
     Busy,
 }
 
-/// Terminal outcome of one explicit reconnect attempt.
-#[derive(Debug)]
-pub enum McpReconnectOutcome {
-    /// The server connected with this snapshot.
-    Reconnected(McpServer),
-    /// The attempt failed and kept the preserved definition.
-    Failed(McpConnectionFailure),
-    /// The server changed state before the attempt acquired its gate.
-    NotFailed,
-}
-
 struct ReconnectBusy {
     connection: Arc<McpConnection>,
 }
@@ -261,28 +250,22 @@ pub struct McpReconnectAttempt {
 
 impl McpReconnectAttempt {
     /// Run the reconnect with the preserved startup definition.
-    pub async fn run(self) -> McpReconnectOutcome {
+    pub async fn run(self) {
         let _gate = self.connection.gate.lock().await;
-        let current = self.connection.state();
-        if let McpConnectionState::Connected(server) = current {
-            return McpReconnectOutcome::Reconnected((*server).clone());
-        }
-        if !matches!(current, McpConnectionState::Failed(_)) {
-            return McpReconnectOutcome::NotFailed;
+        if !matches!(self.connection.state(), McpConnectionState::Failed(_)) {
+            return;
         }
         match connect_server(&self.config, &self.cwd).await {
             Ok(server) => {
                 self.connection
-                    .set_state(McpConnectionState::Connected(Arc::new(server.clone())));
+                    .set_state(McpConnectionState::Connected(Arc::new(server)));
                 watch_connection(&self.connection, &self.config, &self.runtime.status_tx);
                 self.runtime.notify_status_change();
-                McpReconnectOutcome::Reconnected(server)
             },
             Err(failure) => {
                 self.connection
-                    .set_state(McpConnectionState::Failed(failure.clone()));
+                    .set_state(McpConnectionState::Failed(failure));
                 self.runtime.notify_status_change();
-                McpReconnectOutcome::Failed(failure)
             },
         }
     }
@@ -557,6 +540,10 @@ fn watch_connection(
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
+        return;
+    }
+    if connection.mark_lost_if_closed(config) {
+        bump_status(status_tx);
         return;
     }
     let client = Arc::clone(&server.client);

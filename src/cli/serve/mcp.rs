@@ -8,12 +8,11 @@ use tokio::task::AbortHandle;
 
 use crate::cli::serve::{ServeFrame, emit, serve_error};
 use crate::clients::mcp::{
-    McpReconnectError, McpReconnectOutcome, McpRuntime, McpServerState, McpServerStatus,
+    McpFailureReason, McpReconnectError, McpRuntime, McpServerState, McpServerStatus,
 };
 
 pub(super) struct ReconnectEvent {
     pub(super) server: String,
-    pub(super) outcome: McpReconnectOutcome,
 }
 
 pub(super) struct ServeMcp {
@@ -87,11 +86,8 @@ impl ServeMcp {
                 let name = server.to_string();
                 let task_name = name.clone();
                 let handle = tokio::spawn(async move {
-                    let outcome = attempt.run().await;
-                    drop(sender.send(ReconnectEvent {
-                        server: name,
-                        outcome,
-                    }));
+                    attempt.run().await;
+                    drop(sender.send(ReconnectEvent { server: name }));
                 });
                 self.reconnect_tasks
                     .insert(task_name, handle.abort_handle());
@@ -109,35 +105,18 @@ impl ServeMcp {
         if !self.sync_statuses()? {
             return Ok(false);
         }
-        let frame = match event.outcome {
-            McpReconnectOutcome::Reconnected(server) => ServeFrame::McpReconnectResult {
-                server: server.name,
-                state: McpServerState::Ready,
-                reason: None,
-                hint: None,
+        let frame = match self.published.get(&event.server) {
+            Some(status) => ServeFrame::McpReconnectResult {
+                server: status.server.clone(),
+                state: status.state,
+                reason: status.reason,
+                hint: status.hint.clone(),
             },
-            McpReconnectOutcome::Failed(failure) => ServeFrame::McpReconnectResult {
-                server: failure.server().to_string(),
+            None => ServeFrame::McpReconnectResult {
+                server: event.server,
                 state: McpServerState::Unavailable,
-                reason: Some(failure.reason_code()),
-                hint: failure.hint().map(str::to_string),
-            },
-            McpReconnectOutcome::NotFailed => {
-                let status = self.status_for(&event.server);
-                match status {
-                    Some(status) => ServeFrame::McpReconnectResult {
-                        server: status.server,
-                        state: status.state,
-                        reason: status.reason,
-                        hint: status.hint,
-                    },
-                    None => ServeFrame::McpReconnectResult {
-                        server: event.server,
-                        state: McpServerState::Deferred,
-                        reason: None,
-                        hint: None,
-                    },
-                }
+                reason: Some(McpFailureReason::ConnectionLost.as_str()),
+                hint: None,
             },
         };
         emit(&frame)
@@ -147,15 +126,6 @@ impl ServeMcp {
         for (_, handle) in self.reconnect_tasks.drain() {
             handle.abort();
         }
-    }
-
-    fn status_for(&self, server: &str) -> Option<McpServerStatus> {
-        self.runtime.as_ref().and_then(|runtime| {
-            runtime
-                .statuses()
-                .into_iter()
-                .find(|status| status.server == server)
-        })
     }
 }
 

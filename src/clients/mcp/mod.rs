@@ -30,8 +30,7 @@ pub use activation::McpToolState;
 pub use client::{McpClient, ToolListChangeMode};
 pub use failure::{McpConnectionFailure, McpFailureReason, McpFailureStage};
 pub use runtime::{
-    McpReconnectError, McpReconnectOutcome, McpRuntime, McpRuntimeEntry, McpServerState,
-    McpServerStatus,
+    McpReconnectError, McpRuntime, McpRuntimeEntry, McpServerState, McpServerStatus,
 };
 
 use crate::clients::mcp::failure::ConnectFailure;
