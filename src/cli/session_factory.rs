@@ -15,6 +15,7 @@ use crate::cli::run_mode::{RunMode, SessionPersistencePlan};
 use crate::clients::mcp::{McpRuntime, McpServer};
 use crate::clients::{Agent, ToolContext};
 use crate::config::provider_identity::{self, SessionProviderIdentityCheck};
+use crate::config::proxy::ProxyRoute;
 use crate::config::settings::{ResolvedImagePolicy, SkillSettings};
 use crate::config::skills::Skill;
 use crate::config::toolbox::ToolboxTool;
@@ -296,7 +297,8 @@ impl crate::CodingAssistant {
         provider_identity: ProviderIdentity,
         session_model_change_override: bool,
     ) -> anyhow::Result<SessionAssembly<'a>> {
-        let resolved = ResolvedModelConfig::resolve(self.apply_cli_overrides_to_config(config))?;
+        let resolved = ResolvedModelConfig::resolve(self.apply_cli_overrides_to_config(config))?
+            .with_proxy(inputs.proxy.cloned());
         let initial_messages = inputs.initial_messages(
             resolved.model_config.supports_images,
             resolved.model_config.context_window,
@@ -482,6 +484,7 @@ pub struct RunInputs<'a> {
     pub mcp_servers: &'a [McpServer],
     pub mcp_runtime: Option<&'a Arc<McpRuntime>>,
     pub tools_enabled: Option<&'a [String]>,
+    pub proxy: Option<&'a ProxyRoute>,
     pub include_runtime_context: bool,
     pub include_project_prompt: bool,
     pub task_id: uuid::Uuid,

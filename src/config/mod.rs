@@ -23,6 +23,7 @@ pub mod model;
 pub mod output_schema;
 pub mod owner_only;
 pub mod provider_identity;
+pub mod proxy;
 pub mod session;
 pub mod session_jsonl;
 pub mod session_paths;
@@ -48,6 +49,8 @@ pub use hooks::{HookSource, HooksLoader};
 pub use model::{ModelConfig, ReasoningEffort, ResolvedModelConfig};
 #[doc(inline)]
 pub use output_schema::{OutputSchema, OutputSchemaError};
+#[doc(inline)]
+pub use proxy::{ProxyRequestClass, ProxyRoute};
 #[doc(inline)]
 pub use session::{
     LegacySessionWriteError, Session, SessionLiveness, SessionWriter, probe_session_liveness,

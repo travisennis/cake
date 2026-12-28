@@ -4,6 +4,8 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::config::proxy::{ProxyRequestClass, ProxyRoute};
+
 /// Provider-specific strategy selected for a model configuration.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ModelProvider {
@@ -201,6 +203,9 @@ pub struct ResolvedModelConfig {
     pub model_config: ModelConfig,
     /// The resolved API key value
     pub api_key: String,
+    /// The selected transport route for request classes configured through
+    /// `[proxy]`. Absent sends every request to the configured endpoint.
+    pub proxy: Option<ProxyRoute>,
 }
 
 impl fmt::Debug for ResolvedModelConfig {
@@ -209,6 +214,7 @@ impl fmt::Debug for ResolvedModelConfig {
         f.debug_struct("ResolvedModelConfig")
             .field("model_config", &self.model_config)
             .field("api_key", &"<redacted>")
+            .field("proxy", &self.proxy)
             .finish()
     }
 }
@@ -234,7 +240,27 @@ impl ResolvedModelConfig {
         Ok(Self {
             model_config: config,
             api_key,
+            proxy: None,
         })
+    }
+
+    /// Attach the configured selective proxy route to this resolved config.
+    #[must_use]
+    pub fn with_proxy(mut self, proxy: Option<ProxyRoute>) -> Self {
+        self.proxy = proxy;
+        self
+    }
+
+    /// The transport base URL for one request class.
+    ///
+    /// A selected `[proxy]` route replaces only the transport destination; the
+    /// configured `base_url` stays the provider identity.
+    #[must_use]
+    pub fn base_url_for(&self, class: ProxyRequestClass) -> &str {
+        match &self.proxy {
+            Some(route) if route.routes(class) => route.url(),
+            _ => &self.model_config.base_url,
+        }
     }
 }
 

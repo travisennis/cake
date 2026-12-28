@@ -17,6 +17,7 @@ use crate::clients::response_stall::{
 use crate::clients::retry::{self, HttpFailure, RequestOverrides, RetryPolicy, RetryStatus};
 use crate::clients::termination::{self, IntendedLimits, TerminationOutcome, TurnEvidence};
 use crate::config::model::ResolvedModelConfig;
+use crate::config::proxy::ProxyRequestClass;
 use crate::session_telemetry::{
     AgentRunnerTelemetryEvent, ApiAttemptInFlightTelemetry, ApiAttemptPhase, ApiAttemptTelemetry,
     CompensationEventTelemetry, CompensationKind, RequestOverridesSnapshot,
@@ -435,8 +436,13 @@ impl AgentRunner {
     ) -> anyhow::Result<reqwest::Response> {
         match tokio::time::timeout(
             self.stall_window,
-            self.backend
-                .send_request_json(client, config, session_id, request),
+            self.backend.send_request_json(
+                client,
+                config,
+                session_id,
+                request,
+                ProxyRequestClass::Reuse,
+            ),
         )
         .await
         {
@@ -521,11 +527,12 @@ impl AgentRunner {
         session_id: uuid::Uuid,
         request: &TurnRequest<'_>,
         overrides: &RequestOverrides,
+        class: ProxyRequestClass,
     ) -> anyhow::Result<reqwest::Response> {
         match tokio::time::timeout(
             self.stall_window,
             self.backend
-                .send_request(client, session_id, request, overrides),
+                .send_request(client, session_id, request, overrides, class),
         )
         .await
         {
@@ -550,6 +557,7 @@ impl AgentRunner {
         mut delta_sink: Option<&mut dyn ProviderStreamSink>,
     ) -> anyhow::Result<TurnResult> {
         state.begin_turn(request.config, self.http_client());
+        let request_class = state.identity.proxy_request_class();
 
         loop {
             if let Some(check) = before_attempt {
@@ -570,6 +578,7 @@ impl AgentRunner {
                     session_id,
                     request,
                     &state.overrides,
+                    request_class,
                 )
                 .await;
             let request_ms = in_flight.request_ms();

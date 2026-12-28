@@ -15,6 +15,7 @@ use crate::clients::retry::RequestOverrides;
 use crate::clients::tools::Tool;
 use crate::clients::{chat_completions, responses};
 use crate::config::model::ResolvedModelConfig;
+use crate::config::proxy::ProxyRequestClass;
 use crate::session_telemetry::ResponsesFailedMetadata;
 use crate::types::{
     ApiAttemptTerminalClass, ConversationItem, InputTokensDetails, OutputTokensDetails,
@@ -206,8 +207,9 @@ impl Backend {
         config: &ResolvedModelConfig,
         session_id: uuid::Uuid,
         request: Vec<u8>,
+        class: ProxyRequestClass,
     ) -> anyhow::Result<reqwest::Response> {
-        let request = self.build_http_request(client, config, session_id, request);
+        let request = self.build_http_request(client, config, session_id, request, class);
         request.send().await.map_err(|error| {
             let error = anyhow::Error::new(error);
             match crate::clients::tls::trust_hint(&error) {
@@ -223,14 +225,15 @@ impl Backend {
         session_id: uuid::Uuid,
         request: &TurnRequest<'_>,
         overrides: &RequestOverrides,
+        class: ProxyRequestClass,
     ) -> anyhow::Result<reqwest::Response> {
         if let Some(body) = request.body {
             return self
-                .send_request_json(client, request.config, session_id, body.to_vec())
+                .send_request_json(client, request.config, session_id, body.to_vec(), class)
                 .await;
         }
         let body = self.build_request_json(request, overrides)?;
-        self.send_request_json(client, request.config, session_id, body)
+        self.send_request_json(client, request.config, session_id, body, class)
             .await
     }
 
@@ -264,11 +267,12 @@ impl Backend {
         config: &ResolvedModelConfig,
         session_id: uuid::Uuid,
         request: Vec<u8>,
+        class: ProxyRequestClass,
     ) -> reqwest::RequestBuilder {
         let strategy = ProviderStrategy::from_config(config);
         let url = format!(
             "{}{}",
-            config.model_config.base_url.trim_end_matches('/'),
+            config.base_url_for(class).trim_end_matches('/'),
             self.api_path()
         );
         debug!(target: "cake", "{url}");

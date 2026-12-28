@@ -23,7 +23,7 @@ Model definitions are global-only. A project settings file may select a global `
 Project `.cake/` configuration has three trust classes:
 
 - **Low-authority** settings load without a trust record: `default_model` and profile `default_model` naming a global model, profile selection and non-authority profile overlays, `[tools].enabled` when it only narrows, `[limits]`, `[images]`, `[compaction]` except `summary_instructions_file`, project `AGENTS.md`, and skills under the default project roots. These can change behavior or cost but cannot add filesystem authority, execute code, read arbitrary host files, or select a new provider endpoint.
-- **Authority-bearing** settings require an explicit trust record: `directories`, `[sandbox].read_only` and `[sandbox].writable`, `[tools.bash].gates`, every `[gates.<name>]` table, the legacy `[tools.bash.judge]` table, `system_prompt`, `skills.path`, `[compaction].summary_instructions_file`, `.cake/hooks.json`, `.cake/hooks.local.json`, `.cake/mcp.json`, and every file under `.cake/tools/`. The same keys inside a project profile overlay, including `[profiles.<name>.compaction].summary_instructions_file`, also require trust.
+- **Authority-bearing** settings require an explicit trust record: `directories`, `[sandbox].read_only` and `[sandbox].writable`, `[tools.bash].gates`, every `[gates.<name>]` table, the legacy `[tools.bash.judge]` table, `system_prompt`, `skills.path`, `[compaction].summary_instructions_file`, `[proxy]`, `.cake/hooks.json`, `.cake/hooks.local.json`, `.cake/mcp.json`, and every file under `.cake/tools/`. The same keys inside a project profile overlay, including `[profiles.<name>.compaction].summary_instructions_file`, also require trust.
 - **Model definitions** are user-owned global configuration. A project cannot define a `[[models]]` entry; move it to `<config>/cake/settings.toml` and select it by name.
 
 The trust record is a versioned SHA-256 manifest of the project `.cake/` tree stored at `<config>/cake/trust/<project-key>.json`. It is owner-only (`0600`, parent `0700`), keyed to the canonical project root, and revalidated on every invocation. A changed, added, removed, or executable-bit-changed file invalidates it, so any authority-bearing `.cake/` edit requires `cake trust` again. A new worktree has a different canonical root and starts untrusted. Generated `.cake/worktrees/` directories are not configuration and are excluded from the manifest.
@@ -71,7 +71,7 @@ cake --profile review debug config --sandbox read-only --add-dir../shared
 cake debug config --skills debugging-cake --tools Read
 ```
 
-The report covers the settings sources and whether project authority was applied, the effective directories, sandbox lists, skill selection, tool selection, limits, images, and judge settings; the selected profile and model, including the credential environment variable name and whether it is present, never its value; the selected system prompt source and path, never its body; the project trust state, mode, authority-bearing files and keys, and manifest changes; the sandbox policy and effective grant counts; the built-in tool set after model, sandbox, and selection filters; selected and filtered skills with diagnostics; hook sources and group metadata with command text omitted; and toolbox directories with executable candidates and no `describe` call. Run `cake debug grants` when you need every grant source and the complete read-only set.
+The report covers the settings sources and whether project authority was applied, the effective directories, sandbox lists, skill selection, tool selection, limits, images, proxy routing, and judge settings; the selected profile and model, including the credential environment variable name and whether it is present, never its value; the selected system prompt source and path, never its body; the project trust state, mode, authority-bearing files and keys, and manifest changes; the sandbox policy and effective grant counts; the built-in tool set after model, sandbox, and selection filters; selected and filtered skills with diagnostics; hook sources and group metadata with command text omitted; and toolbox directories with executable candidates and no `describe` call. Run `cake debug grants` when you need every grant source and the complete read-only set.
 
 Inspection never resolves a provider credential, calls a provider, runs a hook, gate, MCP server, or toolbox executable, creates a configured writable directory or the user skill root, or opens a session. Untrusted project authority is reported but not applied; `--trust-project` accepts it for one report, and `--no-project-config` omits it. Local `--sandbox`, `--add-dir`, `--skills`, `--no-skills`, `--tools`, `--no-tools`, and `--toolbox` flags describe a one-run choice without changing defaults.
 
@@ -406,6 +406,32 @@ cake debug compaction --session 550e8400-e29b-41d4-a716-446655440000 --json | jq
 
 `cake debug compaction` reports the configured and effective policy, defaults and hard limits, legacy alias precedence, the static strategy prediction and compatibility rules, runtime-only checks, every scheduling point and its budget, recovery headroom, suppression and next-task retry rules, no-op and no-fit behavior, and automatic-continuation versus safe-stop outcomes. Diagnostics run independently of `enabled`, so a disabled policy is still validated and explained. The configuration `strategy` fields (`separate_summarizer_configured`, `static_resolution`, and predicted `strategy_fallback`) are static predictions; native output-schema constraints, forced tool choice, live prefix fit, provider pressure, and summary backend credentials are listed in `runtime_checks` and can change the actual outcome. A configured `summarizer_profile` remains visible even when the profile resolves to no override. With `--session`, the command reads one stored session without locking, repairing, or
 mutating it, correlates lifecycle records by `checkpoint_id`, separates observed provider usage from estimates and unavailable live state, restores persisted retry evidence with the same rules as resume, computes projection decisions, and reports each operation's summary-instruction provenance (`builtin`, `custom` with its SHA-256, or unknown); operation `strategy` and `strategy_fallback` are the recorded actual values. It calls no model or provider, and its report never includes prompt text, summary text, credentials, or payload bytes. `--json` emits one diagnostic document; see [Diagnostic payloads](integrations.md#diagnostic-payloads). Policy, window, hydration, projection, and incomplete-operation findings are warnings and exit `0`; invalid or missing session identity exits `3`; corrupt or unreadable sessions exit `1`.
+
+## Recording proxy
+
+The optional `[proxy]` section sends selected provider requests through a local recording proxy such as `cake-proxy`. It replaces only the transport destination: the model entry, API key, provider headers, request body, provider identity snapshot, and session pinning stay unchanged, so a proxied session resumes and its captured requests are reused exactly like an unproxied one. Use it to inspect selected traffic without routing every request from a session through the proxy.
+
+```toml
+[proxy]
+url = "http://127.0.0.1:8787/v1"
+requests = ["compaction", "reuse"]
+```
+
+`url` is the proxy's base URL in the same shape as a model `base_url`; Cake appends `/chat/completions` or `/responses`. It must be a loopback `http://` URL (`127.0.0.1`, `::1`, or `localhost`) with no embedded credentials, query, or fragment, because provider requests carry credentials and `cake-proxy`'s listener is unauthenticated. `requests` selects request classes:
+
+- `main` --- normal agent turns in one-shot and served sessions, including read-only rebuilds.
+- `compaction` --- automatic compaction checkpoint summary requests, including continuation and corrective summary requests.
+- `reuse` --- exact captured-request sends from `--reuse-last-request`, including the one semantic-continuation retry. This is the request `cake-suggest` sends.
+
+Omit `requests` to route all three classes; `requests = []` routes none. The proxy must be running before a selected request is sent; a connection failure is reported as the provider transport error. Start one proxy per upstream, for example:
+
+```sh
+cake-proxy -upstream https://opencode.ai/inference/go/openai/v1
+```
+
+A `[proxy]` route is not a replacement for a proxy-backed `[[models]]` entry. A model entry or profile whose `base_url` is the proxy makes the proxy endpoint the session's pinned provider identity, so resuming needs that same entry and `--reuse-last-request` rejects captures taken against a different identity. A `[proxy]` route keeps the original identity and selects only which requests travel through the proxy.
+
+`[proxy]` is authority-bearing configuration: a project file's `[proxy]` section applies only after `cake trust`. `cake debug config` reports the resolved `url` and the selected request classes.
 
 ## Tool selection
 

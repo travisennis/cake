@@ -13,6 +13,7 @@ use crate::config::model::{
     ApiType, ModelConfig, ModelProvider, ProviderHeaders, ReasoningEffort, ResolvedModelConfig,
     default_stream,
 };
+use crate::config::proxy::{ProxyRoute, ProxySettings};
 use crate::config::skills::SkillConfig;
 use crate::config::trust::{
     AuthorityKind, AuthoritySource, ConfigLoadError, ProjectConfigMode, ProjectConfigSnapshot,
@@ -422,6 +423,9 @@ pub struct Settings {
     /// Adaptive automatic compaction policy.
     #[serde(default)]
     pub compaction: Option<CompactionSettingsOverlay>,
+    /// Selective provider-request routing through a local recording proxy.
+    #[serde(default)]
+    pub proxy: Option<ProxySettings>,
 }
 
 impl Settings {
@@ -446,6 +450,7 @@ impl Settings {
         if let Some(compaction) = &mut stripped.compaction {
             compaction.summary_instructions_file = None;
         }
+        stripped.proxy = None;
         for profile in stripped.profiles.values_mut() {
             profile.gates.clear();
             profile.directories.clear();
@@ -523,6 +528,9 @@ impl ProjectAuthority {
             .is_some_and(|compaction| compaction.summary_instructions_file.is_some())
         {
             keys.push("[compaction].summary_instructions_file".to_string());
+        }
+        if settings.proxy.is_some() {
+            keys.push("[proxy]".to_string());
         }
         keys
     }
@@ -1842,6 +1850,8 @@ pub struct LoadedSettings {
     /// Effective `default_model` for every named profile after profile
     /// overlays, used by `[compaction] profile`.
     pub profile_default_models: HashMap<String, Option<String>>,
+    /// Effective `[proxy]` route for selected provider request classes.
+    pub proxy: Option<ProxyRoute>,
     /// Warnings about unrecognized keys in settings files, one per issue and
     /// already formatted with the source file path. Unrecognized keys are
     /// ignored (existing behavior); these warnings surface them instead of
@@ -1909,7 +1919,9 @@ impl LoadedSettings {
                 if let Some(effort) = reasoning_effort {
                     config.reasoning_effort = Some(effort);
                 }
-                Ok(Some(ResolvedModelConfig::resolve(config)?))
+                Ok(Some(
+                    ResolvedModelConfig::resolve(config)?.with_proxy(self.proxy.clone()),
+                ))
             },
         }
     }
@@ -2238,6 +2250,9 @@ pub enum SettingsError {
     #[error("Invalid gate configuration: {message}")]
     InvalidGateConfiguration { message: String },
 
+    #[error("Invalid [proxy] configuration: {message}")]
+    InvalidProxyConfiguration { message: String },
+
     #[error("Failed to parse settings file: {0}")]
     ParseError(#[from] toml::de::Error),
 
@@ -2465,7 +2480,12 @@ impl SettingsLoader {
         Self::validate_compaction_summarizer(&acc)?;
         Self::validate_judge_model(&acc, no_gate)?;
         Self::validate_gate_configuration(&acc, no_gate)?;
-        Ok(acc.into_loaded())
+        let proxy = ProxyRoute::from_settings(acc.proxy.as_ref()).map_err(|error| {
+            SettingsError::InvalidProxyConfiguration {
+                message: error.to_string(),
+            }
+        })?;
+        Ok(acc.into_loaded(proxy))
     }
 
     fn merge_source(
@@ -2678,6 +2698,9 @@ impl SettingsLoader {
             );
         }
         acc.compaction.merge(settings.compaction.clone());
+        if settings.proxy.is_some() {
+            acc.proxy.clone_from(&settings.proxy);
+        }
         for (name, profile) in &settings.profiles {
             acc.profiles
                 .entry(name.clone())
@@ -3000,6 +3023,7 @@ struct SettingsAccumulator {
     images: ImagesSettingsOverlay,
     compaction: CompactionSettingsOverlay,
     compaction_summary_instructions_source: Option<CompactionSummaryInstructionsSource>,
+    proxy: Option<ProxySettings>,
     warnings: Vec<String>,
 }
 
@@ -3080,7 +3104,7 @@ impl SettingsAccumulator {
     }
 
     /// Convert the accumulated merge state into the final [`LoadedSettings`].
-    fn into_loaded(self) -> LoadedSettings {
+    fn into_loaded(self, proxy: Option<ProxyRoute>) -> LoadedSettings {
         let profile_default_models = self
             .profiles
             .iter()
@@ -3120,6 +3144,7 @@ impl SettingsAccumulator {
             compaction_summary_instructions_file,
             compaction_summary_instructions_source,
             profile_default_models,
+            proxy,
             warnings: self.warnings,
         }
     }

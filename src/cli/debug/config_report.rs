@@ -31,7 +31,7 @@ use crate::config::skills::{
     SkillCatalog, SkillConfig, SkillDiagnostic, discover_skills_with_paths, parse_skill_path_list,
 };
 use crate::config::trust::{HookFileSource, ProjectConfigMode, ProjectTrustReport};
-use crate::config::{ModelDefinition, SettingsLoader};
+use crate::config::{ModelDefinition, ProxyRequestClass, ProxyRoute, SettingsLoader};
 use crate::prompts::{ResolvedSystemPromptSource, resolve_system_prompt_source};
 use serde::Serialize;
 use serde_json::json;
@@ -183,6 +183,7 @@ struct SettingsSnapshot {
     limits: LimitsSnapshot,
     images: ImagesSnapshot,
     compaction: CompactionSnapshot,
+    proxy: ProxySnapshot,
     judge: JudgeSnapshot,
 }
 
@@ -261,6 +262,32 @@ impl ImagesSnapshot {
             read_image_max_bytes: limits.tool_limits.read_image_max_bytes,
             max_edge: MAX_IMAGE_EDGE,
         }
+    }
+}
+
+/// Selected transport routing for provider request classes.
+#[derive(Debug, Serialize)]
+struct ProxySnapshot {
+    url: Option<String>,
+    requests: Vec<&'static str>,
+}
+
+impl ProxySnapshot {
+    fn build(route: Option<&ProxyRoute>) -> Self {
+        route.map_or_else(
+            || Self {
+                url: None,
+                requests: Vec::new(),
+            },
+            |route| Self {
+                url: Some(route.url().to_string()),
+                requests: ProxyRequestClass::ALL
+                    .into_iter()
+                    .filter(|class| route.routes(*class))
+                    .map(ProxyRequestClass::as_str)
+                    .collect(),
+            },
+        )
     }
 }
 
@@ -388,6 +415,7 @@ impl SettingsSnapshot {
             limits: LimitsSnapshot::from(&loaded.limits),
             images: ImagesSnapshot::build(&loaded.images, &loaded.limits),
             compaction: CompactionSnapshot::build(loaded, context_window),
+            proxy: ProxySnapshot::build(loaded.proxy.as_ref()),
             judge: JudgeSnapshot::from(&loaded.judge),
         }
     }
@@ -1171,6 +1199,16 @@ impl ConfigReport {
             images.max_edge,
         );
         self.append_compaction_settings(output);
+        match &self.settings.proxy.url {
+            Some(url) => {
+                _ = writeln!(
+                    output,
+                    "  proxy: url={url}, requests={:?}",
+                    self.settings.proxy.requests
+                );
+            },
+            None => output.push_str("  proxy: off\n"),
+        }
         let judge = &self.settings.judge;
         _ = writeln!(
             output,

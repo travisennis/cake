@@ -137,6 +137,16 @@ impl AttemptIdentity {
         self.attempt = self.attempt.saturating_add(1);
     }
 
+    /// The `[proxy]` request class for this attempt sequence: a compaction
+    /// purpose routes as compaction, every other attempt as a main turn.
+    pub(super) const fn proxy_request_class(&self) -> crate::config::proxy::ProxyRequestClass {
+        if self.purpose.is_some() {
+            crate::config::proxy::ProxyRequestClass::Compaction
+        } else {
+            crate::config::proxy::ProxyRequestClass::Main
+        }
+    }
+
     pub(super) fn purpose_fields(&self) -> (Option<TurnUsagePurpose>, Option<String>, Option<u32>) {
         self.purpose.as_ref().map_or((None, None, None), |purpose| {
             (

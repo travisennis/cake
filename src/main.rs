@@ -3531,7 +3531,7 @@ impl CodingAssistant {
             &current_identity,
             self.profile.as_deref(),
         )?;
-        let resolved = ResolvedModelConfig::resolve(config)?;
+        let resolved = ResolvedModelConfig::resolve(config)?.with_proxy(loaded.proxy);
         let request =
             crate::cli::request_reuse::append_user_message(&capture, session_id, &content.content)?;
         Ok(ReusePlan {
@@ -3966,6 +3966,7 @@ impl CodingAssistant {
                 mcp_servers: &resources.mcp_servers,
                 mcp_runtime: resources.mcp_runtime.as_ref(),
                 tools_enabled: resources.tools_enabled.as_deref(),
+                proxy: resources.loaded.proxy.as_ref(),
                 include_runtime_context: !self.no_runtime_context,
                 include_project_prompt: resources.project_config_mode.loads_project_config(),
                 task_id,
