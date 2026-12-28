@@ -47,6 +47,21 @@ pub struct ProxySettings {
     pub requests: Option<Vec<ProxyRequestClass>>,
 }
 
+impl ProxySettings {
+    /// Merge present keys from a higher-precedence overlay.
+    pub fn merge(&mut self, incoming: Option<Self>) {
+        let Some(incoming) = incoming else {
+            return;
+        };
+        if let Some(url) = incoming.url {
+            self.url = Some(url);
+        }
+        if let Some(requests) = incoming.requests {
+            self.requests = Some(requests);
+        }
+    }
+}
+
 /// A validated transport route for selected provider request classes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxyRoute {

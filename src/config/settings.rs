@@ -369,6 +369,11 @@ pub struct ProfileSettings {
     /// lower-precedence value.
     #[serde(default)]
     pub compaction: Option<CompactionSettingsOverlay>,
+    /// Selective provider-request routing overlaid onto the merged top-level
+    /// `[proxy]` section. Each configured key overrides the lower-precedence
+    /// value.
+    #[serde(default)]
+    pub proxy: Option<ProxySettings>,
     /// Model definitions are intentionally not supported in profiles.
     #[serde(default)]
     pub models: Option<Vec<ModelDefinition>>,
@@ -461,6 +466,7 @@ impl Settings {
             if let Some(compaction) = &mut profile.compaction {
                 compaction.summary_instructions_file = None;
             }
+            profile.proxy = None;
         }
         stripped
     }
@@ -595,6 +601,9 @@ impl ProjectAuthority {
             keys.push(format!(
                 "[profiles.{name}.compaction].summary_instructions_file"
             ));
+        }
+        if profile.proxy.is_some() {
+            keys.push(format!("[profiles.{name}.proxy]"));
         }
         keys
     }
@@ -2480,7 +2489,7 @@ impl SettingsLoader {
         Self::validate_compaction_summarizer(&acc)?;
         Self::validate_judge_model(&acc, no_gate)?;
         Self::validate_gate_configuration(&acc, no_gate)?;
-        let proxy = ProxyRoute::from_settings(acc.proxy.as_ref()).map_err(|error| {
+        let proxy = ProxyRoute::from_settings(Some(&acc.proxy)).map_err(|error| {
             SettingsError::InvalidProxyConfiguration {
                 message: error.to_string(),
             }
@@ -2698,9 +2707,7 @@ impl SettingsLoader {
             );
         }
         acc.compaction.merge(settings.compaction.clone());
-        if settings.proxy.is_some() {
-            acc.proxy.clone_from(&settings.proxy);
-        }
+        acc.proxy.merge(settings.proxy.clone());
         for (name, profile) in &settings.profiles {
             acc.profiles
                 .entry(name.clone())
@@ -3023,7 +3030,7 @@ struct SettingsAccumulator {
     images: ImagesSettingsOverlay,
     compaction: CompactionSettingsOverlay,
     compaction_summary_instructions_source: Option<CompactionSummaryInstructionsSource>,
-    proxy: Option<ProxySettings>,
+    proxy: ProxySettings,
     warnings: Vec<String>,
 }
 
@@ -3074,6 +3081,7 @@ impl SettingsAccumulator {
             );
         }
         self.compaction.merge(settings.compaction.clone());
+        self.proxy.merge(settings.proxy.clone());
         Ok(())
     }
 

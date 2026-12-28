@@ -74,6 +74,7 @@ CHILDREN = {
     ("ProfileSettings", "images"): ("struct", "ImagesSettingsOverlay"),
     ("ProfileSettings", "limits"): ("struct", "LimitsSettingsOverlay"),
     ("ProfileSettings", "models"): ("list", "ModelDefinition"),
+    ("ProfileSettings", "proxy"): ("struct", "ProxySettings"),
     ("ProfileSettings", "sandbox"): ("struct", "SandboxSettings"),
     ("ProfileSettings", "skills"): ("struct", "SkillSettingsOverlay"),
     ("ProfileSettings", "tools"): ("struct", "ToolsSettingsOverlay"),

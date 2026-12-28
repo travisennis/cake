@@ -23,7 +23,7 @@ Model definitions are global-only. A project settings file may select a global `
 Project `.cake/` configuration has three trust classes:
 
 - **Low-authority** settings load without a trust record: `default_model` and profile `default_model` naming a global model, profile selection and non-authority profile overlays, `[tools].enabled` when it only narrows, `[limits]`, `[images]`, `[compaction]` except `summary_instructions_file`, project `AGENTS.md`, and skills under the default project roots. These can change behavior or cost but cannot add filesystem authority, execute code, read arbitrary host files, or select a new provider endpoint.
-- **Authority-bearing** settings require an explicit trust record: `directories`, `[sandbox].read_only` and `[sandbox].writable`, `[tools.bash].gates`, every `[gates.<name>]` table, the legacy `[tools.bash.judge]` table, `system_prompt`, `skills.path`, `[compaction].summary_instructions_file`, `[proxy]`, `.cake/hooks.json`, `.cake/hooks.local.json`, `.cake/mcp.json`, and every file under `.cake/tools/`. The same keys inside a project profile overlay, including `[profiles.<name>.compaction].summary_instructions_file`, also require trust.
+- **Authority-bearing** settings require an explicit trust record: `directories`, `[sandbox].read_only` and `[sandbox].writable`, `[tools.bash].gates`, every `[gates.<name>]` table, the legacy `[tools.bash.judge]` table, `system_prompt`, `skills.path`, `[compaction].summary_instructions_file`, `[proxy]`, `.cake/hooks.json`, `.cake/hooks.local.json`, `.cake/mcp.json`, and every file under `.cake/tools/`. The same keys inside a project profile overlay, including `[profiles.<name>.compaction].summary_instructions_file` and `[profiles.<name>.proxy]`, also require trust.
 - **Model definitions** are user-owned global configuration. A project cannot define a `[[models]]` entry; move it to `<config>/cake/settings.toml` and select it by name.
 
 The trust record is a versioned SHA-256 manifest of the project `.cake/` tree stored at `<config>/cake/trust/<project-key>.json`. It is owner-only (`0600`, parent `0700`), keyed to the canonical project root, and revalidated on every invocation. A changed, added, removed, or executable-bit-changed file invalidates it, so any authority-bearing `.cake/` edit requires `cake trust` again. A new worktree has a different canonical root and starts untrusted. Generated `.cake/worktrees/` directories are not configuration and are excluded from the manifest.
@@ -431,7 +431,15 @@ cake-proxy -upstream https://opencode.ai/inference/go/openai/v1
 
 A `[proxy]` route is not a replacement for a proxy-backed `[[models]]` entry. A model entry or profile whose `base_url` is the proxy makes the proxy endpoint the session's pinned provider identity, so resuming needs that same entry and `--reuse-last-request` rejects captures taken against a different identity. A `[proxy]` route keeps the original identity and selects only which requests travel through the proxy.
 
-`[proxy]` is authority-bearing configuration: a project file's `[proxy]` section applies only after `cake trust`. `cake debug config` reports the resolved `url` and the selected request classes.
+Project `[proxy]` values override global values per key, and a selected profile may define `[profiles.NAME.proxy]`; profile values override the merged top-level values per key, with project profile values taking precedence over global profile values. `url` and `requests` are inherited independently, so a profile can override only `requests` (including `requests = []` to disable an inherited route) or only `url`.
+
+```toml
+[profiles.recording.proxy]
+url = "http://127.0.0.1:8787/v1"
+requests = ["main"]
+```
+
+`[proxy]` is authority-bearing configuration: a project file's `[proxy]` or `[profiles.<name>.proxy]` section applies only after `cake trust`. `cake debug config` reports the resolved `url` and the selected request classes.
 
 ## Tool selection
 
