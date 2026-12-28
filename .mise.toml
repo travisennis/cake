@@ -5,7 +5,7 @@ rust = { version = "1.99.1", components = [
   "rust-analyzer",
 ] }
 just = "1.59.0"
-sccache = "0.17.0"
+sccache = "0.23.0"
 
 # Share compiled dependencies across worktrees. Each worktree gets its own
 # `target/`, so a new worktree would otherwise rebuild the whole dependency
@@ -16,5 +16,15 @@ sccache = "0.17.0"
 # toolchain setup and Swatinem/rust-cache. Cargo builds dependencies
 # non-incrementally, so they cache well here while the local crate keeps its
 # incremental edit-compile loop.
+#
+# SCCACHE_BASEDIRS_GIT_ROOT strips the checkout root from hashed paths so
+# worktrees share entries; SCCACHE_CACHE_PROC_MACROS caches proc-macro crates;
+# SCCACHE_ALLOW_INCREMENTAL lets incremental builds run instead of erroring
+# (sccache does not cache them); SCCACHE_CACHE_SIZE caps the local cache
+# (default 10 GiB).
 [env]
 RUSTC_WRAPPER = "sccache"
+SCCACHE_BASEDIRS_GIT_ROOT = "1"
+SCCACHE_CACHE_PROC_MACROS = "1"
+SCCACHE_ALLOW_INCREMENTAL = "1"
+SCCACHE_CACHE_SIZE = "20G"
