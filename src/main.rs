@@ -4031,6 +4031,16 @@ impl CodingAssistant {
             &session,
             run_session.persistence,
         )?;
+        client.title_job = clients::session_title::Job::prepare(
+            &resources.loaded,
+            &run_session.resolved,
+            matches!(
+                invocation.run_mode,
+                RunMode::NewSession | RunMode::ForkLatest | RunMode::Fork { .. }
+            ),
+            data_dir,
+            session.id,
+        );
         if !serve {
             Self::attach_session_telemetry(
                 &mut client,

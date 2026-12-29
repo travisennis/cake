@@ -23,7 +23,7 @@ Model definitions are global-only. A project settings file may select a global `
 Project `.cake/` configuration has three trust classes:
 
 - **Low-authority** settings load without a trust record: `default_model` and profile `default_model` naming a global model, profile selection and non-authority profile overlays, `[tools].enabled` when it only narrows, `[limits]`, `[images]`, `[compaction]` except `summary_instructions_file`, project `AGENTS.md`, and skills under the default project roots. These can change behavior or cost but cannot add filesystem authority, execute code, read arbitrary host files, or select a new provider endpoint.
-- **Authority-bearing** settings require an explicit trust record: `directories`, `[sandbox].read_only` and `[sandbox].writable`, `[tools.bash].gates`, every `[gates.<name>]` table, the legacy `[tools.bash.judge]` table, `system_prompt`, `skills.path`, `[compaction].summary_instructions_file`, `[proxy]`, `.cake/hooks.json`, `.cake/hooks.local.json`, `.cake/mcp.json`, and every file under `.cake/tools/`. The same keys inside a project profile overlay, including `[profiles.<name>.compaction].summary_instructions_file` and `[profiles.<name>.proxy]`, also require trust.
+- **Authority-bearing** settings require an explicit trust record: `[sessions]`, `directories`, `[sandbox].read_only` and `[sandbox].writable`, `[tools.bash].gates`, every `[gates.<name>]` table, the legacy `[tools.bash.judge]` table, `system_prompt`, `skills.path`, `[compaction].summary_instructions_file`, `[proxy]`, `.cake/hooks.json`, `.cake/hooks.local.json`, `.cake/mcp.json`, and every file under `.cake/tools/`. The same keys inside a project profile overlay, including `[profiles.<name>.compaction].summary_instructions_file` and `[profiles.<name>.proxy]`, also require trust.
 - **Model definitions** are user-owned global configuration. A project cannot define a `[[models]]` entry; move it to `<config>/cake/settings.toml` and select it by name.
 
 The trust record is a versioned SHA-256 manifest of the project `.cake/` tree stored at `<config>/cake/trust/<project-key>.json`. It is owner-only (`0600`, parent `0700`), keyed to the canonical project root, and revalidated on every invocation. A changed, added, removed, or executable-bit-changed file invalidates it, so any authority-bearing `.cake/` edit requires `cake trust` again. A new worktree has a different canonical root and starts untrusted. Generated `.cake/worktrees/` directories are not configuration and are excluded from the manifest.
@@ -840,6 +840,22 @@ classifies as authority. `--trust-project` covers only the invocation directory,
 There is no clear sentinel: an absent flag restores the stored value, while a flag present with an empty value is still an explicit override. `--tools ''` selects no tools; `--system-prompt ''` suppresses the stored path and continues through the normal prompt precedence. The `cake-repl` front end omits empty pass-through values, so `-tools ''` and `-system-prompt ''` behave as unset there.
 
 Restoring a sandbox policy, directory grant, toolbox directory, MCP config, or system-prompt path from a session is equivalent to re-running the flags recorded in that owner-only session file. An explicit flag on the resume invocation overrides it, and `--no-project-config` still suppresses project configuration. `--fork` starts a new session and does not inherit the parent's `run_config`; the new session records the fork invocation's choices.
+
+## Session titles
+
+`cake sessions list` shows a saved title or a preview of the first nonempty line containing a letter or number. Set a title locally with `cake sessions rename <UUID> "Improve session discovery"`. Titles must fit on one line of up to 72 characters. Manual titles take precedence over generation.
+
+To enable automatic titles, add this table to global or trusted project settings.
+
+```toml
+[sessions]
+generate_titles = true
+title_model = "fast"
+```
+
+`generate_titles` defaults to false. Omit `title_model` to use the active model, or name a configured `[[models]]` entry. Generation sends up to 2,000 characters of the first request to that provider without tools, images or conversation history. This can incur extra charges. It runs alongside the first turn of a new saved session or fork, using the new prompt on a fork. Resuming, listing and ephemeral runs never start automatic generation. A timeout after 15 seconds, cancellation at turn end or provider failure leaves the preview available.
+
+Run `cake sessions title <UUID> --regenerate` to request a title even when automatic generation is off. This sends the first stored user prompt, including inherited history on a fork, using the current directory's settings. An explicit `--model` overrides `title_model`, which otherwise falls back to `default_model`. Regeneration refuses to replace a manual title.
 
 ## Session diagnostics
 

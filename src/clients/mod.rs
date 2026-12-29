@@ -30,6 +30,7 @@ pub mod response_stall;
 mod responses;
 mod responses_types;
 pub mod retry;
+pub mod session_title;
 mod sse;
 pub mod termination;
 mod tls;

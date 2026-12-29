@@ -26,6 +26,7 @@ pub mod provider_identity;
 pub mod proxy;
 pub mod session;
 pub mod session_jsonl;
+pub mod session_metadata;
 pub mod session_paths;
 pub mod settings;
 pub mod skills;

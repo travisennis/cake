@@ -178,6 +178,8 @@ Only enable hook files and toolbox directories you trust. The project-local `.ca
 
 ## Sessions, logs, and telemetry
 
+Project `[sessions]` title settings require project trust. Enabling generation can send prompt text to a separate configured model. Explicit regeneration can disclose historical prompt text to the selected provider. Treat title metadata as sensitive because previews and generated titles can contain user input.
+
 Session transcripts and their payload blobs, which hold image bytes and externalized tool-output text, can contain prompts, model responses, tool calls and outputs, hook records, paths, and other sensitive project information. Protect `~/.local/share/cake/sessions/` or the configured data directory accordingly.
 
 Session metadata also records user-authored run choices: the selected profile, the effective sandbox policy, resolved `--add-dir`/`--toolbox`/`--mcp-config` paths, tool and skill selections, an explicit `--system-prompt` path, and `--no-runtime-context`. Resume reapplies a stored choice only when the invocation does not pass the corresponding flag. Because the session file is owner-only, this is equivalent to re-running the flags recorded in that file; it does not inherit project trust, and current settings and trust decisions are still enforced. Treat a copied session file like the commands that created it.

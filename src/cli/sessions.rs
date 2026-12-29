@@ -2,9 +2,16 @@ use std::fmt::Write;
 use std::io::BufRead;
 use std::path::Path;
 
+use crate::clients::session_title;
+use crate::config::{
+    session_metadata::{self, TitleSource},
+    settings::SettingsLoader,
+};
 use crate::types::Timestamp;
+use anyhow::{Context, ensure};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
+use uuid::Uuid;
 
 use crate::cli::session_discovery::{DiscoveryWarnings, for_each_session_file, header_error};
 use crate::cli::{
@@ -26,6 +33,14 @@ pub struct SessionsCommand {
 
 #[derive(Clone, Debug, Subcommand)]
 enum SessionsSubcommand {
+    /// Set a manual session title.
+    Rename { session_id: Uuid, title: String },
+    /// Generate a title from the first prompt using the configured provider.
+    Title {
+        session_id: Uuid,
+        #[arg(long, required = true)]
+        regenerate: bool,
+    },
     /// List sessions for the current working directory
     #[command(after_help = "\
 Examples:
@@ -39,16 +54,53 @@ Examples:
 }
 
 impl CmdRunner for SessionsCommand {
-    async fn run(
-        &self,
-        data_dir: &DataDir,
-        _options: &CommandRunOptions<'_>,
-    ) -> anyhow::Result<()> {
-        std::future::ready(()).await;
+    async fn run(&self, data_dir: &DataDir, options: &CommandRunOptions<'_>) -> anyhow::Result<()> {
         match &self.command {
+            SessionsSubcommand::Rename { session_id, title } => {
+                let path = data_dir.session_path(*session_id);
+                drop(session_reader(&path, *session_id)?);
+                session_metadata::save(&path, *session_id, title, TitleSource::Manual, Vec::new())
+            },
+            SessionsSubcommand::Title { session_id, .. } => {
+                regenerate_title(data_dir, *session_id, options).await
+            },
             SessionsSubcommand::List { json } => list_sessions_command(data_dir, *json),
         }
     }
+}
+
+fn session_reader(path: &Path, id: Uuid) -> anyhow::Result<std::io::BufReader<std::fs::File>> {
+    let mut reader = std::io::BufReader::new(session_metadata::open_regular(path)?);
+    let header = SessionHeader::read(&mut reader).map_err(header_error)?;
+    ensure!(
+        Uuid::parse_str(&header.session_id)? == id,
+        "Session UUID mismatch"
+    );
+    Ok(reader)
+}
+
+async fn regenerate_title(
+    data: &DataDir,
+    id: Uuid,
+    options: &CommandRunOptions<'_>,
+) -> anyhow::Result<()> {
+    let mut reader = session_reader(&data.session_path(id), id)?;
+    let prompt = find_first_user_prompt(&mut reader, false).context("No user prompt found")?;
+    let settings = SettingsLoader::load_with_project_config(
+        &std::env::current_dir()?,
+        options.profile,
+        options.no_gate,
+        options.project_config_mode,
+    )?
+    .settings;
+    let name = options
+        .model
+        .or(settings.sessions.title_model.as_deref())
+        .or(settings.default_model.as_deref())
+        .context("Select a title model with --model")?;
+    session_title::Job::new(session_title::resolve(&settings, name)?, data, id)
+        .generate(prompt.chars().take(2000).collect())
+        .await
 }
 
 /// List the sessions for the current working directory as a table, or as one
@@ -77,6 +129,8 @@ struct SessionInfo {
     timestamp: Timestamp,
     /// The first user message content (truncated to a single line)
     first_prompt: String,
+    title: String,
+    title_source: TitleSource,
 }
 
 /// The sessions found for one working directory, plus discovery warnings.
@@ -126,7 +180,7 @@ fn collect_session(
 /// file is valid but belongs to another working directory; every other
 /// discovery failure is returned with its cause.
 fn read_session_info(path: &Path, working_dir: &Path) -> anyhow::Result<Option<SessionInfo>> {
-    let file = std::fs::File::open(path)
+    let file = session_metadata::open_regular(path)
         .map_err(|error| anyhow::anyhow!("failed to open session file: {error}"))?;
     let mut reader = std::io::BufReader::new(file);
 
@@ -135,18 +189,31 @@ fn read_session_info(path: &Path, working_dir: &Path) -> anyhow::Result<Option<S
         return Ok(None);
     }
 
-    let first_prompt = find_first_user_prompt(&mut reader);
+    let prompt = find_first_user_prompt(&mut reader, true).unwrap_or_default();
+    let first_prompt = prompt.lines().next().unwrap_or_default().to_owned();
+    let (title, title_source) = Uuid::parse_str(&header.session_id)
+        .ok()
+        .and_then(|id| session_metadata::read(path, id))
+        .map_or_else(
+            || (fallback_title(&prompt), TitleSource::Fallback),
+            |meta| (meta.title, meta.title_source),
+        );
 
     Ok(Some(SessionInfo {
         session_id: header.session_id,
         timestamp: header.timestamp,
-        first_prompt: first_prompt.unwrap_or_default(),
+        first_prompt,
+        title,
+        title_source,
     }))
 }
 
 /// Read lines after the `session_meta` to find the first `message` with `role: "user"`.
-/// Returns the content text (first line only, trimmed).
-fn find_first_user_prompt(reader: &mut std::io::BufReader<std::fs::File>) -> Option<String> {
+/// Return the full text so title generation can use multiline requests.
+fn find_first_user_prompt(
+    reader: &mut std::io::BufReader<std::fs::File>,
+    include_undelivered: bool,
+) -> Option<String> {
     let mut line = String::new();
     while reader.read_line(&mut line).ok()? > 0 {
         let trimmed = line.trim();
@@ -158,15 +225,35 @@ fn find_first_user_prompt(reader: &mut std::io::BufReader<std::fs::File>) -> Opt
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed)
             && value.get("type").and_then(|v| v.as_str()) == Some("message")
             && value.get("role").and_then(|v| v.as_str()) == Some("user")
+            && (include_undelivered
+                || value
+                    .get("undelivered")
+                    .and_then(serde_json::Value::as_bool)
+                    != Some(true))
             && let Some(content) = value.get("content").and_then(|v| v.as_str())
         {
-            let first_line = content.lines().next().unwrap_or(content).to_string();
-            return Some(first_line);
+            return Some(content.to_owned());
         }
 
         line.clear();
     }
     None
+}
+
+fn fallback_title(prompt: &str) -> String {
+    let line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| line.chars().any(char::is_alphanumeric))
+        .unwrap_or("Untitled session");
+    let clean = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_prompt(
+        &clean
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>(),
+        72,
+    )
 }
 
 /// Render the session list as a formatted table or one diagnostic document.
@@ -190,7 +277,7 @@ fn format_sessions_table(sessions: &[SessionInfo]) -> String {
 
     for session in sessions {
         let date = session.timestamp.strftime("%Y-%m-%d %H:%M:%S UTC");
-        let prompt_line = truncate_prompt(&session.first_prompt, 72);
+        let prompt_line = &session.title;
         let _ = writeln!(output, "{date}  {prompt_line}").ok();
         let _ = writeln!(output, "        {}", session.session_id).ok();
         output.push('\n');

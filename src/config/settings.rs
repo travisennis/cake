@@ -392,6 +392,8 @@ pub struct ProfileSettings {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
+    pub sessions: SessionSettings,
+    #[serde(default)]
     pub gates: std::collections::BTreeMap<String, crate::config::gates::GateSettings>,
     /// Name of the model to use when `--model` is not specified
     #[serde(default)]
@@ -443,6 +445,7 @@ impl Settings {
     pub fn without_authority(&self) -> Self {
         let mut stripped = self.clone();
         stripped.gates.clear();
+        stripped.sessions = SessionSettings::default();
         stripped.directories.clear();
         stripped.sandbox = None;
         stripped.system_prompt = None;
@@ -470,6 +473,12 @@ impl Settings {
         }
         stripped
     }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SessionSettings {
+    pub generate_titles: Option<bool>,
+    pub title_model: Option<String>,
 }
 
 /// Helpers for classifying authority-bearing settings keys.
@@ -505,6 +514,9 @@ impl ProjectAuthority {
     /// Authority-bearing top-level settings keys.
     fn top_level_keys(settings: &Settings) -> Vec<String> {
         let mut keys = Vec::new();
+        if settings.sessions.generate_titles.is_some() || settings.sessions.title_model.is_some() {
+            keys.push("[sessions]".to_owned());
+        }
         if !settings.directories.is_empty() {
             keys.push("directories".to_string());
         }
@@ -1818,6 +1830,7 @@ fn resolve_tool_limit(limit: Option<Limit>, default: u32) -> Option<usize> {
 /// Separate from [`Settings`] to represent the post-merge state.
 #[derive(Debug, Clone)]
 pub struct LoadedSettings {
+    pub sessions: SessionSettings,
     pub gates: crate::config::gates::GateConfiguration,
     /// Map of model name to definition (global + project merged)
     pub models: HashMap<String, ModelDefinition>,
@@ -2706,6 +2719,14 @@ impl SettingsLoader {
                 CompactionSummaryInstructionsSource::from_source(origin, source_path),
             );
         }
+        merge_present(
+            &mut acc.sessions.generate_titles,
+            settings.sessions.generate_titles,
+        );
+        merge_present(
+            &mut acc.sessions.title_model,
+            settings.sessions.title_model.clone(),
+        );
         acc.compaction.merge(settings.compaction.clone());
         acc.proxy.merge(settings.proxy.clone());
         for (name, profile) in &settings.profiles {
@@ -3015,6 +3036,7 @@ fn merge_present<T>(target: &mut Option<T>, incoming: Option<T>) {
 /// project, and profile settings.
 #[derive(Default)]
 struct SettingsAccumulator {
+    sessions: SessionSettings,
     gates: crate::config::gates::GateConfiguration,
     models: HashMap<String, ModelDefinition>,
     default_model: Option<String>,
@@ -3132,6 +3154,7 @@ impl SettingsAccumulator {
             self.compaction.summary_instructions_file.clone();
         let compaction_summary_instructions_source = self.compaction_summary_instructions_source;
         LoadedSettings {
+            sessions: self.sessions,
             gates: self.gates,
             models: self.models,
             default_model: self.default_model,

@@ -1,0 +1,155 @@
+use anyhow::{Context, ensure};
+use std::path::PathBuf;
+use std::time::Duration;
+use uuid::Uuid;
+
+use crate::clients::{agent_runner::AgentRunner, backend::Backend, provider_edge::TurnRequest};
+
+use crate::clients::termination::{self, IntendedLimits, TurnEvidence};
+use crate::config::{
+    DataDir, ResolvedModelConfig,
+    session_metadata::{self, TitleSource},
+    settings::LoadedSettings,
+};
+use crate::types::{ConversationItem, Role};
+
+pub struct Job {
+    config: ResolvedModelConfig,
+    path: PathBuf,
+    id: Uuid,
+}
+
+pub(super) struct Pending(tokio::task::JoinHandle<()>);
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl Job {
+    pub fn prepare(
+        settings: &LoadedSettings,
+        current: &ResolvedModelConfig,
+        new_session: bool,
+        data: &DataDir,
+        id: Uuid,
+    ) -> Option<Self> {
+        if settings.sessions.generate_titles != Some(true) || !new_session {
+            return None;
+        }
+        let config = match settings.sessions.title_model.as_deref() {
+            None => current.clone(),
+            Some(name) => resolve(settings, name).ok()?,
+        };
+        Some(Self::new(config, data, id))
+    }
+
+    pub fn new(config: ResolvedModelConfig, data: &DataDir, id: Uuid) -> Self {
+        Self {
+            config,
+            path: data.session_path(id),
+            id,
+        }
+    }
+
+    pub(super) fn start(self, item: &ConversationItem) -> Option<Pending> {
+        let ConversationItem::Message { content, .. } = item else {
+            return None;
+        };
+        let prompt = content.chars().take(2000).collect();
+        Some(Pending(tokio::spawn(async move {
+            if self.generate(prompt).await.is_err() {
+                tracing::debug!("Session title unavailable");
+            }
+        })))
+    }
+
+    pub async fn generate(mut self, prompt: String) -> anyhow::Result<()> {
+        ensure!(!prompt.trim().is_empty(), "Session has no text prompt");
+        ensure!(
+            !session_metadata::read(&self.path, self.id)
+                .is_some_and(|m| m.title_source == TitleSource::Manual),
+            "Session has a manual title"
+        );
+        let model = &mut self.config.model_config;
+        model.max_output_tokens = Some(model.max_output_tokens.unwrap_or(256).min(256));
+        let runner = AgentRunner::new(Backend::from_api_type(model.api_type), &self.config);
+        let history = [
+            message(
+                Role::System,
+                include_str!("../prompts/session-title.txt").to_owned(),
+            ),
+            message(Role::User, prompt),
+        ];
+        let request = TurnRequest::new(
+            &self.config,
+            &history,
+            &[],
+            None,
+            None,
+            self.config.model_config.stream,
+        );
+        let mut state = runner.new_attempt_state(Uuid::new_v4(), Uuid::new_v4(), 1, None);
+        let mut usage = Vec::new();
+        let turn = tokio::time::timeout(
+            Duration::from_secs(15),
+            runner.complete_turn(
+                &request,
+                &mut state,
+                None,
+                |_| {},
+                |s| usage.push(s.usage.usage),
+                None,
+            ),
+        )
+        .await??;
+        let verdict = termination::classify(
+            IntendedLimits {
+                output_cap: self.config.model_config.max_output_tokens,
+                context_window: self.config.model_config.context_window,
+            },
+            TurnEvidence::Response {
+                termination: turn.termination.as_ref(),
+                usage: turn.usage,
+            },
+        );
+        ensure!(
+            verdict.accepts_complete_output(),
+            "Incomplete title response"
+        );
+        let title = turn
+            .items
+            .iter()
+            .find_map(|item| match item {
+                ConversationItem::Message {
+                    role: Role::Assistant,
+                    content,
+                    ..
+                } => Some(content.trim()),
+                _ => None,
+            })
+            .context("No title in provider response")?;
+        session_metadata::save(&self.path, self.id, title, TitleSource::Generated, usage)
+    }
+}
+
+pub fn resolve(settings: &LoadedSettings, name: &str) -> anyhow::Result<ResolvedModelConfig> {
+    let definition = settings
+        .models
+        .get(name)
+        .with_context(|| format!("Unknown title model '{name}'"))?;
+    Ok(ResolvedModelConfig::resolve(definition.to_model_config())?
+        .with_proxy(settings.proxy.clone()))
+}
+
+const fn message(role: Role, content: String) -> ConversationItem {
+    ConversationItem::Message {
+        role,
+        content,
+        id: None,
+        status: None,
+        timestamp: None,
+        images: Vec::new(),
+    }
+}

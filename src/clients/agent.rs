@@ -274,6 +274,7 @@ struct AgentTelemetry {
     reason = "prompt-prefix presence and the existing run flags are independent state"
 )]
 pub struct Agent {
+    pub(crate) title_job: Option<crate::clients::session_title::Job>,
     config: ResolvedModelConfig,
     runner: AgentRunner,
     observer: AgentObserver,
@@ -424,6 +425,7 @@ impl Agent {
                 &config,
             ),
             config,
+            title_job: None,
             observer: AgentObserver::default(),
             conversation: ConversationState::new(initial_messages),
             scoped_agents_loaded: HashSet::new(),
