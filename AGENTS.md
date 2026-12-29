@@ -12,8 +12,8 @@ Users depend on CLI shape and exit behavior, machine-readable output, tool and s
 2. Decide whether the task edits repository files. Read-only audits, research, recommendations, and backlog inspection stay on the current branch with no branch, commit, GitHub, or pull-request side effects unless requested. If edits are needed, work on `master` for a small or single-task change; use `just branch <type>/<slug>`, or `just worktree <type>/<slug>` beside another agent, when the change needs isolation.
 3. Read the smallest relevant code. [ARCHITECTURE.md](ARCHITECTURE.md) names the code authority for each surface.
 4. Keep the diff narrow: no mixing behavior changes, dependency updates, formatting, or unrelated cleanup.
-5. Build, format, and lint what you changed. There is no test suite; do not reintroduce one.
-6. Integrate locally and push `master` when edits are complete; then hand off. Do not open a GitHub pull request unless the user explicitly asks for one; external contributors use a branch and pull request instead. For a pull request, do not merge, auto-merge, close the PR, or delete the remote branch without explicit user approval.
+5. Verify what you changed with the commands in [Verification: no tests](#verification-no-tests); never reintroduce a test suite.
+6. Integrate locally and push `master` when edits are complete; then hand off. See [Integration and pull requests](#integration-and-pull-requests) for the pull-request rules.
 
 ## Verification: no tests
 

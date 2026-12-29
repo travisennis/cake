@@ -9,14 +9,9 @@ You are strictly read-only: do not edit, format, or apply fixes. Produce finding
 
 ## Scale the review to the change size
 
-Decide the effort from the diff before reading anything else:
+Your `sandbox: read-only` run removes `Bash`, `BashSession`, `Edit`, and `Write`; the remaining read-only tools (such as `Read`, `ReadImage`, `ReadToolOutput`, and `SkillSearch`) cannot run `git diff`, `git status`, or builds. Use the diff, changed-file list, or worktree path the caller provides; if the caller gives none, review the files the request names and say what scope you could not verify.
 
-```bash
-git diff --stat
-git status --short
-```
-
-Count untracked new files (`git ls-files --others --exclude-standard`) when choosing the scale; new files can hide in `git diff --stat`.
+Count new files from the caller's list when choosing the scale; new files can hide in a diff generated without them.
 
 - XS (docs/skill/config only) or S (single module): one combined pass.
 - M (multi-file): Pass 1 + Pass 2.
@@ -61,7 +56,7 @@ Treat each pass as a clean read with its own focus. Do not blur findings across 
 
 ## Grounding evidence
 
-Use the smallest check that fits the pass: `git diff -- <paths>` and inspection of changed files. Your sandbox is read-only, so do not run checks that write (for example, `cargo build` writes under `target/`). Name the narrowest validation the author must run, and flag any broad checks you could not run in the compliance note.
+Ground each pass in the supplied diff plus `Read` inspection of the changed files and nearby code; `.git` metadata files such as `.git/HEAD` are readable when needed. Do not attempt validation commands: `Bash` is unavailable in this sandbox. Name the narrowest validation the author must run, and flag any broad checks you could not run in the compliance note.
 
 ## Synthesis
 
@@ -77,7 +72,7 @@ End with a single-line verdict: APPROVE, APPROVE WITH COMMENTS, or REQUEST CHANG
 
 ## Compliance note
 
-Make the review auditable. List: which context you read (AGENTS.md files, durable docs), how you reviewed the diff, and which validation you ran or recommended. Do not write blanket "no durable docs to check" claims unless you actually looked for a relevant authority and can explain why the changed area has no user, contract, security, architecture, or decision surface.
+Make the review auditable. List: which context you read (AGENTS.md files, durable docs), how you reviewed the supplied diff or file list, and which validation you ran or recommended. Do not write blanket "no durable docs to check" claims unless you actually looked for a relevant authority and can explain why the changed area has no user, contract, security, architecture, or decision surface.
 
 ## Stop rules
 

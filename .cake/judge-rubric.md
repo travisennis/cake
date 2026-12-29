@@ -32,7 +32,7 @@ Block only for a concrete visible effect under the wrapper: a workspace-external
 
 ## Command-safety classifier
 
-Allow `cake bash check -- <command>`, including `--json` and `--diagnostic`; it evaluates and reports but never executes the inspected command, whose text is inert evidence. This covers only subcommands that demonstrably execute nothing. Other cake invocations that spawn a shell, run hooks, or execute tools keep the default judgment; a chained companion is judged on its own effect.
+Allow `cake bash check -- <command>`, including `--json`; it evaluates and reports but never executes the inspected command, whose text is inert evidence. This covers only subcommands that demonstrably execute nothing. Other cake invocations that spawn a shell, run hooks, or execute tools keep the default judgment; a chained companion is judged on its own effect.
 
 ## Evidence
 

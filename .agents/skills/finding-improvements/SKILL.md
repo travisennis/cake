@@ -72,7 +72,7 @@ The highest-trust category --- real bugs found by reading, not speculation.
 - **Null/undefined flows**: non-null assertions (`!`) on values that can be null, optional chaining hiding a value that must exist, unchecked array indexing.
 - **Boundary conditions**: off-by-one, empty-collection handling, timezone/locale assumptions, integer overflow in counters/IDs.
 - **State machines**: impossible-state combinations representable in types, status enums with unhandled branches (look for `default:` that silently no-ops).
-- **Redundant derivation**: one fact computed independently at 2+ sites --- a payload parsed twice, a path resolved by two functions. First confirm both sites answer the same *domain* question; similar names often hide different domains, and divergence is then correct. This repository records settled distinctions in [docs/domain-glossary.md](../../../docs/domain-glossary.md); check it before filing, and add an entry when a review settles a new one. Where they match, enumerate every consumer and compare answers: divergence is a correctness or security finding, not Category 5 duplication. Untyped is not a defect: where the consumer reads prose, ask whether one that cannot --- control flow, exit codes --- needs the distinction.
+- **Redundant derivation**: one fact computed independently at 2+ sites --- a payload parsed twice, a path resolved by two functions. First confirm both sites answer the same *domain* question; similar names often hide different domains, and divergence is then correct. This repository records settled distinctions in [docs/domain-glossary.md](../../../docs/domain-glossary.md); check it before filing. If the survey settles a new distinction, include a proposed glossary entry in the work item rather than editing the file. Where they match, enumerate every consumer and compare answers: divergence is a correctness or security finding, not Category 5 duplication. Untyped is not a defect: where the consumer reads prose, ask whether one that cannot --- control flow, exit codes --- needs the distinction.
 - **Concurrency**: check-then-act on shared resources, missing transactions around multi-write operations, idempotency of retried operations (webhooks, queues).
 - **Type escape hatches**: `any` / `as` casts / `@ts-ignore` / lint- suppress clusters --- each one is a place the compiler was overruled.
 - **Resource leaks**: unclosed handles, connections, subscriptions; missing `finally`.
@@ -192,7 +192,7 @@ For each accepted finding, produce one self-contained work item. Before writing 
 
 - **Priority**: P0 (security/correctness, HIGH confidence, data loss or safety), P1 (security/correctness, MED+, user-visible breakage), P2 (performance, tech debt, DX), P3 (docs, direction, nice-to-have).
 - **Effort**: S (hours), M (a day-ish), L (multi-day).
-- **Labels**: Use `type:bug` for correctness findings, `type:security` for security, `type:task` for performance, tech debt, and other, `type:feature` for direction findings. Include an `area:<module>` label derived from the affected code.
+- **Labels**: Use `type:bug` for correctness findings, `type:security` for security, `type:task` for performance, tech debt, and other, `type:feature` for direction findings. Include an `area:*` label from `.github/labels.yml` matching the affected subsystem; never invent a label.
 - **Dependencies**: name the findings or issues that must land first.
 
 **Work-item structure.** Every body must be self-contained --- the executor has not seen this conversation. Structure:
