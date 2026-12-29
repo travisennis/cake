@@ -1,8 +1,11 @@
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::Path;
+use std::thread;
+use std::time::Duration;
 
-use anyhow::ensure;
+use anyhow::{Context, ensure};
+use fs4::{FileExt, TryLockError};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -16,6 +19,13 @@ pub enum TitleSource {
     Manual,
     Generated,
     Fallback,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TitleState {
+    Generating,
+    Final,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -58,6 +68,72 @@ pub fn read(path: &Path, id: Uuid) -> Option<Metadata> {
         && valid(&meta.title)
         && meta.title_source != TitleSource::Fallback)
         .then_some(meta)
+}
+
+const TITLE_LOCK_RETRIES: usize = 2;
+const TITLE_LOCK_RETRY_DELAY: Duration = Duration::from_millis(10);
+
+/// Exclusive advisory lease held while a title-generation job runs.
+#[derive(Debug)]
+pub struct TitleLease {
+    _file: File,
+}
+
+/// Hold the session's exclusive title-job lease for the guard's lifetime.
+///
+/// A short retry lets a concurrent read-only shared probe release the lock
+/// before treating contention as another running job.
+///
+/// # Errors
+///
+/// Returns an error when the sessions directory or lease file cannot be
+/// validated or opened, the lock fails, or another title job holds the lease.
+pub fn lock_title_job(path: &Path) -> anyhow::Result<TitleLease> {
+    let lock_path = path.with_extension("title.lock");
+    validate_session_parent(&lock_path, false, "lock")?;
+    validate_session_target(&lock_path, "lock")?;
+    let mut options = OpenOptions::new();
+    apply_session_options(&mut options);
+    let file = options
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)?;
+    for _ in 0..TITLE_LOCK_RETRIES {
+        if try_lock_title_file(&file, &lock_path)? {
+            return Ok(TitleLease { _file: file });
+        }
+        thread::sleep(TITLE_LOCK_RETRY_DELAY);
+    }
+    ensure!(
+        try_lock_title_file(&file, &lock_path)?,
+        "Another title generation job is already running for this session"
+    );
+    Ok(TitleLease { _file: file })
+}
+
+fn try_lock_title_file(file: &File, path: &Path) -> anyhow::Result<bool> {
+    match FileExt::try_lock(file) {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("Failed to lock title job for {}", path.display()))
+        },
+    }
+}
+
+/// Report whether a title-generation job currently holds the session lease.
+///
+/// The probe is read-only: a missing, unreadable, or unsupported lease file
+/// reports `Final`, so a consumer is never left waiting on a stale signal.
+pub fn probe_title_state(path: &Path) -> TitleState {
+    let Ok(file) = open_regular(&path.with_extension("title.lock")) else {
+        return TitleState::Final;
+    };
+    match FileExt::try_lock_shared(&file) {
+        Err(TryLockError::WouldBlock) => TitleState::Generating,
+        Ok(()) | Err(TryLockError::Error(_)) => TitleState::Final,
+    }
 }
 
 pub fn save(

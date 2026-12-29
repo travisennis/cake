@@ -8,7 +8,7 @@ use crate::clients::{agent_runner::AgentRunner, backend::Backend, provider_edge:
 use crate::clients::termination::{self, IntendedLimits, TurnEvidence};
 use crate::config::{
     DataDir, ResolvedModelConfig,
-    session_metadata::{self, TitleSource},
+    session_metadata::{self, TitleLease, TitleSource},
     settings::LoadedSettings,
 };
 use crate::types::{ConversationItem, Role};
@@ -57,21 +57,37 @@ impl Job {
         let ConversationItem::Message { content, .. } = item else {
             return None;
         };
-        let prompt = content.chars().take(2000).collect();
+        let prompt: String = content.chars().take(2000).collect();
+        let lease = match self.acquire_lease(&prompt) {
+            Ok(lease) => lease,
+            Err(error) => {
+                tracing::debug!(%error, "Session title unavailable");
+                return None;
+            },
+        };
         Some(Pending(tokio::spawn(async move {
-            if self.generate(prompt).await.is_err() {
+            if self.generate_locked(prompt, lease).await.is_err() {
                 tracing::debug!("Session title unavailable");
             }
         })))
     }
 
-    pub async fn generate(mut self, prompt: String) -> anyhow::Result<()> {
+    pub async fn generate(self, prompt: String) -> anyhow::Result<()> {
+        let lease = self.acquire_lease(&prompt)?;
+        self.generate_locked(prompt, lease).await
+    }
+
+    fn acquire_lease(&self, prompt: &str) -> anyhow::Result<TitleLease> {
         ensure!(!prompt.trim().is_empty(), "Session has no text prompt");
         ensure!(
             !session_metadata::read(&self.path, self.id)
                 .is_some_and(|m| m.title_source == TitleSource::Manual),
             "Session has a manual title"
         );
+        session_metadata::lock_title_job(&self.path)
+    }
+
+    async fn generate_locked(mut self, prompt: String, _lease: TitleLease) -> anyhow::Result<()> {
         let model = &mut self.config.model_config;
         model.max_output_tokens = Some(model.max_output_tokens.unwrap_or(256).min(256));
         let runner = AgentRunner::new(Backend::from_api_type(model.api_type), &self.config);

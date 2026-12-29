@@ -4,7 +4,7 @@ use std::path::Path;
 
 use crate::clients::session_title;
 use crate::config::{
-    session_metadata::{self, TitleSource},
+    session_metadata::{self, TitleSource, TitleState},
     settings::SettingsLoader,
 };
 use crate::types::Timestamp;
@@ -131,6 +131,7 @@ struct SessionInfo {
     first_prompt: String,
     title: String,
     title_source: TitleSource,
+    title_state: TitleState,
 }
 
 /// The sessions found for one working directory, plus discovery warnings.
@@ -198,6 +199,7 @@ fn read_session_info(path: &Path, working_dir: &Path) -> anyhow::Result<Option<S
             || (fallback_title(&prompt), TitleSource::Fallback),
             |meta| (meta.title, meta.title_source),
         );
+    let title_state = session_metadata::probe_title_state(path);
 
     Ok(Some(SessionInfo {
         session_id: header.session_id,
@@ -205,6 +207,7 @@ fn read_session_info(path: &Path, working_dir: &Path) -> anyhow::Result<Option<S
         first_prompt,
         title,
         title_source,
+        title_state,
     }))
 }
 

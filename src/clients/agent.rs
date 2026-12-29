@@ -275,7 +275,8 @@ struct AgentTelemetry {
 )]
 pub struct Agent {
     pub(crate) title_job: Option<crate::clients::session_title::Job>,
-    /// Bounded session-title generation started for the first user message.
+    /// Bounded session-title generation started for the first user message and
+    /// retained across follow-up turns for the agent's lifetime.
     title_pending: Option<crate::clients::session_title::Pending>,
     config: ResolvedModelConfig,
     runner: AgentRunner,
@@ -1375,6 +1376,14 @@ impl Agent {
     pub const fn with_task_id(mut self, id: uuid::Uuid) -> Self {
         self.task_id = id;
         self
+    }
+
+    /// Start the session-title job for this user message without cancelling
+    /// an earlier in-flight job on follow-up prompts.
+    fn begin_title_generation(&mut self, item: &ConversationItem) {
+        if let Some(job) = self.title_job.take() {
+            self.title_pending = job.start(item);
+        }
     }
 
     /// Reset task-scoped agent state before a new serve task starts.
