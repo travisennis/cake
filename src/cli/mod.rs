@@ -67,7 +67,7 @@ pub use persistence::execute_persistence_plan;
 pub use replay::{ReplayCommand, ReplayError};
 pub use schema::SchemaCommand;
 pub use serve::ServeCommand;
-pub use sessions::SessionsCommand;
+pub use sessions::{SessionListError, SessionsCommand};
 pub use trust::TrustCommand;
 pub use usage::{UsageCommand, UsageError};
 

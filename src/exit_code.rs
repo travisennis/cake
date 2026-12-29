@@ -139,6 +139,10 @@ fn classify_cli_command_error(err: &anyhow::Error) -> Option<u8> {
         return Some(usage_err.exit_code());
     }
 
+    if let Some(session_list_err) = err.downcast_ref::<crate::cli::SessionListError>() {
+        return Some(session_list_err.exit_code());
+    }
+
     None
 }
 

@@ -15,7 +15,8 @@ use uuid::Uuid;
 
 use crate::cli::session_discovery::{DiscoveryWarnings, for_each_session_file, header_error};
 use crate::cli::{
-    CHECK_SESSIONS_DIRECTORY, CmdRunner, CommandRunOptions, DiagnosticDocument, report_failure,
+    CHECK_SESSION_INPUT, CHECK_SESSIONS_DIRECTORY, CmdRunner, CommandRunOptions,
+    DiagnosticDocument, report_failure,
 };
 use crate::config::DataDir;
 use crate::config::session_jsonl::SessionHeader;
@@ -41,16 +42,37 @@ enum SessionsSubcommand {
         #[arg(long, required = true)]
         regenerate: bool,
     },
-    /// List sessions for the current working directory
+    /// List sessions for the current working directory or a session UUID
     #[command(after_help = "\
 Examples:
   cake sessions list
-  cake sessions list --json | jq -r '.data.sessions[].session_id'")]
+  cake sessions list --json | jq -r '.data.sessions[].session_id'
+  cake sessions list --session 550e8400-e29b-41d4-a716-446655440000 --json")]
     List {
+        /// Read one session UUID instead of scanning the current working directory
+        #[arg(long, value_name = "UUID")]
+        session: Option<String>,
         /// Output the session list as one diagnostic JSON document
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+}
+
+/// Failure `cake sessions list` reports before it can produce a listing.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionListError {
+    /// The `--session` value is not a valid UUID.
+    #[error("invalid session UUID '{0}'")]
+    InvalidUuid(String),
+}
+
+impl SessionListError {
+    /// The process exit code that accompanies this failure.
+    pub const fn exit_code(&self) -> u8 {
+        match self {
+            Self::InvalidUuid(_) => crate::exit_code::code::INPUT_ERROR,
+        }
+    }
 }
 
 impl CmdRunner for SessionsCommand {
@@ -64,7 +86,9 @@ impl CmdRunner for SessionsCommand {
             SessionsSubcommand::Title { session_id, .. } => {
                 regenerate_title(data_dir, *session_id, options).await
             },
-            SessionsSubcommand::List { json } => list_sessions_command(data_dir, *json),
+            SessionsSubcommand::List { session, json } => {
+                list_sessions_command(data_dir, session.as_deref(), *json)
+            },
         }
     }
 }
@@ -103,20 +127,48 @@ async fn regenerate_title(
         .await
 }
 
-/// List the sessions for the current working directory as a table, or as one
-/// diagnostic document when the machine flag is set.
-fn list_sessions_command(data_dir: &DataDir, json: bool) -> anyhow::Result<()> {
-    let current_dir = std::env::current_dir()
-        .map_err(|e| anyhow::anyhow!("Failed to get current directory: {e}"))?;
-    let listing = list_sessions(data_dir, &current_dir)
-        .map_err(|error| report_failure(json, "sessions list", CHECK_SESSIONS_DIRECTORY, error))?;
+/// List the sessions for the current working directory, or one session named
+/// by UUID, as a table or as one diagnostic document when the machine flag is
+/// set.
+fn list_sessions_command(
+    data_dir: &DataDir,
+    session: Option<&str>,
+    json: bool,
+) -> anyhow::Result<()> {
+    let (listing, empty_message) = if let Some(input) = session {
+        let id = parse_session_list_uuid(input, json)?;
+        (
+            lookup_session(data_dir, id),
+            format!("No session found for {id}."),
+        )
+    } else {
+        let current_dir = std::env::current_dir()
+            .map_err(|e| anyhow::anyhow!("Failed to get current directory: {e}"))?;
+        let listing = list_sessions(data_dir, &current_dir).map_err(|error| {
+            report_failure(json, "sessions list", CHECK_SESSIONS_DIRECTORY, error)
+        })?;
+        (listing, "No sessions found for this directory.".to_string())
+    };
     if !json {
         for warning in listing.warnings.warning_messages() {
             eprintln!("warning: {warning}");
         }
     }
-    print!("{}", render_sessions(&listing, json)?);
+    print!("{}", render_sessions(&listing, &empty_message, json)?);
     Ok(())
+}
+
+/// Parse the named session UUID, reporting bad input with the shared
+/// diagnostic-and-exit-code contract.
+fn parse_session_list_uuid(input: &str, json: bool) -> anyhow::Result<Uuid> {
+    Uuid::parse_str(input).map_err(|_parse_error| {
+        report_failure(
+            json,
+            "sessions list",
+            CHECK_SESSION_INPUT,
+            SessionListError::InvalidUuid(input.to_string()).into(),
+        )
+    })
 }
 
 /// Lightweight session info extracted from a session file without loading
@@ -177,20 +229,66 @@ fn collect_session(
     }
 }
 
+/// Open a session file and decode its header, leaving the reader positioned
+/// immediately after the header for body inspection.
+fn open_session(path: &Path) -> anyhow::Result<(SessionHeader, std::io::BufReader<std::fs::File>)> {
+    let file = session_metadata::open_regular(path)
+        .map_err(|error| anyhow::anyhow!("failed to open session file: {error}"))?;
+    let mut reader = std::io::BufReader::new(file);
+    let header = SessionHeader::read(&mut reader).map_err(header_error)?;
+    Ok((header, reader))
+}
+
 /// Read a session file's metadata and first user prompt. `Ok(None)` means the
 /// file is valid but belongs to another working directory; every other
 /// discovery failure is returned with its cause.
 fn read_session_info(path: &Path, working_dir: &Path) -> anyhow::Result<Option<SessionInfo>> {
-    let file = session_metadata::open_regular(path)
-        .map_err(|error| anyhow::anyhow!("failed to open session file: {error}"))?;
-    let mut reader = std::io::BufReader::new(file);
-
-    let header = SessionHeader::read(&mut reader).map_err(header_error)?;
+    let (header, mut reader) = open_session(path)?;
     if header.working_directory != working_dir {
         return Ok(None);
     }
+    Ok(Some(build_session_info(path, header, &mut reader)))
+}
 
-    let prompt = find_first_user_prompt(&mut reader, true).unwrap_or_default();
+/// Read one named session without scanning the sessions directory. A missing
+/// file is an empty listing; an unreadable or mismatched file is recorded as
+/// a discovery warning.
+fn lookup_session(data_dir: &DataDir, id: Uuid) -> SessionListing {
+    let path = data_dir.session_path(id);
+    let mut listing = SessionListing::default();
+    match read_named_session(&path, id) {
+        Ok(Some(info)) => listing.sessions.push(info),
+        Ok(None) => {},
+        Err(error) => listing.warnings.warn_file(&path, &error),
+    }
+    listing
+}
+
+/// Read one session file and require its header to name the requested UUID.
+/// `Ok(None)` means the file does not exist.
+fn read_named_session(path: &Path, id: Uuid) -> anyhow::Result<Option<SessionInfo>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {},
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let (header, mut reader) = open_session(path)?;
+    let header_id = Uuid::parse_str(&header.session_id)?;
+    ensure!(
+        header_id == id,
+        "session_meta session_id '{}' does not match requested session {id}",
+        header.session_id
+    );
+    Ok(Some(build_session_info(path, header, &mut reader)))
+}
+
+/// Build a listing row from a decoded header and its positioned reader.
+fn build_session_info(
+    path: &Path,
+    header: SessionHeader,
+    reader: &mut std::io::BufReader<std::fs::File>,
+) -> SessionInfo {
+    let prompt = find_first_user_prompt(reader, true).unwrap_or_default();
     let first_prompt = prompt.lines().next().unwrap_or_default().to_owned();
     let (title, title_source) = Uuid::parse_str(&header.session_id)
         .ok()
@@ -201,14 +299,14 @@ fn read_session_info(path: &Path, working_dir: &Path) -> anyhow::Result<Option<S
         );
     let title_state = session_metadata::probe_title_state(path);
 
-    Ok(Some(SessionInfo {
+    SessionInfo {
         session_id: header.session_id,
         timestamp: header.timestamp,
         first_prompt,
         title,
         title_source,
         title_state,
-    }))
+    }
 }
 
 /// Read lines after the `session_meta` to find the first `message` with `role: "user"`.
@@ -260,17 +358,21 @@ fn fallback_title(prompt: &str) -> String {
 }
 
 /// Render the session list as a formatted table or one diagnostic document.
-fn render_sessions(listing: &SessionListing, json: bool) -> anyhow::Result<String> {
+fn render_sessions(
+    listing: &SessionListing,
+    empty_message: &str,
+    json: bool,
+) -> anyhow::Result<String> {
     if json {
         render_sessions_json(listing)
     } else {
-        Ok(format_sessions_table(&listing.sessions))
+        Ok(format_sessions_table(&listing.sessions, empty_message))
     }
 }
 
-fn format_sessions_table(sessions: &[SessionInfo]) -> String {
+fn format_sessions_table(sessions: &[SessionInfo], empty_message: &str) -> String {
     if sessions.is_empty() {
-        return "No sessions found for this directory.\n".to_string();
+        return format!("{empty_message}\n");
     }
 
     let mut output = String::new();
