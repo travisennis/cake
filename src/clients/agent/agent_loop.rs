@@ -195,7 +195,7 @@ impl Agent {
             .conversation
             .push_user_message(content, Some(&task_id), images);
         self.stream_item(&user_item)?;
-        let _title = self.title_job.take().and_then(|job| job.start(&user_item));
+        self.title_pending = self.title_job.take().and_then(|job| job.start(&user_item));
         self.compaction_anchors = Some(super::compaction::TaskAnchors::new(
             invocation_start,
             invocation_start,

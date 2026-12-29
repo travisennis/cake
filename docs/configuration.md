@@ -853,7 +853,7 @@ generate_titles = true
 title_model = "fast"
 ```
 
-`generate_titles` defaults to false. Omit `title_model` to use the active model, or name a configured `[[models]]` entry. Generation sends up to 2,000 characters of the first request to that provider without tools, images or conversation history. This can incur extra charges. It runs alongside the first turn of a new saved session or fork, using the new prompt on a fork. Resuming, listing and ephemeral runs never start automatic generation. A timeout after 15 seconds, cancellation at turn end or provider failure leaves the preview available.
+`generate_titles` defaults to false. Omit `title_model` to use the active model, or name a configured `[[models]]` entry. Generation sends up to 2,000 characters of the first request to that provider without tools, images or conversation history. This can incur extra charges. It starts with the first turn of a new saved session or fork, using the new prompt on a fork, and is bounded to 15 seconds. A `cake serve` owner keeps generation running after the first turn ends, so a short turn can still receive a generated title while the owner remains alive. One-shot runs stop generation when the process exits before it completes; timeout, owner shutdown or provider failure leaves the preview available. Resuming, listing and ephemeral runs never start automatic generation.
 
 Run `cake sessions title <UUID> --regenerate` to request a title even when automatic generation is off. This sends the first stored user prompt, including inherited history on a fork, using the current directory's settings. An explicit `--model` overrides `title_model`, which otherwise falls back to `default_model`. Regeneration refuses to replace a manual title.
 

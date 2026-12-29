@@ -275,6 +275,8 @@ struct AgentTelemetry {
 )]
 pub struct Agent {
     pub(crate) title_job: Option<crate::clients::session_title::Job>,
+    /// Bounded session-title generation started for the first user message.
+    title_pending: Option<crate::clients::session_title::Pending>,
     config: ResolvedModelConfig,
     runner: AgentRunner,
     observer: AgentObserver,
@@ -426,6 +428,7 @@ impl Agent {
             ),
             config,
             title_job: None,
+            title_pending: None,
             observer: AgentObserver::default(),
             conversation: ConversationState::new(initial_messages),
             scoped_agents_loaded: HashSet::new(),
