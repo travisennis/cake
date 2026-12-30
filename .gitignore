@@ -1,7 +1,6 @@
 .DS_Store
 __pycache__
 target/
-.acai/worktrees/
 .cake/worktrees/
 
 .local.justfile

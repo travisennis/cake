@@ -84,9 +84,9 @@ Ground each pass in narrow local evidence. Use the smallest check that fits the 
 - formatters when formatting is affected, chosen from repo tooling (`gofmt`, `prettier`, `ruff format`, language-native formatters, or a documented script)
 - type checks, schema checks, migrations, generated-code checks, or build steps when public types, shared code, config, API contracts, database shape, or dependency behavior changed
 - do not run tests: this repository has no test suite
-- the repo's final validation command after code/config/dependency changes are complete, when one is documented in `AGENTS.md`, CI config, `Makefile`, `justfile`, package scripts, or project docs
+- the repo's final validation command for the changed surface once edits are complete, when one is documented in `AGENTS.md`, CI config, `Makefile`, `justfile`, package scripts, or project docs
 
-For docs-only or skill-only edits, verify rendered Markdown and links by inspection or `rg --files`; full CI is not required.
+For Markdown or skill-only edits, run `just docs-check` (format check and lint over tracked Markdown, including `AGENTS.md` and `.agents/skills/*/SKILL.md`) and `git diff --check`; a release build is not required.
 
 ## Synthesis
 
@@ -147,7 +147,7 @@ Do not write blanket "no durable docs to check" claims unless you actually looke
 3. Run the review passes for that scale, with a narrow evidence check between them.
 4. Synthesize findings into the balanced report.
 5. Apply worthwhile feedback that is clearly in scope.
-6. Rerun the narrowest affected validation, then the repo's documented final validation command when the finished work changed code, config, or dependencies.
+6. Rerun the narrowest affected validation, then the repo's documented final validation command for the changed surface.
 7. Update the commit text and PR/final response to describe the post-preflight state.
 
 ## Stop rules
