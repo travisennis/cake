@@ -53,11 +53,13 @@ pub fn open_regular(path: &Path) -> anyhow::Result<File> {
 }
 
 fn valid(title: &str) -> bool {
-    !title.trim().is_empty()
-        && title.chars().count() <= 72
-        && !title
-            .chars()
-            .any(|c| c.is_control() || matches!(c,'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+    !title.trim().is_empty() && title.chars().count() <= 72 && title.chars().all(title_char_allowed)
+}
+
+/// Whether `character` may appear in a session title.
+pub const fn title_char_allowed(character: char) -> bool {
+    !character.is_control()
+        && !matches!(character, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 pub fn read(path: &Path, id: Uuid) -> Option<Metadata> {

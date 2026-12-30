@@ -358,7 +358,7 @@ fn fallback_title(prompt: &str) -> String {
     truncate_prompt(
         &clean
             .chars()
-            .filter(|c| !c.is_control())
+            .filter(|c| session_metadata::title_char_allowed(*c))
             .collect::<String>(),
         72,
     )
