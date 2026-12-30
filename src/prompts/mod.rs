@@ -622,11 +622,12 @@ pub fn format_scoped_agents_context(agents_files: &[ScopedAgentsFile]) -> String
         rendered.push_str(&file.path);
         rendered.push_str("\n\n<instructions>\n");
         rendered.push_str(text.get(..cut).unwrap_or_default());
+        remaining -= cut;
         if cut < text.len() {
             rendered.push_str(SCOPED_AGENTS_TRUNCATION_NOTICE);
+            remaining = 0;
         }
         rendered.push_str("\n</instructions>\n\n");
-        remaining -= cut;
     }
 
     if !omitted.is_empty() {
