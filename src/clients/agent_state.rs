@@ -1315,15 +1315,17 @@ fn push_pin(pins: &mut Vec<InvocationPin>, source_index: usize, kind: Invocation
 
 pub(super) fn accumulate_usage(total_usage: &mut Usage, turn_usage: Option<&Usage>) {
     if let Some(usage) = turn_usage {
-        total_usage.input_tokens += usage.input_tokens;
+        total_usage.input_tokens = total_usage.input_tokens.saturating_add(usage.input_tokens);
         total_usage
             .input_tokens_details
             .add(usage.input_tokens_details);
-        total_usage.output_tokens += usage.output_tokens;
+        total_usage.output_tokens = total_usage
+            .output_tokens
+            .saturating_add(usage.output_tokens);
         total_usage
             .output_tokens_details
             .add(usage.output_tokens_details);
-        total_usage.total_tokens += usage.total_tokens;
+        total_usage.total_tokens = total_usage.total_tokens.saturating_add(usage.total_tokens);
     }
 }
 
