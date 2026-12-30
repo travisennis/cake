@@ -335,7 +335,7 @@ fn run_failure(
 
 fn credential_fact(definition: &ModelDefinition) -> CredentialFact {
     let env_name = definition.api_key_env.clone();
-    let present = std::env::var(&env_name).is_ok_and(|value| !value.is_empty());
+    let present = std::env::var_os(&env_name).is_some_and(|value| !value.is_empty());
     CredentialFact {
         source: "environment",
         name: env_name,

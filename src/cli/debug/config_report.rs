@@ -130,7 +130,7 @@ impl ModelReport {
 }
 
 fn credential_report(definition: &ModelDefinition) -> CredentialReport {
-    let present = std::env::var(&definition.api_key_env).is_ok_and(|value| !value.is_empty());
+    let present = std::env::var_os(&definition.api_key_env).is_some_and(|value| !value.is_empty());
     CredentialReport {
         source: "environment",
         name: Some(definition.api_key_env.clone()),
