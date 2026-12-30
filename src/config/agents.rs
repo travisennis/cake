@@ -75,7 +75,7 @@ pub fn read_agents_files(working_dir: &Path) -> Vec<AgentsFile> {
 
     let xdg_agents_path = super::config_dir().join("AGENTS.md");
     if let Ok(content) = fs::read_to_string(&xdg_agents_path) {
-        let display_path = if std::env::var("XDG_CONFIG_HOME").is_ok_and(|d| !d.is_empty()) {
+        let display_path = if super::config_dir::xdg_config_home().is_some() {
             "$XDG_CONFIG_HOME/AGENTS.md".to_string()
         } else {
             "~/.config/AGENTS.md".to_string()
