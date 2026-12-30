@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -254,8 +255,8 @@ struct HookRecord<'a> {
     version: u8,
     session_id: String,
     task_id: String,
-    transcript_path: Option<&'a PathBuf>,
-    cwd: &'a PathBuf,
+    transcript_path: Option<Cow<'a, str>>,
+    cwd: Cow<'a, str>,
     hook_event_name: &'static str,
     model: &'a str,
     timestamp: String,
@@ -608,8 +609,12 @@ impl HookRunner {
             version: 1,
             session_id: self.context.session_id.to_string(),
             task_id: self.context.task_id.to_string(),
-            transcript_path: self.context.transcript_path.as_ref(),
-            cwd: &self.context.cwd,
+            transcript_path: self
+                .context
+                .transcript_path
+                .as_ref()
+                .map(|path| path.to_string_lossy()),
+            cwd: self.context.cwd.to_string_lossy(),
             hook_event_name: event.as_str(),
             model: &self.context.model,
             timestamp: Timestamp::now().to_rfc3339_with_offset(jiff::tz::Offset::UTC),
