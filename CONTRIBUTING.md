@@ -99,13 +99,9 @@ Add documentation only when the change affects a user workflow, external contrac
 
 ## Module size
 
-`just lint-module-size` reports every `src/` file over 800 production lines. It is a report, not a gate: the brace-counting heuristic in `scripts/lint-module-size.py` documents the cases it misclassifies. Treat the report as a direction rather than a threshold to cross --- new functionality goes in a new module, and a change to a file already over the line should not make it longer.
+`just lint-module-size` reports every `src/` file over 800 lines. It is a report, not a gate: `scripts/lint-module-size.py` counts raw lines, including blank lines and comments, so treat the report as a direction rather than a threshold to cross --- new functionality goes in a new module, and a change to a file already over the line should not make it longer.
 
-These files are already over the production threshold, which is what makes them the ones that attract unrelated changes. Add to one only when the change belongs to what the file already does:
-
-`src/cli/bash.rs`, `src/clients/agent/agent_loop.rs`, `src/clients/agent_runner.rs`, `src/clients/responses.rs`, `src/clients/tools/bash.rs`, `src/clients/tools/edit.rs`, `src/clients/tools/mod.rs`, `src/clients/tools/sandbox/mod.rs`, `src/config/settings.rs`, `src/config/toolbox.rs`, `src/hooks.rs`, `src/main.rs`, `src/types/session.rs`.
-
-`just lint-module-size` prints the current counts; do not copy them here, where they would drift.
+The files already over the threshold attract unrelated changes. Add to one only when the change belongs to what the file already does. `just lint-module-size` prints the current list and counts; do not copy them here, where they would drift.
 
 ## Git and commits
 

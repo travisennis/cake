@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lint Rust module sizes against the production-line threshold.
+"""Lint Rust module sizes against the 800-line threshold.
 
 Checks each .rs file under src/ and warns when it exceeds 800 lines.
 Exit code is always 0; this is an informational lint.
@@ -48,7 +48,7 @@ def main() -> int:
         lines = count_lines(filepath)
         if lines > THRESHOLD_PROD:
             relpath = os.path.relpath(filepath)
-            print(f"{relpath}: {lines} production lines (threshold: {THRESHOLD_PROD})")
+            print(f"{relpath}: {lines} lines (threshold: {THRESHOLD_PROD})")
             any_violations = True
 
     if not any_violations:
