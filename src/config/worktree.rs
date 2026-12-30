@@ -695,7 +695,7 @@ fn enqueue_star(
 }
 
 /// Queue the successor of a `?` token at `pos.0`, which advances across one
-/// non-`/` path byte.
+/// non-`/` Unicode scalar value.
 fn enqueue_question(
     pos: MatchPosition,
     path: &[u8],
@@ -703,8 +703,12 @@ fn enqueue_question(
     stack: &mut Vec<MatchPosition>,
 ) {
     let (pi, si) = pos;
-    if si < path.len() && path[si] != b'/' {
-        queue_position((pi + 1, si + 1), visited, stack);
+    if si < path.len() && path[si] != b'/' && (path[si] & 0xC0) != 0x80 {
+        let mut next = si + 1;
+        while next < path.len() && (path[next] & 0xC0) == 0x80 {
+            next += 1;
+        }
+        queue_position((pi + 1, next), visited, stack);
     }
 }
 
