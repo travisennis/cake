@@ -311,7 +311,7 @@ fn decode_header_meta(
                 SessionRecord::SessionMeta {
                     format_version: CURRENT_FORMAT_VERSION,
                     session_id: legacy.session_id,
-                    timestamp: legacy.timestamp.unwrap_or_else(Timestamp::now),
+                    timestamp: legacy.timestamp.unwrap_or(Timestamp::UNIX_EPOCH),
                     working_directory: legacy.working_directory,
                     model: legacy.model,
                     model_config: None,

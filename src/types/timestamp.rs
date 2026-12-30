@@ -18,6 +18,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub struct Timestamp(JiffTimestamp);
 
 impl Timestamp {
+    /// The Unix epoch.
+    pub const UNIX_EPOCH: Self = Self(JiffTimestamp::UNIX_EPOCH);
+
     /// The maximum representable timestamp.
     pub const MAX: Self = Self(JiffTimestamp::MAX);
 
