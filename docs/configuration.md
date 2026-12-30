@@ -890,7 +890,7 @@ The report covers every session under the resolved sessions directory. It shows 
 
 ## Data and diagnostics
 
-`CAKE_DATA_DIR` overrides Cake's cache and session data roots. Otherwise logs and telemetry use `~/.cache/cake/`, while resumable sessions use `~/.local/share/cake/sessions/`. Resumable sessions use this layout:
+`CAKE_DATA_DIR` overrides Cake's cache and session data roots; a relative value resolves against the directory Cake starts in. Otherwise logs and telemetry use `~/.cache/cake/`, while resumable sessions use `~/.local/share/cake/sessions/`. Resumable sessions use this layout:
 
 ```text
 <data dir>/sessions/{session_id}.jsonl

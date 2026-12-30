@@ -202,9 +202,11 @@ pub struct DataDir {
 impl DataDir {
     /// Creates a new data directory instance for session storage.
     ///
-    /// If `CAKE_DATA_DIR` is set, uses that path for both cache and sessions.
-    /// Otherwise, cache defaults to `~/.cache/cake/` and sessions to
-    /// `~/.local/share/cake/sessions/`. Directories are created if they do not exist.
+    /// If `CAKE_DATA_DIR` is set, uses that path for both cache and sessions;
+    /// a relative value is resolved against the startup directory before a
+    /// later worktree change can redirect it. Otherwise, cache defaults to
+    /// `~/.cache/cake/` and sessions to `~/.local/share/cake/sessions/`.
+    /// Directories are created if they do not exist.
     ///
     /// # Errors
     ///
@@ -212,11 +214,15 @@ impl DataDir {
     /// (for example, when a sandbox denies access to the default home paths),
     /// and an untyped error when the home directory cannot be determined.
     pub fn new() -> anyhow::Result<Self> {
-        let (data_dir, sessions_dir) = if let Some(custom) = std::env::var("CAKE_DATA_DIR")
-            .ok()
-            .filter(|v| !v.is_empty())
+        let (data_dir, sessions_dir) = if let Some(custom) =
+            std::env::var_os("CAKE_DATA_DIR").filter(|value| !value.is_empty())
         {
             let custom = PathBuf::from(custom);
+            let custom = if custom.is_absolute() {
+                custom
+            } else {
+                std::env::current_dir()?.join(custom)
+            };
             (custom.clone(), custom.join("sessions"))
         } else {
             let home_dir = dirs::home_dir();
