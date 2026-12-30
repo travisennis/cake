@@ -538,7 +538,11 @@ fn render_skill_entry(skill: &Skill, description: &str) -> String {
         "    <description>{}</description>",
         xml_escape(description)
     );
-    _ = writeln!(xml, "    <location>{}</location>", skill.location.display());
+    _ = writeln!(
+        xml,
+        "    <location>{}</location>",
+        xml_escape(&skill.location.to_string_lossy())
+    );
     xml.push_str("  </skill>\n");
     xml
 }
@@ -643,50 +647,10 @@ pub fn discover_skills_with_paths(
     let mut scanned_dirs = 0;
 
     let project_skills_dir = working_dir.join(".agents").join("skills");
-
-    let mut project_skill_names = HashSet::new();
-    if project_skills_dir.exists() && project_skills_dir.is_dir() {
-        scan_directory(
-            &project_skills_dir,
-            SkillScope::Project,
-            &mut catalog,
-            &mut project_skill_names,
-            &mut scanned_dirs,
-            0,
-        );
-    }
-
-    let mut configured_skill_names = HashSet::new();
-    for configured_dir in configured_skill_dirs {
-        if configured_dir.exists() && configured_dir.is_dir() {
-            let before = configured_skill_names.len();
-            scan_directory(
-                configured_dir,
-                SkillScope::Configured,
-                &mut catalog,
-                &mut configured_skill_names,
-                &mut scanned_dirs,
-                0,
-            );
-            if configured_skill_names.len() == before {
-                catalog.diagnostics.push(SkillDiagnostic {
-                    level: DiagnosticLevel::Warning,
-                    message: format!(
-                        "Configured skills path '{}' resolved to zero skills (directory exists but contains no SKILL.md files)",
-                        configured_dir.display()
-                    ),
-                    file: configured_dir.clone(),
-                });
-            }
-        } else {
-            catalog.diagnostics.push(SkillDiagnostic {
-                level: DiagnosticLevel::Warning,
-                message: "Configured skill directory does not exist or is not a directory"
-                    .to_string(),
-                file: configured_dir.clone(),
-            });
-        }
-    }
+    let project_skill_names =
+        discover_project_skills(&project_skills_dir, &mut catalog, &mut scanned_dirs);
+    let configured_skill_names =
+        discover_configured_skills(configured_skill_dirs, &mut catalog, &mut scanned_dirs);
 
     catalog.skills.retain(|s| {
         if s.scope == SkillScope::Configured && project_skill_names.contains(&s.name) {
@@ -704,41 +668,151 @@ pub fn discover_skills_with_paths(
         }
     });
 
-    if let Some(user_dir) = user_skills_dir.as_deref()
-        && user_dir.exists()
-        && user_dir.is_dir()
-    {
-        let mut user_skill_names = HashSet::new();
-        scan_directory(
+    if let Some(user_dir) = user_skills_dir.as_deref() {
+        discover_user_skills(
             user_dir,
-            SkillScope::User,
             &mut catalog,
-            &mut user_skill_names,
             &mut scanned_dirs,
-            0,
+            &project_skill_names,
+            &configured_skill_names,
         );
-
-        catalog.skills.retain(|s| {
-            if s.scope == SkillScope::User
-                && (project_skill_names.contains(&s.name)
-                    || configured_skill_names.contains(&s.name))
-            {
-                catalog.diagnostics.push(SkillDiagnostic {
-                    level: DiagnosticLevel::Warning,
-                    message: format!(
-                        "User skill '{}' shadowed by higher-precedence skill",
-                        s.name
-                    ),
-                    file: s.location.clone(),
-                });
-                false
-            } else {
-                true
-            }
-        });
     }
 
     catalog
+}
+
+/// Whether `dir` is a directory, `false` when it is missing or not a directory,
+/// and an error message when it cannot be inspected.
+fn inspect_skill_dir(dir: &Path) -> Result<bool, String> {
+    match std::fs::metadata(dir) {
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn discover_project_skills(
+    project_skills_dir: &Path,
+    catalog: &mut SkillCatalog,
+    scanned_dirs: &mut usize,
+) -> HashSet<String> {
+    let mut project_skill_names = HashSet::new();
+    match inspect_skill_dir(project_skills_dir) {
+        Ok(true) => scan_directory(
+            project_skills_dir,
+            SkillScope::Project,
+            catalog,
+            &mut project_skill_names,
+            scanned_dirs,
+            0,
+        ),
+        Ok(false) => {},
+        Err(error) => push_skill_warning(
+            catalog,
+            format!("Failed to inspect skill directory: {error}"),
+            project_skills_dir,
+        ),
+    }
+    project_skill_names
+}
+
+fn discover_configured_skills(
+    configured_skill_dirs: &[PathBuf],
+    catalog: &mut SkillCatalog,
+    scanned_dirs: &mut usize,
+) -> HashSet<String> {
+    let mut configured_skill_names = HashSet::new();
+    for configured_dir in configured_skill_dirs {
+        match inspect_skill_dir(configured_dir) {
+            Ok(true) => {
+                let before = configured_skill_names.len();
+                scan_directory(
+                    configured_dir,
+                    SkillScope::Configured,
+                    catalog,
+                    &mut configured_skill_names,
+                    scanned_dirs,
+                    0,
+                );
+                if configured_skill_names.len() == before {
+                    push_skill_warning(
+                        catalog,
+                        format!(
+                            "Configured skills path '{}' resolved to zero skills (directory exists but contains no SKILL.md files)",
+                            configured_dir.display()
+                        ),
+                        configured_dir,
+                    );
+                }
+            },
+            Ok(false) => push_skill_warning(
+                catalog,
+                "Configured skill directory does not exist or is not a directory".to_string(),
+                configured_dir,
+            ),
+            Err(error) => push_skill_warning(
+                catalog,
+                format!("Configured skill directory could not be inspected: {error}"),
+                configured_dir,
+            ),
+        }
+    }
+    configured_skill_names
+}
+
+fn discover_user_skills(
+    user_dir: &Path,
+    catalog: &mut SkillCatalog,
+    scanned_dirs: &mut usize,
+    project_skill_names: &HashSet<String>,
+    configured_skill_names: &HashSet<String>,
+) {
+    match inspect_skill_dir(user_dir) {
+        Ok(true) => {
+            let mut user_skill_names = HashSet::new();
+            scan_directory(
+                user_dir,
+                SkillScope::User,
+                catalog,
+                &mut user_skill_names,
+                scanned_dirs,
+                0,
+            );
+
+            catalog.skills.retain(|s| {
+                if s.scope == SkillScope::User
+                    && (project_skill_names.contains(&s.name)
+                        || configured_skill_names.contains(&s.name))
+                {
+                    catalog.diagnostics.push(SkillDiagnostic {
+                        level: DiagnosticLevel::Warning,
+                        message: format!(
+                            "User skill '{}' shadowed by higher-precedence skill",
+                            s.name
+                        ),
+                        file: s.location.clone(),
+                    });
+                    false
+                } else {
+                    true
+                }
+            });
+        },
+        Ok(false) => {},
+        Err(error) => push_skill_warning(
+            catalog,
+            format!("Failed to inspect skill directory: {error}"),
+            user_dir,
+        ),
+    }
+}
+
+fn push_skill_warning(catalog: &mut SkillCatalog, message: String, file: &Path) {
+    catalog.diagnostics.push(SkillDiagnostic {
+        level: DiagnosticLevel::Warning,
+        message,
+        file: file.to_path_buf(),
+    });
 }
 
 /// Parse a platform-separated skill path string and expand `~` to the home directory.
@@ -783,8 +857,39 @@ fn scan_directory(
         },
     };
 
+    let mut candidate_paths = collect_candidate_paths(entries, dir, catalog);
+    candidate_paths.sort();
+
+    let parsed_skills = crate::concurrency::map_ordered(&candidate_paths, |path| {
+        parse_skill_candidate(path, scope)
+    });
+
+    for (path, parsed_skill) in candidate_paths.into_iter().zip(parsed_skills) {
+        if let Some(parsed_skill) = parsed_skill {
+            apply_parsed_skill(catalog, names_seen, parsed_skill);
+        }
+        scan_directory(&path, scope, catalog, names_seen, scanned_dirs, depth + 1);
+    }
+}
+
+fn collect_candidate_paths(
+    entries: std::fs::ReadDir,
+    dir: &Path,
+    catalog: &mut SkillCatalog,
+) -> Vec<PathBuf> {
     let mut candidate_paths = Vec::new();
-    for entry in entries.filter_map(Result::ok) {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                push_skill_warning(
+                    catalog,
+                    format!("Failed to read directory entry: {error}"),
+                    dir,
+                );
+                continue;
+            },
+        };
         let path = entry.path();
         let Ok(file_type) = entry.file_type() else {
             continue;
@@ -802,18 +907,7 @@ fn scan_directory(
 
         candidate_paths.push(path);
     }
-    candidate_paths.sort();
-
-    let parsed_skills = crate::concurrency::map_ordered(&candidate_paths, |path| {
-        parse_skill_candidate(path, scope)
-    });
-
-    for (path, parsed_skill) in candidate_paths.into_iter().zip(parsed_skills) {
-        if let Some(parsed_skill) = parsed_skill {
-            apply_parsed_skill(catalog, names_seen, parsed_skill);
-        }
-        scan_directory(&path, scope, catalog, names_seen, scanned_dirs, depth + 1);
-    }
+    candidate_paths
 }
 
 fn parse_skill_candidate(path: &Path, scope: SkillScope) -> Option<Result<Skill, SkillDiagnostic>> {
