@@ -79,7 +79,7 @@ if [ -n "$scheduled_non_msrv" ]; then
     fail=1
 fi
 
-awk '
+missing=$(awk '
     /^  [[:alnum:]_-]+:/ {
         job = $1
         sub(":", "", job)
@@ -99,14 +99,13 @@ awk '
             print FILENAME ":" NR
         }
     }
-' expected="$version" .github/workflows/scheduled.yml > /tmp/cake-rust-toolchain-missing.$$
+' expected="$version" .github/workflows/scheduled.yml)
 
-if [ -s /tmp/cake-rust-toolchain-missing.$$ ]; then
+if [ -n "$missing" ]; then
     echo "ERROR: scheduled workflow has non-MSRV stable Rust steps without explicit toolchain: $version" >&2
-    cat /tmp/cake-rust-toolchain-missing.$$ >&2
+    printf '%s\n' "$missing" >&2
     fail=1
 fi
-rm -f /tmp/cake-rust-toolchain-missing.$$
 
 # .mise.toml restates the project toolchain for local bootstrap; it must not
 # drift from rust-toolchain.toml, which stays the source of truth.
