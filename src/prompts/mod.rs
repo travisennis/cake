@@ -157,6 +157,22 @@ fn read_prompt_override(path: &Path, source: PromptSource) -> Option<String> {
     }
 }
 
+/// Read the automatic user prompt, treating absence as silent but reporting
+/// other read errors.
+fn read_user_prompt_override(path: &Path) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => {
+            PromptSource::User.log_success(path);
+            Some(content.trim().to_string())
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            PromptSource::User.log_failure(path, &error);
+            None
+        },
+    }
+}
+
 /// The source that supplied the system prompt for a run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemPromptSource {
@@ -230,7 +246,7 @@ pub fn resolve_system_prompt_source(
     }
 
     let user_path = config_dir.join("system.md");
-    if user_path.exists() && read_prompt_override(&user_path, PromptSource::User).is_some() {
+    if read_user_prompt_override(&user_path).is_some() {
         return ResolvedSystemPromptSource {
             source: SystemPromptSource::User,
             path: Some(user_path),
@@ -299,9 +315,7 @@ pub fn resolve_system_prompt_with_mcp(
     }
 
     let user_path = config_dir.join("system.md");
-    if user_path.exists()
-        && let Some(prompt) = read_prompt_override(&user_path, PromptSource::User)
-    {
+    if let Some(prompt) = read_user_prompt_override(&user_path) {
         return prompt;
     }
 
