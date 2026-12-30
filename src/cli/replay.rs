@@ -155,10 +155,9 @@ fn fail(error: ReplayError) -> anyhow::Error {
 
 /// Print one stream record as a JSON line on stdout.
 fn emit(record: &StreamRecord) -> anyhow::Result<()> {
-    serde_json::to_string(record)
-        .inspect_err(|error| tracing::warn!("Replay serialization failed: {error}"))
-        .ok()
-        .map_or(Ok(()), |json| CliOutputSink::write_stream_record(&json))
+    let json = serde_json::to_string(record)
+        .map_err(|error| anyhow::anyhow!("Replay serialization failed: {error}"))?;
+    CliOutputSink::write_stream_record(&json)
 }
 
 /// Read a session file read-only and return its records, mapping every
