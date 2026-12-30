@@ -464,6 +464,16 @@ fn scan_open_session(
         let matched = !matches!(scope, UsageScope::Cwd(_));
         ScanError::new(matched, header_error(error))
     })?;
+    let header_id = header.parsed_session_id().map_err(|error| {
+        let matched = !matches!(scope, UsageScope::Cwd(_));
+        ScanError::new(
+            matched,
+            anyhow::anyhow!(
+                "invalid session UUID '{}' in session header: {error}",
+                header.session_id
+            ),
+        )
+    })?;
 
     match scope {
         UsageScope::Cwd(working_dir)
@@ -471,7 +481,7 @@ fn scan_open_session(
         {
             return Ok(ScanStatus::Skipped);
         },
-        UsageScope::Session(uuid) if header.session_id != uuid.to_string() => {
+        UsageScope::Session(uuid) if header_id != *uuid => {
             return Err(ScanError::new(
                 true,
                 anyhow::anyhow!(
@@ -483,8 +493,9 @@ fn scan_open_session(
         _ => {},
     }
 
-    let body =
-        scan_body(path, &mut framer, &header).map_err(|error| ScanError::new(true, error))?;
+    let session_id = header_id.to_string();
+    let body = scan_body(path, &mut framer, &header, &session_id)
+        .map_err(|error| ScanError::new(true, error))?;
     Ok(ScanStatus::Matched(ScannedSession {
         row: session_row(&header, &body.totals),
         partial_tail: body.partial_tail,
@@ -495,6 +506,7 @@ fn scan_body(
     path: &Path,
     framer: &mut SessionFramer<BufReader<fs::File>>,
     header: &SessionHeader,
+    session_id: &str,
 ) -> anyhow::Result<BodyScan> {
     let mut sequence = SessionSequence::new();
     sequence
@@ -515,7 +527,7 @@ fn scan_body(
             &mut sequence,
             &mut totals,
             &mut decoder,
-            &header.session_id,
+            session_id,
             &mut compaction,
         )? {
             partial_tail = Some(warning);

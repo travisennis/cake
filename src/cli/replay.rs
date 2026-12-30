@@ -182,7 +182,7 @@ fn load_records(path: &Path, session_id: Uuid) -> Result<Vec<SessionRecord>, Rep
 
     let header =
         SessionHeader::read_framed(&mut framer).map_err(|error| header_error(error, session_id))?;
-    if header.session_id != session_id.to_string() {
+    if header.parsed_session_id().ok() != Some(session_id) {
         return Err(ReplayError::Corrupt(
             session_id.to_string(),
             format!(

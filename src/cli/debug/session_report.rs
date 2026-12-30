@@ -1304,7 +1304,12 @@ impl TranscriptScan {
                 return;
             },
         }
-        if self.session_id.as_deref() != Some(uuid.to_string().as_str()) {
+        let session_matches = self
+            .session_id
+            .as_deref()
+            .and_then(|value| Uuid::parse_str(value).ok())
+            == Some(uuid);
+        if !session_matches {
             self.state = "corrupt";
             self.error =
                 Some("session_meta session_id does not match the requested session".to_string());

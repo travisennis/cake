@@ -18,7 +18,7 @@ use anyhow::Context;
 use clap::Parser;
 use thiserror::Error;
 
-use crate::cli::{CmdRunner, CommandRunOptions};
+use crate::cli::{CliUsageError, CmdRunner, CommandRunOptions};
 use crate::config::DataDir;
 use crate::config::ModelDefinition;
 use crate::config::model::canonicalize_base_url;
@@ -137,11 +137,13 @@ fn resolve_global_field(
     if let Some(value) = provided {
         return Ok(value.trim().to_string());
     }
-    anyhow::ensure!(
-        interactive,
-        "--global needs {flag} when stdin is not a terminal; pass --template for a commented \
-         reference or run the command in a terminal"
-    );
+    if !interactive {
+        return Err(CliUsageError::new(format!(
+            "--global needs {flag} when stdin is not a terminal; pass --template for a commented \
+             reference or run the command in a terminal"
+        ))
+        .into());
+    }
     prompt_value(label, default)
 }
 
@@ -154,10 +156,12 @@ fn prompt_value(label: &str, default: Option<&str>) -> anyhow::Result<String> {
         eprint!(": ");
         io::stderr().flush()?;
         let mut line = String::new();
-        anyhow::ensure!(
-            io::stdin().read_line(&mut line)? > 0,
-            "input ended before the model configuration was complete"
-        );
+        if io::stdin().read_line(&mut line)? == 0 {
+            return Err(CliUsageError::new(
+                "input ended before the model configuration was complete",
+            )
+            .into());
+        }
         let value = line.trim();
         if !value.is_empty() {
             return Ok(value.to_string());
@@ -180,21 +184,31 @@ struct GlobalModelSpec {
 impl GlobalModelSpec {
     fn validate(&self) -> anyhow::Result<()> {
         ModelDefinition::validate_name(&self.name)?;
-        anyhow::ensure!(
-            !self.model.is_empty(),
-            "the provider model identifier is required"
-        );
+        if self.model.is_empty() {
+            return Err(CliUsageError::new("the provider model identifier is required").into());
+        }
         canonicalize_base_url(&self.base_url)
-            .map_err(|reason| anyhow::anyhow!("invalid base URL: {reason}"))?;
-        anyhow::ensure!(
-            crate::config::settings::is_valid_api_key_env(&self.api_key_env),
-            "the API key environment variable must be ASCII letters, digits, and underscores, not \
-             starting with a digit"
-        );
-        anyhow::ensure!(
-            matches!(self.api_type.as_str(), "chat_completions" | "responses"),
-            "api_type must be chat_completions or responses"
-        );
+            .map_err(|reason| CliUsageError::new(format!("invalid base URL: {reason}")))?;
+        if crate::config::model::is_retired_codex_backend(&self.base_url) {
+            return Err(
+                crate::config::settings::SettingsError::RetiredModelBackend {
+                    name: self.name.clone(),
+                }
+                .into(),
+            );
+        }
+        if !crate::config::settings::is_valid_api_key_env(&self.api_key_env) {
+            return Err(CliUsageError::new(
+                "the API key environment variable must be ASCII letters, digits, and underscores, \
+                 not starting with a digit",
+            )
+            .into());
+        }
+        if !matches!(self.api_type.as_str(), "chat_completions" | "responses") {
+            return Err(
+                CliUsageError::new("api_type must be chat_completions or responses").into(),
+            );
+        }
         Ok(())
     }
 }

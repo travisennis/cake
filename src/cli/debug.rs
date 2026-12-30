@@ -3,8 +3,8 @@ use crate::cli::settings::load_settings;
 use crate::cli::{
     CHECK_BLOBS_DIRECTORY, CHECK_BLOBS_ORPHANED_STORE, CHECK_BLOBS_REFERENCE_CORRUPT,
     CHECK_BLOBS_REFERENCE_MISSING, CHECK_BLOBS_SESSION, CHECK_BLOBS_TEMPORARY,
-    CHECK_BLOBS_UNREFERENCED, CHECK_MCP_CONFIG, CHECK_MCP_SERVER, CmdRunner, CommandRunOptions,
-    DiagnosticCheck, DiagnosticDocument, report_failure, settings_warnings,
+    CHECK_BLOBS_UNREFERENCED, CHECK_MCP_CONFIG, CHECK_MCP_SERVER, CliUsageError, CmdRunner,
+    CommandRunOptions, DiagnosticCheck, DiagnosticDocument, report_failure, settings_warnings,
 };
 use crate::clients::SandboxPolicy;
 use crate::clients::mcp::{McpFailureReason, McpFailureStage, connect_server};
@@ -646,7 +646,7 @@ fn run_skills(
     options: &CommandRunOptions<'_>,
 ) -> anyhow::Result<()> {
     if catalog_budget == Some(0) || description_budget == Some(0) {
-        return Err(anyhow::anyhow!("skill budgets must be positive integers"));
+        return Err(CliUsageError::new("skill budgets must be positive integers").into());
     }
     let load = load_settings("debug skills", json, options)?;
     let loaded = load.settings;
