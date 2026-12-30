@@ -111,6 +111,7 @@ fn worktrees_dir(repo_root: &Path) -> PathBuf {
 pub fn create(from: &Path, name: Option<&str>) -> anyhow::Result<Worktree> {
     let repo_root = find_repo_root(from)?;
     let wt_name = name.map_or_else(generate_name, ToString::to_string);
+    validate_worktree_name(&wt_name)?;
     let branch = format!("worktree-{wt_name}");
     let wt_path = worktrees_dir(&repo_root).join(&wt_name);
 
@@ -335,6 +336,7 @@ pub fn has_changes(wt_path: &Path) -> anyhow::Result<bool> {
 /// Set `force` to `true` to remove even if there are uncommitted changes.
 pub fn remove(from: &Path, name: &str, force: bool) -> anyhow::Result<()> {
     let repo_root = find_repo_root(from)?;
+    validate_worktree_name(name)?;
     let wt_path = worktrees_dir(&repo_root).join(name);
     let branch = format!("worktree-{name}");
 
@@ -361,9 +363,15 @@ pub fn remove(from: &Path, name: &str, force: bool) -> anyhow::Result<()> {
         return Err(anyhow!("Failed to remove worktree: {stderr}"));
     }
 
+    delete_worktree_branch(&repo_root, &branch, force)?;
+
+    Ok(())
+}
+
+fn delete_worktree_branch(repo_root: &Path, branch: &str, force: bool) -> anyhow::Result<()> {
     let branch_flag = if force { "-D" } else { "-d" };
-    let branch_output = git::command(&repo_root)
-        .args(["branch", branch_flag, &branch])
+    let branch_output = git::command(repo_root)
+        .args(["branch", branch_flag, branch])
         .output()
         .context("Failed to delete branch")?;
 
@@ -375,6 +383,25 @@ pub fn remove(from: &Path, name: &str, force: bool) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// Reject a worktree name that is not one plain path component.
+///
+/// The name becomes both a directory under `.cake/worktrees` and a branch
+/// suffix, so separators, `.`, `..`, and absolute paths are rejected before
+/// any path join can escape the worktree root.
+fn validate_worktree_name(name: &str) -> anyhow::Result<()> {
+    let mut components = Path::new(name).components();
+    let valid = !name.is_empty()
+        && matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none();
+    if valid {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "Invalid worktree name '{name}': use a single name without path separators"
+        ))
+    }
 }
 
 /// The name of the control file that lists files to copy into new worktrees.
