@@ -2209,8 +2209,9 @@ fn scan_logs(data_dir: &DataDir, from: Option<Timestamp>, to: Option<Timestamp>)
             .then_with(|| left.path.cmp(&right.path))
     });
     if logs.len() > LOG_LIMIT {
-        report.logs_truncated = logs.len() - LOG_LIMIT;
-        logs.truncate(LOG_LIMIT);
+        let dropped = logs.len() - LOG_LIMIT;
+        report.logs_truncated = dropped;
+        logs.drain(..dropped);
     }
     report.logs = logs;
     LogScan { report, warning }
