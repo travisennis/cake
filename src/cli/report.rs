@@ -161,6 +161,7 @@ impl From<&McpServerConfig> for McpDefinition {
 pub struct Table {
     headers: Vec<&'static str>,
     rows: Vec<Vec<String>>,
+    widths: Vec<usize>,
 }
 
 impl Table {
@@ -168,11 +169,21 @@ impl Table {
         Self {
             headers: headers.to_vec(),
             rows: Vec::new(),
+            widths: headers
+                .iter()
+                .map(|header| header.chars().count())
+                .collect(),
         }
     }
 
     pub fn push(&mut self, cells: &[&str]) {
         debug_assert_eq!(cells.len(), self.headers.len());
+        for (index, cell) in cells.iter().enumerate() {
+            let width = cell.chars().count();
+            if width > self.widths[index] {
+                self.widths[index] = width;
+            }
+        }
         self.rows
             .push(cells.iter().map(|cell| (*cell).to_string()).collect());
     }
@@ -182,7 +193,7 @@ impl Table {
     }
 
     pub fn separator(&self) -> String {
-        let widths = self.widths();
+        let widths = &self.widths;
         widths
             .iter()
             .map(|width| "-".repeat(*width))
@@ -207,18 +218,8 @@ impl Table {
         output
     }
 
-    fn widths(&self) -> Vec<usize> {
-        let mut widths: Vec<usize> = self.headers.iter().map(|header| header.len()).collect();
-        for row in &self.rows {
-            for (index, cell) in row.iter().enumerate() {
-                widths[index] = widths[index].max(cell.len());
-            }
-        }
-        widths
-    }
-
     fn line(&self, cells: &[&str], trim_end: bool) -> String {
-        let widths = self.widths();
+        let widths = &self.widths;
         let mut line = String::new();
         for (index, cell) in cells.iter().enumerate() {
             if index > 0 {
