@@ -1,3 +1,4 @@
+use serde::Deserialize;
 use tracing::{trace, warn};
 
 use crate::clients::agent::TurnResult;
@@ -530,7 +531,7 @@ fn apply_output_item_done(accumulator: &mut StreamAccumulator, event: &serde_jso
         return;
     };
 
-    match serde_json::from_value::<OutputMessage>(item.clone()) {
+    match OutputMessage::deserialize(item) {
         Ok(item) => accumulator.output.push(item),
         Err(error) => record_output_item_decode_failure(
             accumulator,
@@ -583,15 +584,14 @@ fn apply_response_metadata(accumulator: &mut StreamAccumulator, response: &serde
         .map(str::to_string);
     if let Some(usage) = response
         .get("usage")
-        .cloned()
-        .and_then(|usage| serde_json::from_value::<ApiUsage>(usage).ok())
+        .and_then(|usage| ApiUsage::deserialize(usage).ok())
     {
         accumulator.usage = Some(usage);
     }
     if let Some(output) = response.get("output")
         && !output.is_null()
     {
-        match serde_json::from_value::<Vec<OutputMessage>>(output.clone()) {
+        match Vec::<OutputMessage>::deserialize(output) {
             Ok(items) if !items.is_empty() => accumulator.output = items,
             Ok(_) => {},
             Err(error) => {
@@ -607,8 +607,9 @@ fn apply_response_terminal(
     event: &serde_json::Value,
 ) -> anyhow::Result<()> {
     record_terminal(accumulator, terminal)?;
-    let response = event.get("response").cloned().unwrap_or_default();
-    apply_response_metadata(accumulator, &response);
+    if let Some(response) = event.get("response") {
+        apply_response_metadata(accumulator, response);
+    }
     Ok(())
 }
 
@@ -707,8 +708,7 @@ fn apply_response_failed(event: &serde_json::Value) -> anyhow::Result<()> {
         .unwrap_or("<missing id>");
     let reported_usage = response
         .and_then(|response| response.get("usage"))
-        .cloned()
-        .and_then(|usage| serde_json::from_value::<ApiUsage>(usage).ok())
+        .and_then(|usage| ApiUsage::deserialize(usage).ok())
         .map(|usage| map_usage(&usage, response_id));
 
     Err(anyhow::Error::new(ResponsesStreamFailed {
