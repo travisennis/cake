@@ -3,8 +3,9 @@ use crate::cli::settings::load_settings;
 use crate::cli::{
     CHECK_BLOBS_DIRECTORY, CHECK_BLOBS_ORPHANED_STORE, CHECK_BLOBS_REFERENCE_CORRUPT,
     CHECK_BLOBS_REFERENCE_MISSING, CHECK_BLOBS_SESSION, CHECK_BLOBS_TEMPORARY,
-    CHECK_BLOBS_UNREFERENCED, CHECK_MCP_CONFIG, CHECK_MCP_SERVER, CliUsageError, CmdRunner,
-    CommandRunOptions, DiagnosticCheck, DiagnosticDocument, report_failure, settings_warnings,
+    CHECK_BLOBS_UNREFERENCED, CHECK_CONFIG_PROJECT_TRUST, CHECK_MCP_CONFIG, CHECK_MCP_SERVER,
+    CliUsageError, CmdRunner, CommandRunOptions, DiagnosticCheck, DiagnosticDocument,
+    report_failure, settings_warnings,
 };
 use crate::clients::SandboxPolicy;
 use crate::clients::mcp::{McpFailureReason, McpFailureStage, connect_server};
@@ -742,11 +743,20 @@ async fn run_mcp(
     .map_err(|error| report_failure(json_output, "debug mcp", CHECK_MCP_CONFIG, error.into()))?;
 
     let reports = collect_mcp_reports(&discovery.servers, &current_dir).await;
-    let checks = mcp_checks(&discovery.warnings, &reports);
+    let mut checks = settings_warnings(&load.settings.warnings);
+    if let Some(message) = project_trust_warning_message(&load.trust) {
+        checks.push(DiagnosticCheck::warning(
+            CHECK_CONFIG_PROJECT_TRUST,
+            message,
+        ));
+    }
+    checks.extend(mcp_checks(&discovery.warnings, &reports));
 
     if json_output {
         print_mcp_document(&reports, checks);
     } else {
+        load.settings.print_warnings();
+        print_project_trust_warning(&load.trust);
         print_mcp_text(&discovery.warnings, &reports);
     }
     Ok(())
