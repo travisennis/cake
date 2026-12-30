@@ -654,26 +654,33 @@ pub fn valid_env_name(name: &str) -> bool {
 ///
 /// The result fits the 64-character provider limit. Characters outside
 /// `[A-Za-z0-9_-]` become `_`; a name that would exceed the limit is truncated
-/// and given a deterministic eight-hex-character digest suffix so two long
-/// names cannot collapse into one.
+/// and given a deterministic eight-hex-character digest suffix derived from
+/// the original names so two long names cannot collapse into one after
+/// sanitization.
 #[must_use]
 pub fn registered_tool_name(server: &str, tool: &str) -> Option<String> {
-    let server = sanitize_component(server);
-    let tool = sanitize_component(tool);
-    if !has_alphanumeric(&server) || !has_alphanumeric(&tool) {
+    let sanitized_server = sanitize_component(server);
+    let sanitized_tool = sanitize_component(tool);
+    if !has_alphanumeric(&sanitized_server) || !has_alphanumeric(&sanitized_tool) {
         return None;
     }
-    let candidate = format!("{MCP_TOOL_PREFIX}{server}__{tool}");
+    let candidate = format!("{MCP_TOOL_PREFIX}{sanitized_server}__{sanitized_tool}");
     if candidate.len() <= MAX_REGISTERED_NAME_LEN {
         return Some(candidate);
     }
 
-    let digest = sha256_hex(candidate.as_bytes());
+    let digest = if sanitized_server == server && sanitized_tool == tool {
+        sha256_hex(candidate.as_bytes())
+    } else {
+        sha256_hex(format!("{MCP_TOOL_PREFIX}{server}__{tool}").as_bytes())
+    };
     let digest = digest.get(..8).unwrap_or(digest.as_str());
-    let fixed_len = MCP_TOOL_PREFIX.len() + server.len() + 2 + TRUNCATION_SUFFIX_LEN;
+    let fixed_len = MCP_TOOL_PREFIX.len() + sanitized_server.len() + 2 + TRUNCATION_SUFFIX_LEN;
     let keep = MAX_REGISTERED_NAME_LEN.saturating_sub(fixed_len);
-    let truncated: String = tool.chars().take(keep.max(1)).collect();
-    Some(format!("{MCP_TOOL_PREFIX}{server}__{truncated}__{digest}"))
+    let truncated: String = sanitized_tool.chars().take(keep.max(1)).collect();
+    Some(format!(
+        "{MCP_TOOL_PREFIX}{sanitized_server}__{truncated}__{digest}"
+    ))
 }
 
 /// Prefix shared by every registered tool name from one server.
