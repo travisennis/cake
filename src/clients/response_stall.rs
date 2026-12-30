@@ -237,9 +237,10 @@ pub(super) async fn read_body(
 /// Read a response body while forwarding each transport chunk to a callback.
 ///
 /// The decoder sees bytes before the body completes, which lets streaming
-/// backends emit text deltas without waiting for the terminal event. The bytes
-/// are still retained so a stall or transport failure can carry the same
-/// bounded preview as [`read_body`].
+/// backends emit text deltas without waiting for the terminal event. Only a
+/// bounded preview prefix is retained so a stall or transport failure can
+/// carry the same bounded preview as [`read_body`]; callers consume the full
+/// stream incrementally through `on_chunk`.
 ///
 /// # Errors
 ///
@@ -254,30 +255,35 @@ pub(super) async fn read_body_with_chunk<F>(
 where
     F: FnMut(&[u8]) -> anyhow::Result<()>,
 {
-    let mut bytes = Vec::new();
+    let mut preview = Vec::new();
+    let mut received = 0usize;
     loop {
         match tokio::time::timeout(window, response.chunk()).await {
             Ok(Ok(Some(chunk))) => {
                 on_chunk(&chunk)?;
-                bytes.extend_from_slice(&chunk);
+                received = received.saturating_add(chunk.len());
+                let remaining = PREVIEW_LIMIT.saturating_sub(preview.len());
+                if remaining > 0 {
+                    let take = chunk.len().min(remaining);
+                    preview.extend_from_slice(&chunk[..take]);
+                }
             },
-            Ok(Ok(None)) => return Ok(BodyReadOutcome::Complete(bytes)),
+            Ok(Ok(None)) => return Ok(BodyReadOutcome::Complete(Vec::new())),
             Ok(Err(error)) => {
                 return Ok(BodyReadOutcome::Failed(FailedBody {
-                    bytes,
+                    bytes: preview,
                     error: error.into(),
                 }));
             },
             Err(_elapsed) => {
-                let phase = if bytes.is_empty() {
+                let phase = if received == 0 {
                     StallPhase::FirstByte
                 } else {
                     StallPhase::MidBody
                 };
-                let bytes_received = bytes.len();
                 return Ok(BodyReadOutcome::Stalled(StalledBody {
-                    bytes,
-                    stall: ResponseStall::new(model, phase, window, bytes_received),
+                    bytes: preview,
+                    stall: ResponseStall::new(model, phase, window, received),
                 }));
             },
         }

@@ -163,8 +163,8 @@ impl ChatStreamAccumulator {
         let previous_id = self.id.take();
         let previous_model = self.model.take();
         let previous_usage = self.usage.take();
-        self.id = id.or(previous_id);
-        self.model = model.or(previous_model);
+        self.id = id.filter(|value| !value.is_empty()).or(previous_id);
+        self.model = model.filter(|value| !value.is_empty()).or(previous_model);
         self.usage = usage.or(previous_usage);
     }
 
