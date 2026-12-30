@@ -1047,10 +1047,10 @@ impl TranscriptScan {
             return Ok(None);
         }
         self.regular_file = true;
-        match fs::File::open(path) {
+        match crate::config::session_metadata::open_regular(path) {
             Ok(file) => Ok(Some(file)),
             Err(error) => {
-                self.mark_unreadable(format!("cannot open session file: {error}"));
+                self.mark_unreadable(format!("cannot open session file: {error:#}"));
                 Ok(None)
             },
         }
@@ -1491,10 +1491,10 @@ impl TelemetryScan {
             return None;
         }
         self.state = "present";
-        match fs::File::open(path) {
+        match crate::config::session_metadata::open_regular(path) {
             Ok(file) => Some(file),
             Err(error) => {
-                self.mark_unreadable(format!("cannot open telemetry sidecar: {error}"));
+                self.mark_unreadable(format!("cannot open telemetry sidecar: {error:#}"));
                 None
             },
         }

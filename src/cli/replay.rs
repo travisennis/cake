@@ -170,13 +170,22 @@ fn emit(record: &StreamRecord) -> anyhow::Result<()> {
 /// [`crate::config::session::Session::load`]; any other malformed line is a
 /// [`ReplayError::Corrupt`] failure.
 fn load_records(path: &Path, session_id: Uuid) -> Result<Vec<SessionRecord>, ReplayError> {
-    let file = fs::File::open(path).map_err(|error| match error.kind() {
-        std::io::ErrorKind::PermissionDenied => ReplayError::Permission(session_id.to_string()),
-        std::io::ErrorKind::NotFound => ReplayError::MissingSession(session_id.to_string()),
-        _ => ReplayError::Corrupt(
-            session_id.to_string(),
-            format!("failed to read session file: {error}"),
-        ),
+    let file = crate::config::session_metadata::open_regular(path).map_err(|error| {
+        let kind = error
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind);
+        match kind {
+            Some(std::io::ErrorKind::PermissionDenied) => {
+                ReplayError::Permission(session_id.to_string())
+            },
+            Some(std::io::ErrorKind::NotFound) => {
+                ReplayError::MissingSession(session_id.to_string())
+            },
+            _ => ReplayError::Corrupt(
+                session_id.to_string(),
+                format!("failed to read session file: {error:#}"),
+            ),
+        }
     })?;
     let mut framer = SessionFramer::new(BufReader::new(file));
 

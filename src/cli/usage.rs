@@ -395,9 +395,9 @@ fn collect_named_usage(
     uuid: Uuid,
 ) -> Result<UsageReport, UsageFailure> {
     let path = data_dir.session_path(uuid);
-    let file = match fs::File::open(&path) {
+    let file = match crate::config::session_metadata::open_regular(&path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error) if io_error_kind(&error) == Some(std::io::ErrorKind::NotFound) => {
             return Err(UsageFailure::Input(UsageError::Input(format!(
                 "session not found: {uuid}"
             ))));
@@ -406,7 +406,7 @@ fn collect_named_usage(
             return Err(named_no_readable(
                 scope,
                 uuid,
-                &format!("cannot open session file {}: {error}", path.display()),
+                &format!("cannot open session file {}: {error:#}", path.display()),
             ));
         },
     };
@@ -445,13 +445,19 @@ fn named_no_readable(scope: &UsageScope, uuid: Uuid, message: &str) -> UsageFail
 
 fn scan_session_path(path: &Path, scope: &UsageScope) -> Result<ScanStatus, ScanError> {
     let matched = !matches!(scope, UsageScope::Cwd(_));
-    let file = fs::File::open(path).map_err(|error| {
+    let file = crate::config::session_metadata::open_regular(path).map_err(|error| {
         ScanError::new(
             matched,
-            anyhow::anyhow!("failed to open session file: {error}"),
+            anyhow::anyhow!("failed to open session file: {error:#}"),
         )
     })?;
     scan_open_session(path, file, scope)
+}
+
+fn io_error_kind(error: &anyhow::Error) -> Option<std::io::ErrorKind> {
+    error
+        .downcast_ref::<std::io::Error>()
+        .map(std::io::Error::kind)
 }
 
 fn scan_open_session(
