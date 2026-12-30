@@ -2804,7 +2804,9 @@ impl SettingsLoader {
     }
 
     fn validate_profiles(profiles: &HashMap<String, ProfileSettings>) -> Result<(), SettingsError> {
-        for (name, profile) in profiles {
+        let mut entries: Vec<(&String, &ProfileSettings)> = profiles.iter().collect();
+        entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
+        for (name, profile) in entries {
             if let Err(e) = ModelDefinition::validate_name(name) {
                 return Err(SettingsError::InvalidProfileName {
                     name: name.clone(),
