@@ -35,10 +35,17 @@ pub struct SessionsCommand {
 #[derive(Clone, Debug, Subcommand)]
 enum SessionsSubcommand {
     /// Set a manual session title.
-    Rename { session_id: Uuid, title: String },
+    Rename {
+        /// Session UUID
+        session_id: Uuid,
+        /// One-line title of at most 72 characters
+        title: String,
+    },
     /// Generate a title from the first prompt using the configured provider.
     Title {
+        /// Session UUID
         session_id: Uuid,
+        /// Request a new title even when automatic title generation is off
         #[arg(long, required = true)]
         regenerate: bool,
     },

@@ -668,7 +668,11 @@ impl CompactionStartData {
             Some(self.estimated_before_tokens),
             self.estimated_after_tokens,
             self.estimated_reduction_tokens,
-        )
+        )?;
+        if let Some(provenance) = self.summary_instruction_provenance.as_deref() {
+            provenance.validate()?;
+        }
+        Ok(())
     }
 }
 

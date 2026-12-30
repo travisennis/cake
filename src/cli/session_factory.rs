@@ -709,7 +709,11 @@ fn fork_seed_records(restored: &Session, new_id: uuid::Uuid) -> Vec<SessionRecor
         .iter()
         .enumerate()
         .filter_map(|(index, record)| match record {
-            record if record.to_conversation_item().is_some() => Some(record.clone()),
+            record
+                if !record.is_undelivered_prompt() && record.to_conversation_item().is_some() =>
+            {
+                Some(record.clone())
+            },
             SessionRecord::SkillActivated {
                 task_id,
                 timestamp,

@@ -212,7 +212,10 @@ impl DataDir {
     /// (for example, when a sandbox denies access to the default home paths),
     /// and an untyped error when the home directory cannot be determined.
     pub fn new() -> anyhow::Result<Self> {
-        let (data_dir, sessions_dir) = if let Ok(custom) = std::env::var("CAKE_DATA_DIR") {
+        let (data_dir, sessions_dir) = if let Some(custom) = std::env::var("CAKE_DATA_DIR")
+            .ok()
+            .filter(|v| !v.is_empty())
+        {
             let custom = PathBuf::from(custom);
             (custom.clone(), custom.join("sessions"))
         } else {
@@ -362,26 +365,45 @@ impl DataDir {
 
         tracing::info!(target: "cake", "Looking for latest session in {} for {}", session_dir.display(), working_dir.display());
 
-        if !session_dir.exists() {
-            tracing::info!(target: "cake", "Session directory does not exist: {}", session_dir.display());
-            return Ok(None);
-        }
-
-        let result = fs::read_dir(&session_dir)
-            .with_context(|| {
-                format!(
+        let entries = match fs::read_dir(&session_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                tracing::info!(target: "cake", "Session directory does not exist: {}", session_dir.display());
+                return Ok(None);
+            },
+            Err(error) => {
+                return Err(anyhow::Error::new(error).context(format!(
                     "Failed to read session directory: {}",
                     session_dir.display()
-                )
-            })?
-            .filter_map(Result::ok)
+                )));
+            },
+        };
+
+        let result = entries
+            .filter_map(|entry| match entry {
+                Ok(entry) => Some(entry),
+                Err(error) => {
+                    tracing::warn!(target: "cake", "Skipping unreadable session directory entry: {error}");
+                    None
+                },
+            })
             .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "jsonl"))
             .filter_map(|entry| {
                 let path = entry.path();
-                let header = read_session_header(&path).ok()?;
-                (header.working_directory == working_dir).then_some((path, header.timestamp))
+                let header = match read_session_header(&path) {
+                    Ok(header) => header,
+                    Err(error) => {
+                        tracing::warn!(target: "cake", "Skipping unreadable session {}: {error}", path.display());
+                        return None;
+                    },
+                };
+                (header.working_directory == working_dir).then_some((path, header))
             })
-            .max_by_key(|(_, timestamp)| *timestamp)
+            .max_by(|(_, left), (_, right)| {
+                left.timestamp
+                    .cmp(&right.timestamp)
+                    .then_with(|| right.session_id.cmp(&left.session_id))
+            })
             .map(|(path, _)| self.load_session_file(&path))
             .transpose()?;
 

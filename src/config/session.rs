@@ -959,9 +959,7 @@ const fn prompt_prefix_stable_len(runtime_context: bool, count: usize) -> Option
 /// Reject a legacy session file before an append can change its mode or tail.
 fn ensure_appendable_format(file: &File, path: &Path) -> anyhow::Result<()> {
     let mut reader = BufReader::new(file);
-    let Ok(probe) = probe_header_format(&mut reader) else {
-        return Ok(());
-    };
+    let probe = probe_header_format(&mut reader).map_err(|error| header_error(error, path))?;
     let legacy = probe
         .format
         .filter(|format| format.is_legacy())

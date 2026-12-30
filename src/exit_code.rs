@@ -146,12 +146,15 @@ fn classify_cli_command_error(err: &anyhow::Error) -> Option<u8> {
     None
 }
 
-/// Session header and appendability failures are input errors.
+/// Session header, title, and appendability failures are input errors.
 pub fn is_session_input_error(err: &anyhow::Error) -> bool {
     err.downcast_ref::<crate::config::SessionHeaderError>()
         .is_some()
         || err
             .downcast_ref::<crate::config::LegacySessionWriteError>()
+            .is_some()
+        || err
+            .downcast_ref::<crate::config::session_metadata::InvalidSessionTitle>()
             .is_some()
 }
 

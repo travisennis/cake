@@ -70,6 +70,11 @@ pub fn read(path: &Path, id: Uuid) -> Option<Metadata> {
         .then_some(meta)
 }
 
+/// A session title that does not meet the one-line title contract.
+#[derive(Debug, thiserror::Error)]
+#[error("Expected a single nonempty title of at most 72 characters without controls")]
+pub struct InvalidSessionTitle;
+
 const TITLE_LOCK_RETRIES: usize = 2;
 const TITLE_LOCK_RETRY_DELAY: Duration = Duration::from_millis(10);
 
@@ -143,10 +148,10 @@ pub fn save(
     source: TitleSource,
     usage: Vec<Usage>,
 ) -> anyhow::Result<()> {
-    ensure!(
-        valid(title),
-        "Expected a single nonempty title of at most 72 characters without controls"
-    );
+    let title = title.trim();
+    if !valid(title) {
+        return Err(InvalidSessionTitle.into());
+    }
     let target = path.with_extension("meta.json");
     validate_session_parent(&target, false, "write")?;
     let _lock = lock_titles(path, source)?;
@@ -162,7 +167,7 @@ pub fn save(
     let meta = Metadata {
         version: 1,
         session_id: id.to_string(),
-        title: title.trim().to_owned(),
+        title: title.to_owned(),
         title_source: source,
         updated_at: Timestamp::now(),
         title_usage: previous
