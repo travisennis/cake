@@ -119,6 +119,7 @@ pub struct FramedSessionLine {
 pub struct SessionFramer<R: BufRead> {
     inner: R,
     next_line_number: usize,
+    buffer: Vec<u8>,
 }
 
 impl<R: BufRead> SessionFramer<R> {
@@ -127,6 +128,7 @@ impl<R: BufRead> SessionFramer<R> {
         Self {
             inner,
             next_line_number: 1,
+            buffer: Vec::new(),
         }
     }
 
@@ -141,13 +143,13 @@ impl<R: BufRead> SessionFramer<R> {
             let line_number = self.next_line_number;
             self.next_line_number += 1;
 
-            let mut raw = Vec::new();
-            if self.inner.read_until(b'\n', &mut raw)? == 0 {
+            self.buffer.clear();
+            if self.inner.read_until(b'\n', &mut self.buffer)? == 0 {
                 return Ok(None);
             }
-            let partial_tail = !raw.ends_with(b"\n");
+            let partial_tail = !self.buffer.ends_with(b"\n");
 
-            match std::str::from_utf8(&raw) {
+            match std::str::from_utf8(&self.buffer) {
                 Ok(decoded) => {
                     let text = decoded.trim();
                     if text.is_empty() {
