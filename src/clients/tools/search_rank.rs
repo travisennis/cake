@@ -73,12 +73,12 @@ pub(super) fn rank<'a, T>(
         .collect()
 }
 
-/// Tokenize a query value, discarding duplicates.
+/// Tokenize a query value, discarding duplicates while preserving first-seen order.
 pub(super) fn tokens(value: &str, fold: CaseFold) -> Vec<String> {
+    let mut seen = HashSet::new();
     tokens_of(value, fold)
         .into_iter()
-        .collect::<HashSet<_>>()
-        .into_iter()
+        .filter(|token| seen.insert(token.clone()))
         .collect()
 }
 

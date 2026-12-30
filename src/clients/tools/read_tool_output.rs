@@ -260,27 +260,35 @@ fn byte_output(entry: &ToolOutputEntry, args: &ReadArguments) -> Result<String, 
              {total} available bytes"
         )));
     }
+    let start = utf8_index_ceil(&entry.output, requested_start);
+    if start >= total {
+        return Err(ToolError::new(format!(
+            "Invalid {READ_TOOL_OUTPUT_NAME} arguments: start_byte {requested_start} is inside the \
+             final UTF-8 character; no complete bytes remain"
+        )));
+    }
     let requested_end = args.end_byte.unwrap_or(total);
-    if requested_end <= requested_start {
+    if requested_end <= start {
         return Err(ToolError::new(format!(
             "Invalid {READ_TOOL_OUTPUT_NAME} arguments: end_byte must be after start_byte"
         )));
     }
-    let start = utf8_index_ceil(&entry.output, requested_start);
     let mut output = header(
         entry,
         &format!("Bytes from {start} of {total} (0-based, end exclusive):"),
     );
     let body_limit = MAX_RETRIEVAL_BYTES.saturating_sub(FOOTER_RESERVE_BYTES);
     let available = body_limit.saturating_sub(output.len());
-    let end = utf8_index_floor(
+    let mut end = utf8_index_floor(
         &entry.output,
         start,
         requested_end
             .min(total)
             .min(start.saturating_add(available)),
-    )
-    .max(start);
+    );
+    if end == start {
+        end = utf8_index_ceil(&entry.output, start.saturating_add(1));
+    }
     output.push_str(entry.output.get(start..end).unwrap_or_default());
     if end < total {
         _ = writeln!(

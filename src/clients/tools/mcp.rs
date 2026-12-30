@@ -99,16 +99,19 @@ async fn execute_mcp_tool(
         supports_images,
         context.limits.read_image_max_bytes,
     );
-    if result.is_error {
-        return Err(ToolError::new(rendered.output));
-    }
-
     let mut compensation_events = Vec::new();
     push_output_truncation_event_if(
         &mut compensation_events,
         registered_name,
         rendered.truncated,
     );
+    if result.is_error {
+        return Err(ToolError {
+            message: rendered.output,
+            compensation_events,
+        });
+    }
+
     Ok(ToolResult {
         output: rendered.output,
         images: rendered.images,
@@ -136,25 +139,25 @@ fn parse_arguments(registered_name: &str, arguments: &str) -> Result<Value, Tool
 
 /// The fields of a `tools/call` result this client consumes.
 #[derive(Debug)]
-struct McpCallResult {
-    content: Vec<Value>,
-    structured_content: Option<Value>,
+struct McpCallResult<'a> {
+    content: &'a [Value],
+    structured_content: Option<&'a Value>,
     is_error: bool,
 }
 
-impl McpCallResult {
-    fn parse(value: &Value) -> Result<Self, String> {
+impl<'a> McpCallResult<'a> {
+    fn parse(value: &'a Value) -> Result<Self, String> {
         let object = value
             .as_object()
             .ok_or_else(|| "result is not a JSON object".to_string())?;
-        let content = match object.get("content") {
-            None => Vec::new(),
-            Some(Value::Array(items)) => items.clone(),
+        let content: &'a [Value] = match object.get("content") {
+            None => &[],
+            Some(Value::Array(items)) => items.as_slice(),
             Some(_) => return Err("content is not an array".to_string()),
         };
         Ok(Self {
             content,
-            structured_content: object.get("structuredContent").cloned(),
+            structured_content: object.get("structuredContent"),
             is_error: object
                 .get("isError")
                 .and_then(Value::as_bool)
@@ -172,19 +175,19 @@ struct RenderedContent {
 
 /// Convert every MCP content block into text and inline images.
 fn render_content(
-    result: &McpCallResult,
+    result: &McpCallResult<'_>,
     tool_name: &str,
     supports_images: bool,
     image_limit: Option<usize>,
 ) -> RenderedContent {
     let mut parts = Vec::new();
     let mut images = Vec::new();
-    for block in &result.content {
+    for block in result.content {
         render_block(block, supports_images, image_limit, &mut parts, &mut images);
     }
 
     if parts.iter().all(|part| part.trim().is_empty())
-        && let Some(structured) = &result.structured_content
+        && let Some(structured) = result.structured_content
     {
         parts.push(pretty_json(structured));
     }

@@ -42,7 +42,7 @@ use crate::config::mcp::McpExposure;
 use crate::config::settings::ToolLimits;
 use crate::gates::composer::GatePipeline;
 use crate::session_telemetry::{CompensationEventTelemetry, CompensationKind};
-use crate::text::bounded_description;
+use crate::text::{bounded_description, utf8_index_ceil, utf8_index_floor};
 use crate::types::{ImagePart, ReplaySafety};
 
 mod bash_session;
@@ -70,7 +70,10 @@ pub fn compute_temp_directories() -> Vec<PathBuf> {
         dirs.push(canonical);
     }
 
-    if let Ok(tmpdir) = std::env::var("TMPDIR") {
+    if let Some(tmpdir) = std::env::var("TMPDIR")
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
         let tmpdir_path = PathBuf::from(&tmpdir);
         dirs.push(tmpdir_path.clone());
         if let Ok(canonical) = std::fs::canonicalize(&tmpdir)
@@ -463,20 +466,23 @@ fn extract_json_error_context(
     let offset = line_col_to_offset(payload, line, column)?;
 
     let half = JSON_PARSE_CONTEXT_WIDTH / 2;
-    let start = offset.saturating_sub(half);
-    let mut end = offset + half;
-    if end > payload.len() {
-        end = payload.len();
-    }
+    let start = utf8_index_floor(payload, 0, offset.saturating_sub(half));
+    let end = utf8_index_ceil(payload, (offset + half).min(payload.len()));
+    let before_end = utf8_index_floor(payload, start, offset);
+    let after_start = utf8_index_ceil(payload, offset);
 
-    let before = payload.get(start..offset).unwrap_or_default();
-    let after = payload.get(offset..end).unwrap_or_default();
+    let before = payload.get(start..before_end).unwrap_or_default();
+    let after = payload.get(after_start..end).unwrap_or_default();
 
     let escaped_before = escape_json_context(before);
     let escaped_after = escape_json_context(after);
 
     let snippet = format!("    {escaped_before}{escaped_after}");
-    let caret = format!("    {:>width$}", "^", width = escaped_before.len());
+    let caret = format!(
+        "    {:>width$}",
+        "^",
+        width = escaped_before.chars().count()
+    );
 
     Some((snippet, caret))
 }
@@ -590,14 +596,16 @@ fn add_intent_property(parameters: &mut serde_json::Value) {
 /// Tool schemas advertise `intent` centrally, but it is call metadata for the
 /// user interface, not tool input: strict parsers such as Edit's
 /// `deny_unknown_fields` and toolbox processes must never see it. Arguments
-/// that do not parse as a JSON object, or that contain no `intent`, are
-/// returned unchanged so the tool's own error reporting still describes the
-/// model's payload.
+/// that do not parse as a JSON object, even after the conservative repair
+/// pass, or that contain no `intent`, are returned unchanged so the tool's own
+/// error reporting still describes the model's payload.
 fn strip_intent(arguments: &str) -> String {
     if !arguments.contains(INTENT_PROPERTY) {
         return arguments.to_string();
     }
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(arguments) else {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(arguments)
+        .or_else(|_| serde_json::from_str(&repair_json_args(arguments)))
+    else {
         return arguments.to_string();
     };
     let Some(object) = value.as_object_mut() else {
