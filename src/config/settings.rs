@@ -2335,13 +2335,11 @@ impl SettingsLoader {
         origin: SettingsOrigin,
         bytes: &[u8],
     ) -> Result<SettingsSource, SettingsError> {
-        let content = std::str::from_utf8(bytes)
-            .map_err(|error| {
-                SettingsError::IoError(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
-            })?
-            .to_string();
-        let original: toml::Value = toml::from_str(&content)?;
-        let settings: Settings = toml::from_str(&content)?;
+        let content = std::str::from_utf8(bytes).map_err(|error| {
+            SettingsError::IoError(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        })?;
+        let original: toml::Value = toml::from_str(content)?;
+        let settings: Settings = toml::from_str(content)?;
         let round_trip = toml::Value::try_from(&settings)?;
         let warnings = collect_unknown_keys(&original, &round_trip, path);
         Ok(SettingsSource {
