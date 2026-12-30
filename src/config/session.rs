@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, File, OpenOptions},
+    fs::{File, OpenOptions},
     io::{BufRead, BufReader, BufWriter, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -1275,12 +1275,13 @@ pub enum SessionLiveness {
 
 /// Probe whether a session file is held by an active writer.
 ///
-/// The probe opens the file read-only and makes one non-blocking advisory lock
-/// attempt. The lock is released as soon as the probe returns. A missing file,
-/// unreadable file, or unsupported lock operation reports `Unknown` rather than
-/// waiting or mutating the session.
+/// The probe opens the regular file read-only without following a symlink and
+/// makes one non-blocking advisory lock attempt. The lock is released as soon
+/// as the probe returns. A missing, unreadable, symlinked, or non-regular file,
+/// or an unsupported lock operation, reports `Unknown` rather than waiting or
+/// mutating the session.
 pub fn probe_session_liveness(path: &Path) -> SessionLiveness {
-    let Ok(file) = fs::File::open(path) else {
+    let Ok(file) = crate::config::session_metadata::open_regular(path) else {
         return SessionLiveness::Unknown;
     };
     match FileExt::try_lock(&file) {
