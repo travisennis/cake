@@ -802,6 +802,7 @@ fn scan_directory(
 
         candidate_paths.push(path);
     }
+    candidate_paths.sort();
 
     let parsed_skills = crate::concurrency::map_ordered(&candidate_paths, |path| {
         parse_skill_candidate(path, scope)

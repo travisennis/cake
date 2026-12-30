@@ -257,14 +257,17 @@ impl HooksLoader {
         project_sources: &[HookFileSource],
     ) -> Result<LoadedHooks, HooksError> {
         let mut loaded = LoadedHooks::default();
-        if let Some(path) = global_path
-            && path.exists()
-        {
-            let content = fs::read(path).map_err(|source| HooksError::Read {
-                path: path.to_path_buf(),
-                source,
-            })?;
-            Self::parse_source(path, &content, &mut loaded)?;
+        if let Some(path) = global_path {
+            match fs::read(path) {
+                Ok(content) => Self::parse_source(path, &content, &mut loaded)?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+                Err(source) => {
+                    return Err(HooksError::Read {
+                        path: path.to_path_buf(),
+                        source,
+                    });
+                },
+            }
         }
         for source in project_sources {
             Self::parse_source(&source.path, &source.bytes, &mut loaded)?;
