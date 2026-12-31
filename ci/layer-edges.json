@@ -19,6 +19,7 @@
       "exit_code",
       "gates",
       "hooks",
+      "program_status",
       "prompts",
       "session_telemetry",
       "supervisor",

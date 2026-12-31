@@ -3,7 +3,7 @@
 //! A terminal that understands the protocol can show what cake is doing without
 //! a manifest or a title heuristic: cake reports `working` while the agent loop
 //! runs, `done` or `error` when the run ends, `blocked` while it waits for
-//! input, and `idle` when the user interrupts. See
+//! input or approval, and `idle` when the user interrupts. See
 //! [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status).
 //!
 //! Records go to stderr, only when stderr is a terminal, and only from a run
@@ -40,18 +40,19 @@ pub enum State {
     Error,
     /// The user interrupted the run.
     Idle,
-    /// Cake cannot continue until the user provides something.
+    /// Cake cannot continue until the user provides something or approves an action.
     Blocked(BlockedKind),
 }
 
 /// Why cake is blocked, as the protocol's `kind` values.
 ///
-/// Cake only ever waits for input, so `permission` and `auth` have no trigger
-/// yet and are added with the code that reports them.
+/// `auth` has no trigger yet and is added with the code that reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockedKind {
     /// The user must provide input before cake can continue.
     Question,
+    /// The user must approve an action before cake can continue.
+    Permission,
 }
 
 impl State {
@@ -70,6 +71,7 @@ impl State {
     const fn kind(self) -> Option<&'static str> {
         match self {
             Self::Blocked(BlockedKind::Question) => Some("question"),
+            Self::Blocked(BlockedKind::Permission) => Some("permission"),
             Self::Working | Self::Done | Self::Error | Self::Idle => None,
         }
     }

@@ -29,6 +29,8 @@ use rustls_platform_verifier::Verifier as PlatformVerifier;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::program_status::{BlockedKind, State};
+
 const CA_BUNDLE_ENV: &str = "CAKE_CA_BUNDLE";
 const SSL_CERT_FILE_ENV: &str = "SSL_CERT_FILE";
 const TRUST_DIR: &str = "tls";
@@ -359,7 +361,10 @@ pub async fn offer_trust(base_url: &str) -> anyhow::Result<bool> {
         "Verify this fingerprint with the server operator over a separate channel before approving."
     );
     let question = format!("Trust this certificate for {host}?");
-    let accepted = tokio::task::spawn_blocking(move || confirm(&question)).await?;
+    crate::program_status::report(State::Blocked(BlockedKind::Permission), Some(&question));
+    let answer = tokio::task::spawn_blocking(move || confirm(&question)).await;
+    crate::program_status::report(State::Working, None);
+    let accepted = answer?;
     if !accepted {
         eprintln!("TLS trust not saved for {host}.");
         return Ok(false);
