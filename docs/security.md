@@ -25,6 +25,10 @@ The Bash tool's optional per-call `cwd` selects an existing directory that the s
 
 `tools.enabled` is a separate narrowing allowlist for the model-visible and executable tool registry. Selecting Bash includes its BashSession controller so yielded commands remain manageable. It cannot add authority beyond the selected sandbox policy: that policy still removes tools that are unsafe under it, and an absent key preserves the default tool set.
 
+### First use of installed toolchains
+
+Under `workspace-write`, the goal is for installed toolchains to work on a fresh machine without a warm-up run outside Cake. A tool should be able to create its own cache without gaining write access to sibling directories. On macOS, Seatbelt can grant a cache path before it exists. On Linux, Landlock binds existing filesystem objects, so a missing cache outside other writable grants may still require the user to create the directory before starting Cake.
+
 ### In-process file-tool grants
 
 `PathGrants` is the single owner of resolved filesystem grants. The OS sandbox and the in-process file tools use different projections of that value so their authority differs only where intended. The in-process read-write grants are the working directory, Cake-managed temporary directories, configured writable directories (`directories` and `[sandbox].writable`), validated linked-worktree Git directories, and the user skill root `~/.agents/skills`. The read-only grants are built-in system and toolchain paths, `--add-dir`, `[sandbox].read_only`, skill directories, the global config directory, and Cake's own state roots. The four Bash-only SCM metadata reads described below are added only to the Bash projection, not to this in-process set; the Git metadata paths `~/.config/git` and `~/.gitattributes` remain built-in read-only grants in both projections. `Read` and `ReadImage` accept both classes; `Edit` and `Write` accept only read-write grants. Under `read-only`, configured writable
