@@ -182,7 +182,7 @@ Only enable hook files and toolbox directories you trust. The project-local `.ca
 
 ## Sessions, logs, and telemetry
 
-Project `[sessions]` title settings require project trust. Enabling generation can send prompt text to a separate configured model. Explicit regeneration can disclose historical prompt text to the selected provider. Treat title metadata as sensitive because previews and generated titles can contain user input.
+Project `[sessions]` title settings require project trust. Enabling generation can send prompt text to a separate configured model. Explicit regeneration and `cake sessions generate-titles` can disclose historical prompt text to the selected provider; `cake sessions generate-titles --dry-run` sends nothing. Treat title metadata as sensitive because previews and generated titles can contain user input.
 
 Session transcripts and their payload blobs, which hold image bytes and externalized tool-output text, can contain prompts, model responses, tool calls and outputs, hook records, paths, and other sensitive project information. Protect `~/.local/share/cake/sessions/` or the configured data directory accordingly.
 

@@ -156,7 +156,7 @@ pub fn save(
     }
     let target = path.with_extension("meta.json");
     validate_session_parent(&target, false, "write")?;
-    let _lock = lock_titles(path, source)?;
+    let _lock = lock_titles(path)?;
     validate_session_target(&target, "write")?;
     let previous = read(path, id);
     ensure!(
@@ -180,7 +180,7 @@ pub fn save(
     Ok(())
 }
 
-fn lock_titles(path: &Path, source: TitleSource) -> anyhow::Result<File> {
+fn lock_titles(path: &Path) -> anyhow::Result<File> {
     let dir = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("Missing sessions directory"))?;
@@ -193,10 +193,6 @@ fn lock_titles(path: &Path, source: TitleSource) -> anyhow::Result<File> {
         .truncate(false)
         .write(true)
         .open(lock_path)?;
-    if source == TitleSource::Manual {
-        lock.lock()?;
-    } else {
-        lock.try_lock()?;
-    }
+    lock.lock()?;
     Ok(lock)
 }

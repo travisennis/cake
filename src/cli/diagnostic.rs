@@ -94,6 +94,10 @@ pub const CHECK_SESSIONS_DIRECTORY: &str = "sessions.directory_unreadable";
 /// during discovery.
 pub const CHECK_SESSIONS_DISCOVERY: &str = "sessions.discovery_failed";
 
+/// Check id for a selected session whose title could not be generated or saved
+/// by bulk title generation.
+pub const CHECK_SESSIONS_TITLE_FAILED: &str = "sessions.title_generation_failed";
+
 /// Check id for a usage invocation whose matching session candidates were all
 /// unreadable, or whose named session could not be read.
 pub const CHECK_USAGE_NO_READABLE_SESSIONS: &str = "usage.no_readable_sessions";

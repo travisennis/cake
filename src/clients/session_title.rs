@@ -11,7 +11,14 @@ use crate::config::{
     session_metadata::{self, TitleLease, TitleSource},
     settings::LoadedSettings,
 };
-use crate::types::{ConversationItem, Role};
+use crate::types::{ConversationItem, Role, Usage};
+
+/// A saved generated title plus the provider usage that produced it.
+#[derive(Debug, Clone)]
+pub struct GeneratedTitle {
+    pub title: String,
+    pub usage: Vec<Usage>,
+}
 
 pub struct Job {
     config: ResolvedModelConfig,
@@ -58,7 +65,7 @@ impl Job {
             return None;
         };
         let prompt: String = content.chars().take(2000).collect();
-        let lease = match self.acquire_lease(&prompt) {
+        let lease = match self.acquire_lease(&prompt, true) {
             Ok(lease) => lease,
             Err(error) => {
                 tracing::debug!(%error, "Session title unavailable");
@@ -72,22 +79,43 @@ impl Job {
         })))
     }
 
-    pub async fn generate(self, prompt: String) -> anyhow::Result<()> {
-        let lease = self.acquire_lease(&prompt)?;
+    pub async fn generate(self, prompt: String) -> anyhow::Result<GeneratedTitle> {
+        let lease = self.acquire_lease(&prompt, true)?;
         self.generate_locked(prompt, lease).await
     }
 
-    fn acquire_lease(&self, prompt: &str) -> anyhow::Result<TitleLease> {
-        ensure!(!prompt.trim().is_empty(), "Session has no text prompt");
-        ensure!(
-            !session_metadata::read(&self.path, self.id)
-                .is_some_and(|m| m.title_source == TitleSource::Manual),
-            "Session has a manual title"
-        );
-        session_metadata::lock_title_job(&self.path)
+    pub async fn generate_if_untitled(self, prompt: String) -> anyhow::Result<GeneratedTitle> {
+        let lease = self.acquire_lease(&prompt, false)?;
+        self.generate_locked(prompt, lease).await
     }
 
-    async fn generate_locked(mut self, prompt: String, _lease: TitleLease) -> anyhow::Result<()> {
+    fn acquire_lease(&self, prompt: &str, allow_generated: bool) -> anyhow::Result<TitleLease> {
+        ensure!(!prompt.trim().is_empty(), "Session has no text prompt");
+        let title_source = session_metadata::read(&self.path, self.id).map(|m| m.title_source);
+        ensure!(
+            title_source != Some(TitleSource::Manual),
+            "Session has a manual title"
+        );
+        ensure!(
+            allow_generated || title_source != Some(TitleSource::Generated),
+            "Session already has a generated title"
+        );
+        let lease = session_metadata::lock_title_job(&self.path)?;
+        if !allow_generated {
+            ensure!(
+                !session_metadata::read(&self.path, self.id)
+                    .is_some_and(|m| m.title_source == TitleSource::Generated),
+                "Session already has a generated title"
+            );
+        }
+        Ok(lease)
+    }
+
+    async fn generate_locked(
+        mut self,
+        prompt: String,
+        _lease: TitleLease,
+    ) -> anyhow::Result<GeneratedTitle> {
         let model = &mut self.config.model_config;
         model.max_output_tokens = Some(model.max_output_tokens.unwrap_or(256).min(256));
         let runner = AgentRunner::new(Backend::from_api_type(model.api_type), &self.config);
@@ -146,7 +174,15 @@ impl Job {
                 _ => None,
             })
             .context("No title in provider response")?;
-        session_metadata::save(&self.path, self.id, title, TitleSource::Generated, usage)
+        let title = title.to_owned();
+        session_metadata::save(
+            &self.path,
+            self.id,
+            &title,
+            TitleSource::Generated,
+            usage.clone(),
+        )?;
+        Ok(GeneratedTitle { title, usage })
     }
 }
 

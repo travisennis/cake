@@ -13,6 +13,7 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 use uuid::Uuid;
 
+use crate::cli::generate_titles::GenerateTitlesCommand;
 use crate::cli::session_discovery::{DiscoveryWarnings, for_each_session_file, header_error};
 use crate::cli::{
     CHECK_SESSION_INPUT, CHECK_SESSIONS_DIRECTORY, CmdRunner, CommandRunOptions,
@@ -49,6 +50,8 @@ enum SessionsSubcommand {
         #[arg(long, required = true)]
         regenerate: bool,
     },
+    /// Generate titles for existing sessions in bulk
+    GenerateTitles(GenerateTitlesCommand),
     /// List sessions for the current working directory or a session UUID
     #[command(after_help = "\
 Examples:
@@ -93,6 +96,9 @@ impl CmdRunner for SessionsCommand {
             SessionsSubcommand::Title { session_id, .. } => {
                 regenerate_title(data_dir, *session_id, options).await
             },
+            SessionsSubcommand::GenerateTitles(command) => {
+                crate::cli::generate_titles::run(data_dir, command, options).await
+            },
             SessionsSubcommand::List { session, json } => {
                 list_sessions_command(data_dir, session.as_deref(), *json)
             },
@@ -131,7 +137,8 @@ async fn regenerate_title(
         .context("Select a title model with --model")?;
     session_title::Job::new(session_title::resolve(&settings, name)?, data, id)
         .generate(prompt.chars().take(2000).collect())
-        .await
+        .await?;
+    Ok(())
 }
 
 /// List the sessions for the current working directory, or one session named
@@ -238,7 +245,9 @@ fn collect_session(
 
 /// Open a session file and decode its header, leaving the reader positioned
 /// immediately after the header for body inspection.
-fn open_session(path: &Path) -> anyhow::Result<(SessionHeader, std::io::BufReader<std::fs::File>)> {
+pub(super) fn open_session(
+    path: &Path,
+) -> anyhow::Result<(SessionHeader, std::io::BufReader<std::fs::File>)> {
     let file = session_metadata::open_regular(path)
         .map_err(|error| anyhow::anyhow!("failed to open session file: {error}"))?;
     let mut reader = std::io::BufReader::new(file);
@@ -318,7 +327,7 @@ fn build_session_info(
 
 /// Read lines after the `session_meta` to find the first `message` with `role: "user"`.
 /// Return the full text so title generation can use multiline requests.
-fn find_first_user_prompt(
+pub(super) fn find_first_user_prompt(
     reader: &mut std::io::BufReader<std::fs::File>,
     include_undelivered: bool,
 ) -> Option<String> {

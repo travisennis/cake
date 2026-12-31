@@ -129,7 +129,7 @@ struct ScopeData {
     reason = "the fields mirror the provider usage vocabulary"
 )]
 #[derive(Debug, Clone, Copy, Default, Serialize)]
-struct UsageTokens {
+pub(super) struct UsageTokens {
     input_tokens: u64,
     cached_tokens: u64,
     cache_write_tokens: u64,
@@ -139,7 +139,7 @@ struct UsageTokens {
 }
 
 impl UsageTokens {
-    fn from_usage(usage: &Usage) -> Self {
+    pub(super) fn from_usage(usage: &Usage) -> Self {
         Self {
             input_tokens: usage.input_tokens,
             cached_tokens: usage.input_tokens_details.cached_tokens.unwrap_or(0),
@@ -150,7 +150,7 @@ impl UsageTokens {
         }
     }
 
-    const fn add(&mut self, other: Self) {
+    pub(super) const fn add(&mut self, other: Self) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.cached_tokens = self.cached_tokens.saturating_add(other.cached_tokens);
         self.cache_write_tokens = self
@@ -747,7 +747,7 @@ fn format_session_row(output: &mut String, session: &SessionUsageRow) {
     output.push('\n');
 }
 
-fn format_tokens(tokens: UsageTokens) -> String {
+pub(super) fn format_tokens(tokens: UsageTokens) -> String {
     format!(
         "input {}, cached {}, cache write {}, output {}, reasoning {}, total {}",
         tokens.input_tokens,

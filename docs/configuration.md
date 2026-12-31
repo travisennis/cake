@@ -858,6 +858,9 @@ one session can pass `--session <UUID>` to `cake sessions list --json`; it reads
 
 Run `cake sessions title <UUID> --regenerate` to request a title even when automatic generation is off. This sends the first stored user prompt, including inherited history on a fork, using the current directory's settings. An explicit `--model` overrides `title_model`, which otherwise falls back to `default_model`. Regeneration refuses to replace a manual title.
 
+Run `cake sessions generate-titles` to backfill existing sessions in the current working directory. It skips sessions with a manual or generated title, sessions whose title job is already running, and sessions without a user prompt, then selects eligible sessions newest first by session timestamp. `--limit <N>` caps how many eligible sessions are selected after skips, `--model <NAME>` overrides `title_model` and `default_model`, and `--all` includes every working directory instead of only the current one. Up to four provider requests run concurrently, and each successful title is saved immediately, so an interrupted run can be rerun to continue without repeating completed sessions. The report lists successes and failures, counts skipped sessions by reason and eligible sessions left unprocessed, and totals provider token usage. `--dry-run` reports the selection without loading settings, calling the provider, or writing titles. The command exits `0` when every selected session succeeds
+or is skipped, and `1` when any selected session fails; `--json` emits the diagnostic document described in [Integrations](integrations.md).
+
 ## Session diagnostics
 
 Inspect one persisted session without resuming it or writing its artifacts:
