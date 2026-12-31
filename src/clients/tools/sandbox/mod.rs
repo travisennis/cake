@@ -401,6 +401,7 @@ impl PathGrants {
         if let Some(home) = home {
             Self::extend_with_toolchain_paths(&mut toolchain_paths, home);
         }
+        toolchain_paths.retain(|path| path.exists());
         let sandbox_writable = deduplicated_with_canonical(&toolchain_paths);
 
         let (read_only, mut sandbox_only_read) = Self::system_read_paths(home);
