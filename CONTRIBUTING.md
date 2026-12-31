@@ -28,7 +28,7 @@ mkdir -p ~/.agents/skills
 cp -R ~/Projects/cake-skills/skills/. ~/.agents/skills/
 ```
 
-Symlink them instead of copying (`cd ~/Projects/cake-skills && just link`) to pick up edits on the next run. Project skills in a repository's `.agents/skills/` still take precedence. Verify with `cake debug skills`.
+Symlink them instead of copying (`cd ~/Projects/cake-skills && just link`) to pick up edits on the next run. Verify with `cake debug skills`.
 
 Binary-size audits additionally require `cargo-bloat`:
 
@@ -79,7 +79,7 @@ Additional checks:
 - Stream-json schema or fixture changes: `just schema-check` and `just release-check`.
 - Documentation-only changes: `just docs-check`, plus `git diff --check`.
 - Label changes: `just labels-check-file` (file validation), `just labels-check` (repo drift vs `.github/labels.yml`), `just labels` (apply), `just labels-prune` (delete unlisted labels).
-- Instruction changes (AGENTS.md, `.agents/skills/`, guardrails, runbooks): no size cap applies; [Agent-facing instructions](docs/guardrails/agent-instructions.md) is the authority for what an added instruction must justify.
+- Instruction changes (AGENTS.md, guardrails, runbooks): no size cap applies; [Agent-facing instructions](docs/guardrails/agent-instructions.md) is the authority for what an added instruction must justify.
 
 If an applicable check cannot run, report the exact reason and the narrower checks that did run.
 

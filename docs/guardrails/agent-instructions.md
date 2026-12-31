@@ -2,7 +2,7 @@
 
 ## Scope
 
-Read this before adding, removing, or reordering instructions in [AGENTS.md](../../AGENTS.md), the skills under `.agents/skills/`, or any other prose whose purpose is to change how an agent behaves.
+Read this before adding, removing, or reordering instructions in [AGENTS.md](../../AGENTS.md) or any other prose whose purpose is to change how an agent behaves.
 
 This guardrail governs the evidence an instruction change requires. It does not govern user documentation, external contracts, or architecture, which are covered by their own authorities and by [CONTRIBUTING.md](../../CONTRIBUTING.md).
 
