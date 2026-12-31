@@ -9,7 +9,7 @@ use crate::text::{utf8_head, utf8_tail};
 use crate::time_format::format_seconds_tenths;
 
 const READ_WAIT_DEFAULT: u64 = 10;
-const READ_WAIT_MAX: u64 = 120;
+const READ_WAIT_MAX: u64 = 600;
 const COMMAND_PREVIEW_CHARS: usize = 100;
 
 #[derive(Deserialize)]
@@ -30,7 +30,7 @@ pub(super) fn bash_session_tool() -> super::Tool {
             "properties": {
                 "action": {"type": "string", "enum": ["read", "kill", "list"]},
                 "session": {"type": "string", "description": "Session ID returned by Bash; required for read and kill"},
-                "wait": {"type": "integer", "minimum": 0, "description": "Whole seconds to wait for new output on read (default 10, maximum 120; 0 polls immediately)"}
+                "wait": {"type": "integer", "minimum": 0, "description": "Whole seconds to wait for new output on read (default 10, maximum 600; 0 polls immediately)"}
             },
             "required": ["action"]
         }),
