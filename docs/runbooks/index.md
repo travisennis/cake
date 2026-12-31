@@ -2,7 +2,7 @@
 
 Runbooks own repeatable repository operations. A runbook gives an agent the branches, safety constraints, required evidence, expected interpretations, and recovery actions needed to carry an operation through. Unlike a skill, it does not primarily teach a decision frame or capability. Unlike a reference, it does not primarily record stable facts for lookup.
 
-`AGENTS.md` routes agents to the relevant runbook. A catalog entry may remain under `.agents/skills/` as a discovery aid, but the runbook is the canonical procedure.
+`AGENTS.md` routes agents to the relevant runbook.
 
 ## Runbook Catalog
 
@@ -37,19 +37,3 @@ Change a runner label or a workflow job name without silently moving platform co
 [Apple Container Landlock Probe](apple-container-landlock.md)
 
 Install Apple `container` on Apple silicon and verify the Landlock ABI of its Linux guest outside Cake.
-
-## Skill Pointer Stub
-
-When a procedure moves from `.agents/skills/<name>/SKILL.md` into this directory, retain the catalog entry as a pointer stub:
-
-```markdown
----
-name: <existing name, unchanged>
-description: <existing description, unchanged>
----
-
-Follow the repository-owned [<title> runbook](../../../docs/runbooks/<path>)
-for this procedure.
-```
-
-Copy the existing `name` and `description` frontmatter exactly, including YAML style, quoting, line breaks, and trigger wording. Replace the skill body with the single pointer sentence. The runbook then owns all procedural content; the stub exists only for catalog discovery and compatibility with skill-based entry points.
