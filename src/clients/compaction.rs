@@ -3906,6 +3906,7 @@ pub(super) struct ContinuationBase {
 /// The production summary caller through the existing provider transport.
 pub struct AgentSummaryCaller<'a> {
     config: ResolvedModelConfig,
+    runner: AgentRunner,
     session_id: Uuid,
     task_id: Uuid,
     health: Option<HealthCallback>,
@@ -3937,8 +3938,13 @@ impl<'a> AgentSummaryCaller<'a> {
         settle: &'a mut (dyn FnMut(TurnUsageSettlement) + Send),
     ) -> anyhow::Result<Self> {
         let config = summary_request_config(conversation, summarizer)?;
+        let runner = AgentRunner::new(
+            Backend::from_api_type(config.model_config.api_type),
+            &config,
+        );
         Ok(Self {
             config,
+            runner,
             session_id,
             task_id,
             health,
@@ -3988,12 +3994,9 @@ impl SummaryCaller for AgentSummaryCaller<'_> {
         on_attempt: &'a mut (dyn FnMut(ReportedUsage) + Send),
     ) -> anyhow::Result<SummaryTurn> {
         let config = summary_config(&self.config, request.max_output_tokens);
-        let runner = AgentRunner::new(
-            Backend::from_api_type(config.model_config.api_type),
-            &config,
-        );
         let purpose = AttemptPurpose::compaction(request.checkpoint_id, request.step);
         let Self {
+            runner,
             session_id,
             task_id,
             health,
