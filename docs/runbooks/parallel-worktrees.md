@@ -14,7 +14,7 @@ Carry a change from an idea to `master` on a branch, and run several changes at 
 just branch feat/turn-limits
 ```
 
-The recipe fetches `origin` and creates the branch from `origin/master`, not from whatever the local `master` happens to point at. Prefix the branch with its Conventional Commit type, so `feat/`, `fix/`, `docs/`, `refactor/`, `perf/`, `test/`, `build/`, `ci/`, or `chore/`.
+The recipe fetches `origin` and creates the branch from `origin/master`, not from whatever the local `master` happens to point at. Prefix the branch with its Conventional Commit type, so `feat/`, `fix/`, `docs/`, `style/`, `refactor/`, `perf/`, `build/`, `ci/`, `chore/`, or `revert/`.
 
 `just branch`, `just worktree`, and `just worktree-rm` reject a name outside that shape. `just` interpolates a recipe argument into shell source, so a name Git would accept, such as `feat/x$(...)`, would otherwise run as a command before Git saw it. Names are restricted to letters, digits, dot, underscore, hyphen, and `/`, and every interpolation is shell-quoted.
 
@@ -61,7 +61,7 @@ The recipe also copies the untracked local files a fresh checkout does not carry
 ### 2. Point each agent at one worktree
 
 ```bash
-cd.cake/worktrees/feat/turn-limits
+cd .cake/worktrees/feat/turn-limits
 ```
 
 Cake can create its own worktree instead, with `cake --worktree <name>`. That path uses the same `.cake/worktrees/` location and reads `.worktreeinclude`, but names the branch `worktree-<name>`, which does not carry a Conventional Commit type prefix. Prefer `just worktree` when the branch name should follow the Conventional Commit prefix convention.

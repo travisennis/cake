@@ -131,7 +131,9 @@ Sandbox availability errors fail closed, including on platforms without a suppor
 
 For operational diagnosis and platform-specific recovery, use the `debugging-cake-sandbox` skill.
 
-## External policy gates defines the `cake-gate/1` boundary; removed the parity, mandatory-shadow, and one-release-built-in prerequisites. The external gate is the only command-policy implementation in Cake.
+## External policy gates
+
+The `cake-gate/1` boundary defines external policy gates. The external gate is the only command-policy implementation in Cake.
 
 A gate is a trusted executable, like a hook or a toolbox tool. Cake runs it outside the Bash sandbox with Cake's ambient host authority. Only enable gate executables and gate configuration you trust. A trusted project `.cake/settings.toml` may name a different gate command, add a permissive gate, or remove one; an untrusted project fails closed before any gate starts. A gate must not read the workspace to assemble action evidence or resolve sandbox paths; Cake supplies the command, working directory, repository digest, and script evidence so sandbox semantics have one implementation. A gate may read its own rubric and configuration files named in its config.
 

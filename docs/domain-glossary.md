@@ -44,7 +44,7 @@ Who reads what a tool produces. Cake has two consumers with opposite needs, and 
 
 ### Trusted extension
 
-A user-provided executable Cake runs outside the OS sandbox: hook scripts and toolbox tools. Trust comes from the user vouching for the file, not from any check Cake performs.
+A user-provided executable Cake runs outside the OS sandbox: hook scripts, toolbox tools, MCP servers, and gate executables. Trust comes from the user vouching for the file, not from any check Cake performs.
 
 Distinct from two things it is often merged with:
 

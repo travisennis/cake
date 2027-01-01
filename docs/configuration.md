@@ -489,7 +489,7 @@ The external gate owns its rubric, prompt, provider calls, retries, verdict voca
 
 ## Gates
 
-Status: this section is the `[gates]` configuration contract from, as revised by. The keys are active; Cake contains no in-process judge. An unrecognized or malformed gate table is an input error (exit `3`), never a silent fallback; `--no-gate` and `CAKE_GATE=off` skip only post-parse structural validation, not TOML or unknown-key errors.
+Status: this section is the `[gates]` configuration contract. The keys are active; Cake contains no in-process judge. An unrecognized or malformed gate table is an input error (exit `3`), never a silent fallback; `--no-gate` and `CAKE_GATE=off` skip only post-parse structural validation, not TOML or unknown-key errors.
 
 Gates are external policy executables composed in order for an action. The only action in this release is the Bash pre-tool check, `bash.exec`. The [Gate protocol](integrations.md#gate-protocol) is the wire contract; this section owns configuration, defaults, and precedence.
 

@@ -133,7 +133,7 @@ Issue [#50] establishes the workload, Cargo profile, recipe, artifact location, 
 
 - The local provider removes network latency. These profiles describe Cake's local overhead, not end-to-end provider latency.
 - The 5,000-call batch amplifies per-tool scheduling, execution, and output ownership far beyond an ordinary model response. Use it to compare those paths, not to predict production turn latency or concurrency.
-- The workload uses `Read`, not `Bash`, so it does not exercise the LLM command judge or OS sandbox. Add a separate workload before drawing conclusions about those paths.
+- The workload uses `Read`, not `Bash`, so it does not exercise the external command-policy gate or OS sandbox. Add a separate workload before drawing conclusions about those paths.
 - If the recipe reports that Samply is missing, install it with the command in [Prerequisites]. If macOS profiling reports a signing or permission error, run `samply setup` and repeat the same command.
 - On macOS, Samply may report `Unknown(1100)` after its code-signing setup when a restricted parent cannot access the Mach bootstrap service. The `1100` value is `BOOTSTRAP_NOT_PRIVILEGED`; retry from an unrestricted local terminal. Setting `CAKE_SANDBOX=off` for the child does not remove a parent restriction.
 - If the mock provider does not receive two requests, treat the run as invalid rather than comparing its artifact. The helper exits non-zero in that case.
