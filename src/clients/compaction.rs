@@ -486,9 +486,6 @@ pub struct SummaryTurn {
     pub items: Vec<ConversationItem>,
     pub termination: Option<ProviderTermination>,
     pub usage: Option<ReportedUsage>,
-    /// Every attempt that reported usage, once each, including failed and
-    /// discarded attempts.
-    pub attempts: Vec<ReportedUsage>,
 }
 
 /// A rejected summary generation, classified for the lifecycle record.
@@ -572,9 +569,14 @@ pub trait SummaryCaller {
     }
 
     /// Send one logical summary request.
+    ///
+    /// `on_attempt` receives each provider attempt's reported usage as it
+    /// settles, including attempts that fail or are discarded and attempts
+    /// whose future is dropped before the request completes.
     fn call<'a>(
         &'a mut self,
         request: SummaryCallRequest<'a>,
+        on_attempt: &'a mut (dyn FnMut(ReportedUsage) + Send),
     ) -> impl std::future::Future<Output = anyhow::Result<SummaryTurn>> + Send + 'a;
 }
 
@@ -3061,23 +3063,45 @@ pub async fn summarize<C: SummaryCaller>(
         .map_err(|error| SummaryFailure::new(SummaryFailureClass::Unsupported, error))?;
 
     let started = Instant::now();
-    let (summary, usage) = summarize_with_strategy(
+    let mut state = SummaryState::new(started, budget);
+    let summary = summarize_with_strategy(
         &prepared,
         strategy,
         caller,
         generation_cap,
-        started,
-        budget,
+        &mut state,
         trace,
     )
     .await?;
     build_checkpoint(
         prepared,
         summary,
-        usage,
+        state.usage,
         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         *trace,
     )
+}
+
+/// State shared by every summary request in one operation, including a
+/// continuation run that falls back to transcript summaries.
+struct SummaryState {
+    started: Instant,
+    budget: SummaryBudget,
+    over_budget_corrections: u32,
+    usage: Option<SummaryUsage>,
+    logical_requests: u32,
+}
+
+impl SummaryState {
+    const fn new(started: Instant, budget: SummaryBudget) -> Self {
+        Self {
+            started,
+            budget,
+            over_budget_corrections: 0,
+            usage: None,
+            logical_requests: 0,
+        }
+    }
 }
 
 async fn summarize_with_strategy<C: SummaryCaller>(
@@ -3085,41 +3109,23 @@ async fn summarize_with_strategy<C: SummaryCaller>(
     strategy: SummaryStrategy,
     caller: &mut C,
     generation_cap: u32,
-    started: Instant,
-    budget: SummaryBudget,
+    state: &mut SummaryState,
     trace: &mut SummaryStrategyTrace,
-) -> Result<(String, Option<SummaryUsage>), SummaryFailure> {
-    let mut logical_requests = 0_u32;
+) -> Result<String, SummaryFailure> {
     match strategy {
         SummaryStrategy::Transcript => {
             trace.strategy = EffectiveCompactionStrategy::Transcript;
             let limits = PromptLimits::from_caller(prepared, caller, generation_cap)?;
-            summarize_transcript(
-                prepared,
-                caller,
-                generation_cap,
-                limits,
-                started,
-                budget,
-                &mut logical_requests,
-            )
-            .await
+            summarize_transcript(prepared, caller, generation_cap, limits, state).await
         },
         SummaryStrategy::Continuation {
             fallback_to_transcript,
         } => {
             trace.strategy = EffectiveCompactionStrategy::Continuation;
-            match summarize_continuation(
-                prepared,
-                caller,
-                generation_cap,
-                started,
-                budget,
-                &mut logical_requests,
-            )
-            .await
-            {
-                Ok(result) => Ok(result),
+            let continuation =
+                summarize_continuation(prepared, caller, generation_cap, state).await;
+            match continuation {
+                Ok(summary) => Ok(summary),
                 Err(error)
                     if fallback_to_transcript
                         && error.class() == SummaryFailureClass::LimitExceeded =>
@@ -3127,16 +3133,7 @@ async fn summarize_with_strategy<C: SummaryCaller>(
                     trace.strategy = EffectiveCompactionStrategy::Transcript;
                     trace.fallback = true;
                     let limits = PromptLimits::from_caller(prepared, caller, generation_cap)?;
-                    summarize_transcript(
-                        prepared,
-                        caller,
-                        generation_cap,
-                        limits,
-                        started,
-                        budget,
-                        &mut logical_requests,
-                    )
-                    .await
+                    summarize_transcript(prepared, caller, generation_cap, limits, state).await
                 },
                 Err(error) => Err(error),
             }
@@ -3149,10 +3146,8 @@ async fn summarize_transcript<C: SummaryCaller>(
     caller: &mut C,
     generation_cap: u32,
     limits: PromptLimits,
-    started: Instant,
-    budget: SummaryBudget,
-    logical_requests: &mut u32,
-) -> Result<(String, Option<SummaryUsage>), SummaryFailure> {
+    state: &mut SummaryState,
+) -> Result<String, SummaryFailure> {
     let guidance = SummaryOutputGuidance::new(prepared, generation_cap, caller);
     let mut packer = TranscriptPacker::new(prepared, limits, &guidance);
     if !packer.has_remaining() {
@@ -3161,14 +3156,7 @@ async fn summarize_transcript<C: SummaryCaller>(
             "prepared compaction has no retired content to summarize",
         ));
     }
-    let mut run = SummaryRun::new(
-        caller,
-        prepared,
-        generation_cap,
-        started,
-        budget,
-        logical_requests,
-    );
+    let mut run = SummaryRun::new(caller, prepared, generation_cap, state);
     let mut candidate: Option<String> = None;
     while packer.has_remaining() {
         let step = run.reserve_step()?;
@@ -3180,17 +3168,15 @@ async fn summarize_transcript<C: SummaryCaller>(
             .await?;
         candidate = Some(next);
     }
-    Ok((candidate.unwrap_or_default(), run.usage))
+    Ok(candidate.unwrap_or_default())
 }
 
 async fn summarize_continuation<C: SummaryCaller>(
     prepared: &PreparedCompaction,
     caller: &mut C,
     generation_cap: u32,
-    started: Instant,
-    budget: SummaryBudget,
-    logical_requests: &mut u32,
-) -> Result<(String, Option<SummaryUsage>), SummaryFailure> {
+    state: &mut SummaryState,
+) -> Result<String, SummaryFailure> {
     let guidance = SummaryOutputGuidance::new(prepared, generation_cap, caller);
     let base = prepared
         .summary_instructions
@@ -3203,14 +3189,7 @@ async fn summarize_continuation<C: SummaryCaller>(
     ensure_continuation_fits(prepared, &initial, generation_cap)?;
     ensure_continuation_fits(prepared, &corrected_tool, generation_cap)?;
     ensure_continuation_fits(prepared, &corrected_over_budget, generation_cap)?;
-    let mut run = SummaryRun::new(
-        caller,
-        prepared,
-        generation_cap,
-        started,
-        budget,
-        logical_requests,
-    );
+    let mut run = SummaryRun::new(caller, prepared, generation_cap, state);
     let initial_step = run.reserve_step()?;
     let text = match run.continuation_text(initial_step, &initial).await {
         Ok(text) => text,
@@ -3223,7 +3202,7 @@ async fn summarize_continuation<C: SummaryCaller>(
             run.continuation_text(correction_step, &instruction).await?
         },
     };
-    Ok((text, run.usage))
+    Ok(text)
 }
 
 fn ensure_continuation_fits(
@@ -3323,12 +3302,8 @@ struct SummaryRun<'a, C> {
     caller: &'a mut C,
     prepared: &'a PreparedCompaction,
     generation_cap: u32,
-    started: Instant,
-    budget: SummaryBudget,
     guidance: SummaryOutputGuidance,
-    over_budget_corrections: u32,
-    usage: Option<SummaryUsage>,
-    logical_requests: &'a mut u32,
+    state: &'a mut SummaryState,
 }
 
 impl<'a, C: SummaryCaller> SummaryRun<'a, C> {
@@ -3336,46 +3311,41 @@ impl<'a, C: SummaryCaller> SummaryRun<'a, C> {
         caller: &'a mut C,
         prepared: &'a PreparedCompaction,
         generation_cap: u32,
-        started: Instant,
-        budget: SummaryBudget,
-        logical_requests: &'a mut u32,
+        state: &'a mut SummaryState,
     ) -> Self {
         let guidance = SummaryOutputGuidance::new(prepared, generation_cap, caller);
         Self {
             caller,
             prepared,
             generation_cap,
-            started,
-            budget,
             guidance,
-            over_budget_corrections: 0,
-            usage: None,
-            logical_requests,
+            state,
         }
     }
 
     fn reserve_step(&mut self) -> Result<u32, SummaryFailure> {
-        if *self.logical_requests >= MAX_SUMMARY_REQUESTS {
+        if self.state.logical_requests >= MAX_SUMMARY_REQUESTS {
             return Err(SummaryFailure::new(
                 SummaryFailureClass::LimitExceeded,
                 format!("summary requires more than {MAX_SUMMARY_REQUESTS} logical requests"),
             ));
         }
-        *self.logical_requests = (*self.logical_requests).saturating_add(1);
-        Ok(*self.logical_requests)
+        self.state.logical_requests = self.state.logical_requests.saturating_add(1);
+        Ok(self.state.logical_requests)
     }
 
     fn correction_for(&mut self, step: u32, error: &SummaryFailure) -> Option<String> {
         match error.class() {
             SummaryFailureClass::ToolCallMarkup => Some(SUMMARY_CORRECTION.to_string()),
             SummaryFailureClass::OverBudget => {
-                if self.over_budget_corrections >= MAX_OVER_BUDGET_CORRECTIONS
-                    || self.started.elapsed() >= self.budget.timeout()
+                if self.state.over_budget_corrections >= MAX_OVER_BUDGET_CORRECTIONS
+                    || self.state.started.elapsed() >= self.state.budget.timeout()
                 {
                     return None;
                 }
                 let estimated = error.estimated_visible_tokens()?;
-                self.over_budget_corrections = self.over_budget_corrections.saturating_add(1);
+                self.state.over_budget_corrections =
+                    self.state.over_budget_corrections.saturating_add(1);
                 tracing::info!(
                     target: "cake",
                     step,
@@ -3454,13 +3424,9 @@ impl<'a, C: SummaryCaller> SummaryRun<'a, C> {
             step,
             prompt,
             self.generation_cap,
-            self.started,
-            self.budget,
+            self.state,
         )
         .await?;
-        for attempt in &turn.attempts {
-            add_summary_usage(self.usage.get_or_insert_default(), attempt.usage);
-        }
         validated_summary_text(&turn, self.generation_cap, self.prepared)
     }
 }
@@ -3496,14 +3462,16 @@ async fn summarize_batch<C: SummaryCaller>(
     step: u32,
     prompt: SummaryPrompt<'_>,
     generation_cap: u32,
-    started: Instant,
-    budget: SummaryBudget,
+    state: &mut SummaryState,
 ) -> Result<SummaryTurn, SummaryFailure> {
-    let deadline = budget.timeout();
-    let attempts = budget.attempts_per_batch();
+    let deadline = state.budget.timeout();
+    let attempts = state.budget.attempts_per_batch();
     let mut attempt = 1_u32;
+    let mut record_attempt = |reported: ReportedUsage| {
+        add_summary_usage(state.usage.get_or_insert_default(), reported.usage);
+    };
     loop {
-        let elapsed = started.elapsed();
+        let elapsed = state.started.elapsed();
         if elapsed >= deadline {
             return Err(SummaryFailure::new(
                 SummaryFailureClass::Timeout,
@@ -3516,12 +3484,15 @@ async fn summarize_batch<C: SummaryCaller>(
         let share = deadline.saturating_sub(elapsed) / (attempts + 1 - attempt);
         match tokio::time::timeout(
             share,
-            caller.call(SummaryCallRequest {
-                step,
-                checkpoint_id: &prepared.checkpoint_id,
-                prompt,
-                max_output_tokens: generation_cap,
-            }),
+            caller.call(
+                SummaryCallRequest {
+                    step,
+                    checkpoint_id: &prepared.checkpoint_id,
+                    prompt,
+                    max_output_tokens: generation_cap,
+                },
+                &mut record_attempt,
+            ),
         )
         .await
         {
@@ -3665,14 +3636,17 @@ impl SummaryCaller for AgentSummaryCaller<'_> {
         Ok(())
     }
 
-    async fn call(&mut self, request: SummaryCallRequest<'_>) -> anyhow::Result<SummaryTurn> {
+    async fn call<'a>(
+        &'a mut self,
+        request: SummaryCallRequest<'a>,
+        on_attempt: &'a mut (dyn FnMut(ReportedUsage) + Send),
+    ) -> anyhow::Result<SummaryTurn> {
         let config = summary_config(&self.config, request.max_output_tokens);
         let runner = AgentRunner::new(
             Backend::from_api_type(config.model_config.api_type),
             &config,
         );
         let purpose = AttemptPurpose::compaction(request.checkpoint_id, request.step);
-        let mut attempts = Vec::new();
         let Self {
             session_id,
             task_id,
@@ -3723,7 +3697,7 @@ impl SummaryCaller for AgentSummaryCaller<'_> {
                 health.as_ref(),
                 telemetry,
                 |settlement| {
-                    attempts.push(settlement.usage);
+                    on_attempt(settlement.usage);
                     settle(settlement);
                 },
                 None,
@@ -3733,7 +3707,6 @@ impl SummaryCaller for AgentSummaryCaller<'_> {
             items: turn.items,
             termination: turn.termination,
             usage: turn.usage,
-            attempts,
         })
     }
 }
