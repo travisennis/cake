@@ -4,7 +4,7 @@ use crate::cli::{
     CHECK_BLOBS_DIRECTORY, CHECK_BLOBS_ORPHANED_STORE, CHECK_BLOBS_REFERENCE_CORRUPT,
     CHECK_BLOBS_REFERENCE_MISSING, CHECK_BLOBS_SESSION, CHECK_BLOBS_TEMPORARY,
     CHECK_BLOBS_UNREFERENCED, CHECK_CONFIG_PROJECT_TRUST, CHECK_MCP_CONFIG, CHECK_MCP_SERVER,
-    CliUsageError, CmdRunner, CommandRunOptions, DiagnosticCheck, DiagnosticDocument,
+    CliUsageError, CmdRunner, CommandRunOptions, DiagnosticCheck, DiagnosticDocument, ProjectFlags,
     report_failure, settings_warnings,
 };
 use crate::clients::SandboxPolicy;
@@ -50,6 +50,8 @@ Examples:
   cake debug compaction
   cake debug compaction --session 550e8400-e29b-41d4-a716-446655440000 --json | jq '.data.session.operations'")]
 pub struct DebugCommand {
+    #[command(flatten)]
+    pub flags: ProjectFlags,
     #[command(subcommand)]
     command: DebugSubcommand,
 }

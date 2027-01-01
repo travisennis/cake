@@ -8,8 +8,8 @@ use serde_json::json;
 
 use crate::cli::report::project_trust_payload;
 use crate::cli::{
-    CHECK_SETTINGS_LOAD_FAILED, CmdRunner, CommandRunOptions, DiagnosticDocument, report_failure,
-    settings_warnings,
+    CHECK_SETTINGS_LOAD_FAILED, CmdRunner, CommandRunOptions, DiagnosticDocument, ProjectFlags,
+    report_failure, settings_warnings,
 };
 use crate::config::gates::{GateSettings, command_on_path};
 use crate::config::settings::{LoadedSettings, SettingsLoad};
@@ -25,6 +25,8 @@ Examples:
   cake gates list --json | jq '.data.gates'
   cake gates doctor")]
 pub struct GatesCommand {
+    #[command(flatten)]
+    pub flags: ProjectFlags,
     #[command(subcommand)]
     command: GatesSubcommand,
 }

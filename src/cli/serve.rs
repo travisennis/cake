@@ -20,13 +20,13 @@ use crate::Interrupted;
 use crate::ServeTaskOutcome;
 use crate::SessionRuntime;
 use crate::TaskRunState;
-use crate::cli::CliOutputSink;
 use crate::cli::serve::admission::{
     Admission, AdmissionEvent, InputEvent, ParsedInput, ParserJob, PrepareOutcome, ReserveOutcome,
     ResolvedHead, next_event,
 };
 use crate::cli::serve::ingress::{Inbound, InputReceiver};
 use crate::cli::serve::mcp::{ReconnectEvent, ServeMcp};
+use crate::cli::{CliOutputSink, ProjectFlags};
 use crate::clients::mcp::McpServerState;
 use crate::clients::{PromptImageSource, PromptImageValidator};
 use crate::types::ImagePart;
@@ -72,6 +72,9 @@ pub struct ServeCommand {
     /// Add a read-only directory grant. Can be repeated.
     #[arg(long, value_name = "DIR")]
     pub add_dir: Vec<String>,
+
+    #[command(flatten)]
+    pub flags: ProjectFlags,
 }
 
 #[derive(Debug, Serialize)]

@@ -16,7 +16,7 @@ use crate::cli::report::McpDefinition;
 use crate::cli::settings::load_settings;
 use crate::cli::{
     CHECK_MCP_CONFIG, CHECK_MCP_NOT_FOUND, CmdRunner, CommandRunOptions, DiagnosticCheck,
-    DiagnosticDocument, report_failure,
+    DiagnosticDocument, ProjectFlags, report_failure,
 };
 use crate::config::DataDir;
 use crate::config::mcp::{
@@ -34,6 +34,8 @@ Examples:
   cake mcp get safari-mcp --json
   cake mcp remove safari-mcp")]
 pub struct McpCommand {
+    #[command(flatten)]
+    pub flags: ProjectFlags,
     #[command(subcommand)]
     command: McpSubcommand,
 }

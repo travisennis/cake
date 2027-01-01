@@ -111,6 +111,57 @@ impl CliUsageError {
     }
 }
 
+/// One-run gate flag accepted by a command that loads settings without
+/// accepting the project-trust flags.
+#[derive(Clone, Copy, Debug, Default, clap::Args)]
+pub struct NoGateFlag {
+    /// Explicitly bypass command-policy gates for this invocation
+    #[arg(long)]
+    pub no_gate: bool,
+}
+
+/// One-run gate and project-configuration flags accepted by a command tree.
+///
+/// These match the root agent-run flags. The flags propagate to the command's
+/// own subcommands so each position the root accepted stays valid.
+#[derive(Clone, Copy, Debug, Default, clap::Args)]
+pub struct ProjectFlags {
+    /// Explicitly bypass command-policy gates for this invocation
+    #[arg(long, global = true)]
+    pub no_gate: bool,
+    /// Trust the current project `.cake/` snapshot for this invocation only
+    ///
+    /// Authority-bearing project configuration (sandbox grants, gates, hooks,
+    /// toolbox tools, `system_prompt`, `skills.path`) requires an explicit trust
+    /// record. This flag accepts the current snapshot without writing one. The
+    /// equivalent environment variable is `CAKE_TRUST_PROJECT=1`.
+    #[arg(long, global = true)]
+    pub trust_project: bool,
+    /// Ignore project `.cake/` configuration for this invocation
+    ///
+    /// Settings, hooks, toolbox tools, and the project system prompt are not
+    /// read. Repository content such as `AGENTS.md` remains untrusted model
+    /// input. The equivalent environment variable is `CAKE_PROJECT_CONFIG=off`.
+    #[arg(long, global = true)]
+    pub no_project_config: bool,
+}
+
+impl ProjectFlags {
+    /// No flags set.
+    pub const NONE: Self = Self {
+        no_gate: false,
+        trust_project: false,
+        no_project_config: false,
+    };
+
+    /// Add a subcommand's flags to a root invocation's flags.
+    pub const fn merge(&mut self, other: Self) {
+        self.no_gate |= other.no_gate;
+        self.trust_project |= other.trust_project;
+        self.no_project_config |= other.no_project_config;
+    }
+}
+
 /// Top-level CLI subcommands.
 #[derive(Clone, Debug, clap::Subcommand)]
 pub enum Commands {
@@ -196,6 +247,38 @@ impl Commands {
                 | Self::Schema(_)
                 | Self::Trust(_)
         )
+    }
+
+    /// The one-run gate and project-configuration flags the selected command accepts.
+    pub(crate) const fn project_flags(&self) -> ProjectFlags {
+        match self {
+            Self::Doctor(command) => command.flags,
+            Self::Debug(command) => command.flags,
+            Self::Sessions(command) => command.project_flags(),
+            Self::Bash(command) => command.flags,
+            Self::Gates(command) => command.flags,
+            Self::Mcp(command) => command.flags,
+            Self::Serve(command) => command.flags,
+            Self::Usage(_) | Self::Init(_) | Self::Replay(_) | Self::Schema(_) | Self::Trust(_) => {
+                ProjectFlags::NONE
+            },
+        }
+    }
+
+    /// Whether the command honors a root `--no-gate` flag.
+    pub(crate) const fn accepts_no_gate(&self) -> bool {
+        match self {
+            Self::Doctor(_)
+            | Self::Debug(_)
+            | Self::Bash(_)
+            | Self::Gates(_)
+            | Self::Mcp(_)
+            | Self::Serve(_) => true,
+            Self::Sessions(command) => command.accepts_no_gate(),
+            Self::Usage(_) | Self::Init(_) | Self::Replay(_) | Self::Schema(_) | Self::Trust(_) => {
+                false
+            },
+        }
     }
 
     /// Dispatch to the selected subcommand's [`CmdRunner`].

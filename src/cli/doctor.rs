@@ -19,7 +19,7 @@
 
 use crate::cli::debug::grants;
 use crate::cli::report::{SelectedModel, project_trust_payload};
-use crate::cli::{CmdRunner, CommandRunOptions};
+use crate::cli::{CmdRunner, CommandRunOptions, ProjectFlags};
 use crate::clients::GrantReport;
 use crate::config::DataDir;
 use crate::config::SettingsLoader;
@@ -49,6 +49,8 @@ pub struct DoctorCommand {
     /// Output the health report as one diagnostic JSON document
     #[arg(long, default_value_t = false)]
     json: bool,
+    #[command(flatten)]
+    pub flags: ProjectFlags,
 }
 
 impl CmdRunner for DoctorCommand {

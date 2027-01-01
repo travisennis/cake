@@ -17,7 +17,7 @@ use crate::cli::generate_titles::GenerateTitlesCommand;
 use crate::cli::session_discovery::{DiscoveryWarnings, for_each_session_file, header_error};
 use crate::cli::{
     CHECK_SESSION_INPUT, CHECK_SESSIONS_DIRECTORY, CmdRunner, CommandRunOptions,
-    DiagnosticDocument, report_failure,
+    DiagnosticDocument, NoGateFlag, ProjectFlags, report_failure,
 };
 use crate::config::DataDir;
 use crate::config::session_jsonl::SessionHeader;
@@ -46,9 +46,12 @@ enum SessionsSubcommand {
     Title {
         /// Session UUID
         session_id: Uuid,
-        /// Request a new title even when automatic title generation is off
-        #[arg(long, required = true)]
+        /// Replace an existing generated title
+        #[arg(long)]
         regenerate: bool,
+        /// Explicitly bypass command-policy gates for this invocation
+        #[command(flatten)]
+        no_gate: NoGateFlag,
     },
     /// Generate titles for existing sessions in bulk
     GenerateTitles(GenerateTitlesCommand),
@@ -85,6 +88,29 @@ impl SessionListError {
     }
 }
 
+impl SessionsCommand {
+    /// Whether the selected command loads settings and accepts `--no-gate`.
+    pub(crate) const fn accepts_no_gate(&self) -> bool {
+        matches!(
+            &self.command,
+            SessionsSubcommand::Title { .. } | SessionsSubcommand::GenerateTitles(_)
+        )
+    }
+
+    /// The one-run gate flag this command accepts; trust flags are rejected.
+    pub(crate) const fn project_flags(&self) -> ProjectFlags {
+        let no_gate = match &self.command {
+            SessionsSubcommand::Title { no_gate, .. } => no_gate.no_gate,
+            SessionsSubcommand::GenerateTitles(command) => command.no_gate.no_gate,
+            SessionsSubcommand::Rename { .. } | SessionsSubcommand::List { .. } => false,
+        };
+        ProjectFlags {
+            no_gate,
+            ..ProjectFlags::NONE
+        }
+    }
+}
+
 impl CmdRunner for SessionsCommand {
     async fn run(&self, data_dir: &DataDir, options: &CommandRunOptions<'_>) -> anyhow::Result<()> {
         match &self.command {
@@ -93,9 +119,11 @@ impl CmdRunner for SessionsCommand {
                 drop(session_reader(&path, *session_id)?);
                 session_metadata::save(&path, *session_id, title, TitleSource::Manual, Vec::new())
             },
-            SessionsSubcommand::Title { session_id, .. } => {
-                regenerate_title(data_dir, *session_id, options).await
-            },
+            SessionsSubcommand::Title {
+                session_id,
+                regenerate,
+                ..
+            } => regenerate_title(data_dir, *session_id, *regenerate, options).await,
             SessionsSubcommand::GenerateTitles(command) => {
                 crate::cli::generate_titles::run(data_dir, command, options).await
             },
@@ -119,6 +147,7 @@ fn session_reader(path: &Path, id: Uuid) -> anyhow::Result<std::io::BufReader<st
 async fn regenerate_title(
     data: &DataDir,
     id: Uuid,
+    regenerate: bool,
     options: &CommandRunOptions<'_>,
 ) -> anyhow::Result<()> {
     let mut reader = session_reader(&data.session_path(id), id)?;
@@ -135,9 +164,13 @@ async fn regenerate_title(
         .or(settings.sessions.title_model.as_deref())
         .or(settings.default_model.as_deref())
         .context("Select a title model with --model")?;
-    session_title::Job::new(session_title::resolve(&settings, name)?, data, id)
-        .generate(prompt.chars().take(2000).collect())
-        .await?;
+    let prompt: String = prompt.chars().take(2000).collect();
+    let job = session_title::Job::new(session_title::resolve(&settings, name)?, data, id);
+    if regenerate {
+        job.generate(prompt).await?;
+    } else {
+        job.generate_if_untitled(prompt).await?;
+    }
     Ok(())
 }
 

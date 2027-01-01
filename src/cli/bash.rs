@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
 use crate::cli::{
-    CliUsageError, CmdRunner, CommandRunOptions, DiagnosticCheck, DiagnosticDocument,
+    CliUsageError, CmdRunner, CommandRunOptions, DiagnosticCheck, DiagnosticDocument, ProjectFlags,
     settings_warnings,
 };
 use crate::config::settings::LoadedSettings;
@@ -26,6 +26,8 @@ Examples:
   cake bash check -- 'git push --force origin master'
   cake bash check --json -- 'rm -rf build' | jq -r '.data.verdict'")]
 pub struct BashCommand {
+    #[command(flatten)]
+    pub flags: ProjectFlags,
     #[command(subcommand)]
     command: BashSubcommand,
 }

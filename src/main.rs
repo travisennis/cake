@@ -32,8 +32,8 @@ use crate::cli::context_identity::{
     self, ContextDrift, ContextIdentityCheck, ContextIdentityInputs, ContextPreflightInputs,
 };
 use crate::cli::{
-    CliOutputSink, CmdRunner, CommandRunOptions, Commands, FinalText, RunInputs, RunMode,
-    SessionPersistencePlan, TurnResult, execute_persistence_plan, prepare_user_skills_dir,
+    CliOutputSink, CmdRunner, CommandRunOptions, Commands, FinalText, ProjectFlags, RunInputs,
+    RunMode, SessionPersistencePlan, TurnResult, execute_persistence_plan, prepare_user_skills_dir,
 };
 use crate::clients::compaction::CompactionCancellation;
 use crate::clients::mcp::{McpRuntime, McpRuntimeEntry};
@@ -313,7 +313,7 @@ pub(crate) struct CodingAssistant {
     pub no_runtime_context: bool,
 
     /// Explicitly bypass command-policy gates for this invocation
-    #[arg(long, global = true)]
+    #[arg(long)]
     pub no_gate: bool,
 
     /// Trust the current project `.cake/` snapshot for this invocation only
@@ -322,7 +322,7 @@ pub(crate) struct CodingAssistant {
     /// toolbox tools, `system_prompt`, `skills.path`) requires an explicit trust
     /// record. This flag accepts the current snapshot without writing one. The
     /// equivalent environment variable is `CAKE_TRUST_PROJECT=1`.
-    #[arg(long, global = true)]
+    #[arg(long)]
     pub trust_project: bool,
 
     /// Ignore project `.cake/` configuration for this invocation
@@ -330,7 +330,7 @@ pub(crate) struct CodingAssistant {
     /// Settings, hooks, toolbox tools, and the project system prompt are not
     /// read. Repository content such as `AGENTS.md` remains untrusted model
     /// input. The equivalent environment variable is `CAKE_PROJECT_CONFIG=off`.
-    #[arg(long, global = true)]
+    #[arg(long)]
     pub no_project_config: bool,
 
     #[command(subcommand)]
@@ -952,15 +952,29 @@ impl CodingAssistant {
         })
     }
 
+    /// One-run gate and project-configuration flags for this invocation.
+    const fn project_flags(&self) -> ProjectFlags {
+        let mut flags = ProjectFlags {
+            no_gate: self.no_gate,
+            trust_project: self.trust_project,
+            no_project_config: self.no_project_config,
+        };
+        if let Some(command) = &self.command {
+            flags.merge(command.project_flags());
+        }
+        flags
+    }
+
     /// Resolve the project-configuration mode for this invocation.
     fn resolve_project_config_mode(
         &self,
+        flags: ProjectFlags,
     ) -> Result<ProjectConfigMode, crate::config::trust::ProjectConfigModeError> {
         let surface = self
             .command
             .as_ref()
             .map_or(ProjectConfigUse::Enforce, Commands::project_config_use);
-        ProjectConfigMode::resolve(surface, self.trust_project, self.no_project_config)
+        ProjectConfigMode::resolve(surface, flags.trust_project, flags.no_project_config)
     }
 
     fn load_settings(
@@ -1878,6 +1892,7 @@ impl CodingAssistant {
             (self.skills.is_some(), "--skills"),
             (self.system_prompt.is_some(), "--system-prompt"),
             (self.no_runtime_context, "--no-runtime-context"),
+            (self.no_gate && !command.accepts_no_gate(), "--no-gate"),
             (
                 self.trust_project && rejects_project_trust,
                 "--trust-project",
@@ -4256,6 +4271,9 @@ impl CodingAssistant {
         }
         let mut args = self.clone();
         args.command = None;
+        args.no_gate |= command.flags.no_gate;
+        args.trust_project |= command.flags.trust_project;
+        args.no_project_config |= command.flags.no_project_config;
         args.prompt = None;
         args.output_format = OutputFormat::StreamJson;
         args.fail_on_error = false;
@@ -4541,12 +4559,13 @@ async fn run_cli(args: CodingAssistant) -> std::process::ExitCode {
 
     info!("data dir: {}", data_dir.get_cache_dir().display());
 
+    let flags = args.project_flags();
     let options = CommandRunOptions {
-        no_gate: args.no_gate,
+        no_gate: flags.no_gate,
         model: args.model.as_deref(),
         profile: args.profile.as_deref(),
         output_format: args.output_format,
-        project_config_mode: match args.resolve_project_config_mode() {
+        project_config_mode: match args.resolve_project_config_mode(flags) {
             Ok(mode) => mode,
             Err(error) => return finish_run(Err(error.into())),
         },

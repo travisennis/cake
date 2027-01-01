@@ -18,7 +18,8 @@ use crate::cli::settings::load_settings;
 use crate::cli::usage::{UsageTokens, format_tokens};
 use crate::cli::{
     CHECK_CONFIG_MODEL, CHECK_SESSIONS_DIRECTORY, CHECK_SESSIONS_TITLE_FAILED, CliUsageError,
-    CommandRunOptions, DiagnosticCheck, DiagnosticDocument, report_failure, settings_warnings,
+    CommandRunOptions, DiagnosticCheck, DiagnosticDocument, NoGateFlag, report_failure,
+    settings_warnings,
 };
 use crate::clients::session_title;
 use crate::config::session_metadata::{self, TitleSource, TitleState};
@@ -53,6 +54,9 @@ pub(super) struct GenerateTitlesCommand {
     /// Output the report as one diagnostic JSON document
     #[arg(long, default_value_t = false)]
     pub(super) json: bool,
+    /// Explicitly bypass command-policy gates for this invocation
+    #[command(flatten)]
+    pub(super) no_gate: NoGateFlag,
 }
 
 /// The session working-directory scope a bulk run covers.
