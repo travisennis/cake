@@ -562,8 +562,9 @@ pub trait SummaryCaller {
     ///
     /// # Errors
     ///
-    /// Returns an error when the configured reasoning allowance cannot fit the
-    /// summary generation cap without changing effort.
+    /// Returns an error when the configured reasoning allowance leaves no
+    /// visible summary tokens under the summary generation cap without
+    /// changing effort.
     fn validate_summary_request(&self, _generation_cap: u32) -> anyhow::Result<()> {
         Ok(())
     }
@@ -1484,14 +1485,25 @@ struct MeasuredProjection {
     fixed_tokens: FixedRequestTokens,
 }
 
-fn measure_with_policy(input: &PreparationInput<'_>) -> anyhow::Result<MeasuredProjection> {
-    let resolved = input.policy.validate(input.context_window)?;
+fn validate_source_alignment(input: &PreparationInput<'_>) -> anyhow::Result<()> {
     anyhow::ensure!(
         input.prompt_prefix_len <= input.source.len(),
         "prompt_prefix_len {} exceeds the {} source records",
         input.prompt_prefix_len,
         input.source.len()
     );
+    anyhow::ensure!(
+        input.projections.len() == input.source.len(),
+        "projections has {} entries for {} source records",
+        input.projections.len(),
+        input.source.len()
+    );
+    Ok(())
+}
+
+fn measure_with_policy(input: &PreparationInput<'_>) -> anyhow::Result<MeasuredProjection> {
+    let resolved = input.policy.validate(input.context_window)?;
+    validate_source_alignment(input)?;
     let items = source_items(input.source, input.projections);
     let fixed_tokens = fixed_request_token_parts(&input.fixed);
     let measure = measure_projected_items(MeasureProjection {
@@ -1570,12 +1582,7 @@ pub(super) fn prepare_with_before(
     basis: EstimateBasis,
 ) -> anyhow::Result<Preparation> {
     let resolved = input.policy.validate(input.context_window)?;
-    anyhow::ensure!(
-        input.prompt_prefix_len <= input.source.len(),
-        "prompt_prefix_len {} exceeds the {} source records",
-        input.prompt_prefix_len,
-        input.source.len()
-    );
+    validate_source_alignment(&input)?;
     let threshold_tokens = input.cause.threshold_tokens(
         resolved.soft_tokens,
         resolved.mid_task_tokens,
@@ -2901,7 +2908,7 @@ impl PromptLimits {
     }
 
     fn allows(self, prompt: &[ConversationItem]) -> bool {
-        if prompt_content_bytes(prompt) > self.bytes {
+        if prompt_serialized_bytes(prompt) > self.bytes {
             return false;
         }
         self.tokens
@@ -2916,14 +2923,23 @@ impl PromptLimits {
     }
 }
 
-fn prompt_content_bytes(prompt: &[ConversationItem]) -> usize {
-    prompt
-        .iter()
-        .map(|item| match item {
-            ConversationItem::Message { content, .. } => content.len(),
-            _ => 0,
-        })
-        .sum()
+#[derive(Default)]
+struct SerializedByteCount(usize);
+
+impl std::io::Write for SerializedByteCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn prompt_serialized_bytes(prompt: &[ConversationItem]) -> usize {
+    let mut counter = SerializedByteCount::default();
+    serde_json::to_writer(&mut counter, prompt).map_or(usize::MAX, |()| counter.0)
 }
 
 /// Whether the transcript prompt fits with its worst-case corrective retry.
@@ -3021,7 +3037,7 @@ impl<'a> TranscriptPacker<'a> {
             ),
         ]
         .into_iter()
-        .map(|prompt| prompt_content_bytes(&prompt))
+        .map(|prompt| prompt_serialized_bytes(&prompt))
         .max()
         .unwrap_or(0)
     }
@@ -3830,19 +3846,25 @@ async fn summarize_batch<C: SummaryCaller>(
 
 /// Validate that the resolved backend can serve a bounded summary request.
 ///
-/// The check makes no network call. It rejects a configured reasoning
-/// allowance that cannot fit the summary cap without changing effort.
+/// The check makes no network call. It rejects a zero summary generation cap
+/// and a configured reasoning allowance that leaves no visible summary tokens
+/// under the cap without changing effort.
 ///
 /// # Errors
 ///
-/// Returns an error when the reasoning allowance cannot fit the summary cap.
+/// Returns an error when the summary generation cap is zero or the reasoning
+/// allowance leaves no visible summary tokens.
 pub fn validate_summary_backend(config: &ResolvedModelConfig) -> anyhow::Result<()> {
     let cap = summary_generation_cap(config);
+    anyhow::ensure!(
+        cap > 0,
+        "configured max_output_tokens leaves no summary generation allowance"
+    );
     if let Some(reasoning) = config.model_config.reasoning_max_tokens {
         anyhow::ensure!(
-            reasoning <= cap,
-            "configured reasoning_max_tokens {reasoning} exceeds the summary generation \
-             cap {cap}; refusing to change effort silently"
+            reasoning < cap,
+            "configured reasoning_max_tokens {reasoning} leaves no visible summary allowance \
+             under the summary generation cap {cap}; refusing to change effort silently"
         );
     }
     Ok(())
@@ -3925,9 +3947,9 @@ impl SummaryCaller for AgentSummaryCaller<'_> {
     fn validate_summary_request(&self, generation_cap: u32) -> anyhow::Result<()> {
         if let Some(reasoning) = self.config.model_config.reasoning_max_tokens {
             anyhow::ensure!(
-                reasoning <= generation_cap,
-                "configured reasoning_max_tokens {reasoning} exceeds the summary generation \
-                 cap {generation_cap}"
+                reasoning < generation_cap,
+                "configured reasoning_max_tokens {reasoning} leaves no visible summary allowance \
+                 under the {generation_cap}-token summary generation cap"
             );
         }
         Ok(())
