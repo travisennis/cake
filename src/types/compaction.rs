@@ -445,7 +445,8 @@ pub enum SummaryFailureClass {
     Timeout,
     /// The provider request failed before a usable turn was returned.
     ProviderError,
-    /// The response contained structured or textual tool-call syntax.
+    /// The response contained structured or textual tool-call syntax or a
+    /// prompt-structure label.
     ToolCallMarkup,
     /// The response exceeded the configured summary token target.
     OverBudget,
