@@ -23,7 +23,7 @@ Model definitions are global-only. A project settings file may select a global `
 Project `.cake/` configuration has three trust classes:
 
 - **Low-authority** settings load without a trust record: `default_model` and profile `default_model` naming a global model, profile selection and non-authority profile overlays, `[tools].enabled` when it only narrows, `[limits]`, `[images]`, `[compaction]` except `summary_instructions_file`, project `AGENTS.md`, and skills under the default project roots. These can change behavior or cost but cannot add filesystem authority, execute code, read arbitrary host files, or select a new provider endpoint.
-- **Authority-bearing** settings require an explicit trust record: `[sessions]`, `directories`, `[sandbox].read_only` and `[sandbox].writable`, `[tools.bash].gates`, every `[gates.<name>]` table, the legacy `[tools.bash.judge]` table, `system_prompt`, `skills.path`, `[compaction].summary_instructions_file`, `[proxy]`, `.cake/hooks.json`, `.cake/hooks.local.json`, `.cake/mcp.json`, and every file under `.cake/tools/`. The same keys inside a project profile overlay, including `[profiles.<name>.compaction].summary_instructions_file` and `[profiles.<name>.proxy]`, also require trust.
+- **Authority-bearing** settings require an explicit trust record: `[sessions]`, `directories`, `[sandbox].read_only` and `[sandbox].writable`, `[tools.bash].gates`, every `[gates.<name>]` table, the legacy `[tools.bash.judge]` table, `system_prompt`, `skills.path`, `[compaction].summary_instructions_file`, `[proxy]`, `[subagents]`, `.cake/hooks.json`, `.cake/hooks.local.json`, `.cake/mcp.json`, and every file under `.cake/tools/`. The same keys inside a project profile overlay, including `[profiles.<name>.compaction].summary_instructions_file` and `[profiles.<name>.proxy]`, also require trust.
 - **Model definitions** are user-owned global configuration. A project cannot define a `[[models]]` entry; move it to `<config>/cake/settings.toml` and select it by name.
 
 The trust record is a versioned SHA-256 manifest of the project `.cake/` tree stored at `<config>/cake/trust/<project-key>.json`. It is owner-only (`0600`, parent `0700`), keyed to the canonical project root, and revalidated on every invocation. A changed, added, removed, or executable-bit-changed file invalidates it, so any authority-bearing `.cake/` edit requires `cake trust` again. A new worktree has a different canonical root and starts untrusted. Generated `.cake/worktrees/` directories are not configuration and are excluded from the manifest.
@@ -55,8 +55,8 @@ cake doctor --json | jq '.checks'
 cake --profile review doctor --json | jq '.data.grants'
 ```
 
-The text report has four fixed groups in order: Settings, Model, Sandbox, and Project. Every group shows passing checks, so a healthy report is explicit rather than empty. Each non-ok check carries one `fix:` hint; hints are advisory data, and doctor never executes one. The Settings group lists each settings source with its path and presence, the selected profile, and any unknown-key warnings. The Model group lists the selected model (`--model` first, then `default_model`) and whether the selected model's configured `api_key_env` variable is present. Doctor inspects only presence; it never resolves, stores, or emits the value, and never uses it for provider authentication. The Sandbox group lists the resolved policy, the resolved `SSH_AUTH_SOCK` state (`unset`, `relative`, `missing`, `not-a-socket`, `unreadable`, or `socket`), and the merged `directories`, `[sandbox].writable`, and `[sandbox].read_only` grants with resolved paths and a `granted`, `would-create`, `missing`,
-`not-a-directory`, or `excluded` status. Doctor inspects the socket path but does not connect to it. A missing writable path is `would-create`, and doctor never creates it. These are the configured grant settings, not the complete effective grant value or OS-level sandbox policy; `cake debug grants` reports the complete effective value and every source behind it. The Project group reports the project trust state, including authority-bearing configuration that was not applied.
+The text report has four fixed groups in order: Settings, Model, Sandbox, and Project. Every group shows passing checks, so a healthy report is explicit rather than empty. Each non-ok check carries one `fix:` hint; hints are advisory data, and doctor never executes one. The Settings group lists each settings source with its path and presence, the selected profile, the resolved `[subagents]` policy and named definitions, and any unknown-key warnings. The Model group lists the selected model (`--model` first, then `default_model`) and whether the selected model's configured `api_key_env` variable is present. Doctor inspects only presence; it never resolves, stores, or emits the value, and never uses it for provider authentication. The Sandbox group lists the resolved policy, the resolved `SSH_AUTH_SOCK` state (`unset`, `relative`, `missing`, `not-a-socket`, `unreadable`, or `socket`), and the merged `directories`, `[sandbox].writable`, and `[sandbox].read_only` grants with resolved paths
+and a `granted`, `would-create`, `missing`, `not-a-directory`, or `excluded` status. Doctor inspects the socket path but does not connect to it. A missing writable path is `would-create`, and doctor never creates it. These are the configured grant settings, not the complete effective grant value or OS-level sandbox policy; `cake debug grants` reports the complete effective value and every source behind it. The Project group reports the project trust state, including authority-bearing configuration that was not applied.
 
 Unknown-key, missing-model, credential, grant-path, and project-trust findings are warnings: they appear in the report and in `checks`, and exit `0`. A settings load failure is an error and exits `3`; its partial text report is written to stdout and the fatal diagnostic remains on stderr. Doctor calls no provider, gate, hook, toolbox `describe`, MCP server, or session process, opens no socket, starts no child process, and creates no configured directory. The text footer repeats the local-only boundary. `--trust-project` accepts project authority for one report, and `--no-project-config` reports the project file as not read.
 
@@ -655,6 +655,54 @@ Discovery and selection diagnostics appear under `Diagnostics`; an empty selecti
 `--json` emits the same selection as one versioned diagnostic document. `summary` carries the skill count, effective budgets, rendered size, shortened and omitted counts, and over-budget state; each `data.skills` entry carries the name, description, scope, location, base directory, description character count, over-budget flag, and prompt membership; `data.project_trust` reports the trust decision. Settings, project-trust, discovery, and selection findings appear in `checks`, so machine mode writes no diagnostics to stderr.
 
 The report measures the selected catalog, not the complete prompt; an agent run includes the catalog only when the run can read a `SKILL.md` (see above). Discovery precedence and profile filtering match an agent run. Place `--skills` and `--no-skills` after `debug skills` for this report.
+
+## Subagents
+
+The optional `[subagents]` section configures first-party in-process delegation and named agent definitions. It is opt-in: when `[subagents]` is absent or `enabled` is false, the default tool catalog, prompt, and context identity of existing runs do not change. Named definitions live under `[subagents.<name>]`; each name is a lowercase ASCII name containing only letters, numbers, and hyphens. `enabled` and `named_only` are reserved policy keys and cannot name definitions, and duplicate definitions in one table are rejected.
+
+```toml
+[subagents]
+enabled = true
+named_only = false
+
+[subagents.reviewer]
+description = "Review a diff for correctness risks"
+instructions = "Focus on behavioral regressions and missing edge cases."
+model = "fast"
+tools = ["Read", "Bash"]
+skills = ["reviewing"]
+read_only = true
+
+[subagents.editor]
+description = "Edit files in the checkout"
+sandbox = "workspace-write"
+```
+
+The policy keys are:
+
+- `enabled` (default false): master opt-in for delegation. Global and trusted project values merge in precedence order; an explicit global `enabled = false` cannot be overridden by a project `enabled = true`. A trusted project may opt in when global settings omit `enabled`, and may disable delegation for its checkout.
+- `named_only` (default false): when true, unnamed delegation is rejected. A project may set it to true but cannot set it to false when global settings set it to true.
+
+Each `[subagents.<name>]` definition supports:
+
+- `description`: optional human and model-facing summary. A project definition replaces the global description only when it sets one.
+- `instructions`: optional text appended to the built-in subagent preamble. Global instructions come first, then trusted project instructions separated by a blank line. Instructions never replace the system prompt.
+- `model`: optional `[[models]]` entry name. Absent means the child inherits the parent's resolved model. A global definition may name any configured model; a project definition may override `model` only when the same-named global definition sets `allow_project_model = true`. The agent receives no model argument, unauthorized choices are rejected at settings load, and a provider failure never selects another model.
+- `allow_project_model`: global-only boolean, default false. Setting it in a project settings file is rejected. It authorizes a trusted project's same-named definition to choose a `model` for that delegation target; registering a global `[[models]]` entry alone does not authorize it.
+- `tools`: optional allowlist that narrows the parent's effective tool set by intersection. An omitted list inherits the parent set. A project list may not name a tool outside the global definition's list, and runtime registration still intersects with the parent's available, sandbox-filtered tools.
+- `skills`: optional allowlist that narrows the parent's effective skill set by intersection. An omitted list inherits the parent set. A project list may not name a skill outside the global definition's list.
+- `read_only`: optional boolean. `true` narrows the child sandbox policy to read-only and is equivalent to `sandbox = "read-only"`. `false` asks for no read-only narrowing; it cannot relax a global `read_only = true` restriction. Combining `read_only = true` with a non-read-only `sandbox`, or `read_only = false` with `sandbox = "read-only"`, is a configuration error.
+- `sandbox`: optional sandbox policy narrowing with values `read-only`, `workspace-write`, `workspace-write-interactive`, or `danger-full-access`. The effective child policy is the stricter of the parent's resolved policy and this value, so a definition can never widen the parent's sandbox or path grants. A project definition cannot request a wider policy than the global definition's cap.
+
+Definition names overlay global then trusted project settings. A project definition cannot widen a global restriction: additions to `tools` or `skills` beyond the global list, a wider `sandbox`, `read_only = false` against a global read-only cap, `allow_project_model`, an unauthorized `model`, or a relaxed `named_only` are rejected with an actionable error. Untrusted project `[subagents]` settings are stripped entirely and the ignored-authority warning names `[subagents]`; run `cake trust` to apply them.
+
+The following keys are rejected inside a definition because they would widen authority or replace the prompt: `directories`, `writable`, `read_only_paths`, `allowed_paths`, `proxy`, `gates`, `system_prompt`, `prompt`, `models`, `profiles`, `default_model`, `mcp`, `mcp_servers`, `toolbox`, `toolbox_tools`, `hooks`, and `env`. Other unrecognized keys inside `[subagents.<name>]` or unknown scalar keys under `[subagents]` use the ordinary settings warning diagnostic and are ignored.
+
+Child execution inherits the parent's resolved sandbox, gates, limits, and common restrictions unless the definition narrows them. An unnamed spawn is allowed unless `named_only = true` and inherits all parent defaults. Writable children are supported whenever the parent and definition permit them; a parent and child share the checkout, so concurrent edits can race and cancellation can leave partial changes. No new delegation limits or aggregate budgets are added; existing Cake execution limits remain in force.
+
+When a definition selects an explicit `model`, settings load validates that the model exists and is compatible with the resolved `[compaction]` policy. The policy thresholds must validate for that model's `context_window`; when automatic compaction is enabled for a definition model, a missing `context_window` is rejected unless compaction is disabled, and the model's `max_output_tokens`/`reasoning_max_tokens` must leave a valid summary generation allowance when it serves as the summary backend. A statically incompatible continuation under `auto` resolves the definition to transcript fallback; an explicit unsupported strategy is rejected with an actionable error. Compatible definitions inherit the resolved compaction policy. Validation is static at load time and never resolves provider credentials.
+
+`cake doctor` reports the resolved `[subagents]` configuration in the Settings group (`config.subagents`) and in the `data.subagents` diagnostic payload, without emitting instruction or description text. Invalid policies, model choices, widening keys, and compaction incompatibilities fail settings load with exit code `3`, and `cake doctor` prints the actionable diagnostic. `cake trust` and the project trust report name `[subagents]` as an authority-bearing key, and an untrusted project's ignored `[subagents]` table is named in the ignored-authority warning.
 
 ## Instructions and system prompts
 

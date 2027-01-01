@@ -53,6 +53,8 @@ STRUCT_SOURCES = {
     "Settings": "src/config/settings.rs",
     "SkillSettings": "src/config/settings.rs",
     "SkillSettingsOverlay": "src/config/settings.rs",
+    "SubagentDefinition": "src/config/subagents.rs",
+    "SubagentsSettings": "src/config/subagents.rs",
     "ToolsSettings": "src/config/settings.rs",
     "ToolsSettingsOverlay": "src/config/settings.rs",
     "TypeSafeSettingsOverlay": "src/config/settings.rs",
@@ -89,9 +91,17 @@ CHILDREN = {
     ("Settings", "sandbox"): ("struct", "SandboxSettings"),
     ("Settings", "sessions"): ("struct", "SessionSettings"),
     ("Settings", "skills"): ("struct", "SkillSettings"),
+    ("Settings", "subagents"): ("struct", "SubagentsSettings"),
     ("Settings", "tools"): ("struct", "ToolsSettings"),
     ("ToolsSettings", "bash"): ("struct", "BashToolSettings"),
     ("ToolsSettingsOverlay", "bash"): ("struct", "ProfileBashSettings"),
+}
+
+# Flattened map fields: (parent struct) -> (Rust field, map value struct).
+# A table key that is not a named field resolves as one map instance, so
+# `[subagents.reviewer]` and `[subagents.<name>]` map to SubagentDefinition.
+FLATTEN_MAPS = {
+    "SubagentsSettings": ("definitions", "SubagentDefinition"),
 }
 
 SERDE_ATTR = re.compile(r"#\[\s*serde\s*\((.*?)\)\s*\]")
@@ -143,6 +153,18 @@ class SettingsSchema:
             if kind != "any" and target not in self.fields:
                 problems.append(
                     f"schema map target {target} for {parent}.{key} is not a covered struct"
+                )
+        for parent, (field, target) in FLATTEN_MAPS.items():
+            if parent not in self.fields:
+                problems.append(f"flatten map names unknown struct {parent}")
+                continue
+            if field not in self.fields[parent]:
+                problems.append(
+                    f"flatten map field {parent}.{field} is not a field in Rust"
+                )
+            if target not in self.fields:
+                problems.append(
+                    f"flatten map target {target} for {parent} is not a covered struct"
                 )
         if problems:
             raise SystemExit(
@@ -454,6 +476,21 @@ class Checker:
                 return ANY, visited
             fields = self.schema.fields[current]
             if segment not in fields:
+                flattened = FLATTEN_MAPS.get(current)
+                if flattened is not None:
+                    flat_field, target = flattened
+                    self.mentioned.add(flat_field)
+                    index += 1
+                    if array_header and index == len(segments):
+                        self.findings.append(
+                            f"{location}: '{segment}' is a definition table, "
+                            f"not an array of tables"
+                        )
+                        return INVALID, visited
+                    current = target
+                    if index == len(segments):
+                        return ("struct", current), visited
+                    continue
                 self.findings.append(
                     f"{location}: unknown settings key '{segment}' "
                     f"(not a field of {current})"
@@ -551,6 +588,15 @@ class Checker:
         while index < len(segments):
             segment = segments[index]
             if segment not in self.schema.fields[struct]:
+                flattened = FLATTEN_MAPS.get(struct)
+                if flattened is not None:
+                    flat_field, target = flattened
+                    self.mentioned.add(flat_field)
+                    struct = target
+                    index += 1
+                    if index == len(segments):
+                        return visited
+                    continue
                 self.findings.append(
                     f"{location}: unknown settings key '{segment}' "
                     f"(not a field of {struct})"

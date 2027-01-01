@@ -30,6 +30,7 @@ pub mod session_metadata;
 pub mod session_paths;
 pub mod settings;
 pub mod skills;
+pub mod subagents;
 pub mod toolbox;
 pub mod trust;
 pub mod worktree;

@@ -598,11 +598,34 @@ pub(super) fn project_trust_warning_message(trust: &ProjectTrustReport) -> Optio
         TrustState::Untrusted | TrustState::Changed | TrustState::Invalid
     )
     .then(|| {
-        format!(
-            "project configuration is {}; authority-bearing settings were ignored. Run `cake trust` to review.",
-            trust.state.label()
-        )
+        let labels = ignored_authority_labels(trust);
+        if labels.is_empty() {
+            format!(
+                "project configuration is {}; authority-bearing settings were ignored. Run `cake trust` to review.",
+                trust.state.label()
+            )
+        } else {
+            format!(
+                "project configuration is {}; authority-bearing settings were ignored: {}. Run `cake trust` to review.",
+                trust.state.label(),
+                labels.join(", ")
+            )
+        }
     })
+}
+
+fn ignored_authority_labels(trust: &ProjectTrustReport) -> Vec<String> {
+    let mut labels = Vec::new();
+    for source in &trust.authority {
+        if source.keys.is_empty() {
+            labels.push(source.path.clone());
+        } else {
+            labels.extend(source.keys.iter().cloned());
+        }
+    }
+    labels.sort();
+    labels.dedup();
+    labels
 }
 
 /// Tell a human that authority-bearing project configuration was ignored.

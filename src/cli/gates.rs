@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 use serde_json::json;
 
+use crate::cli::debug::print_project_trust_warning;
 use crate::cli::report::project_trust_payload;
 use crate::cli::{
     CHECK_SETTINGS_LOAD_FAILED, CmdRunner, CommandRunOptions, DiagnosticDocument, ProjectFlags,
@@ -13,7 +14,7 @@ use crate::cli::{
 };
 use crate::config::gates::{GateSettings, command_on_path};
 use crate::config::settings::{LoadedSettings, SettingsLoad};
-use crate::config::trust::{ProjectTrustReport, TrustState};
+use crate::config::trust::ProjectTrustReport;
 use crate::config::{DataDir, SettingsLoader};
 use crate::gates::composer::GatePipelineError;
 
@@ -92,18 +93,6 @@ fn load_settings(
         )
     })?;
     Ok((load, cwd))
-}
-
-fn print_project_trust_warning(trust: &ProjectTrustReport) {
-    if matches!(
-        trust.state,
-        TrustState::Untrusted | TrustState::Changed | TrustState::Invalid
-    ) {
-        eprintln!(
-            "warning: project configuration is {}; authority-bearing settings were ignored. Run `cake trust` to review.",
-            trust.state.label()
-        );
-    }
 }
 
 fn run_list(json_output: bool, options: &CommandRunOptions<'_>) -> anyhow::Result<()> {

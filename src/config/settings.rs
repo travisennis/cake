@@ -15,6 +15,9 @@ use crate::config::model::{
 };
 use crate::config::proxy::{ProxyRoute, ProxySettings};
 use crate::config::skills::SkillConfig;
+use crate::config::subagents::{
+    ResolvedSubagentsSettings, SubagentsAccumulator, SubagentsError, SubagentsSettings,
+};
 use crate::config::trust::{
     AuthorityKind, AuthoritySource, ConfigLoadError, ProjectConfigMode, ProjectConfigSnapshot,
     ProjectManifest, ProjectTrustReport,
@@ -433,6 +436,9 @@ pub struct Settings {
     /// Selective provider-request routing through a local recording proxy.
     #[serde(default)]
     pub proxy: Option<ProxySettings>,
+    /// Subagent delegation policy and named agent definitions.
+    #[serde(default)]
+    pub subagents: Option<SubagentsSettings>,
 }
 
 impl Settings {
@@ -441,6 +447,7 @@ impl Settings {
     /// Low-authority fields (`default_model`, `[limits]`, `[images]`,
     /// `[compaction]` except `summary_instructions_file`, narrowing
     /// `[tools].enabled`, profile selection, and skill filters) are preserved.
+    /// `[subagents]` carries prompt text and tool selection, so it is removed.
     #[must_use]
     pub fn without_authority(&self) -> Self {
         let mut stripped = self.clone();
@@ -459,6 +466,7 @@ impl Settings {
             compaction.summary_instructions_file = None;
         }
         stripped.proxy = None;
+        stripped.subagents = None;
         for profile in stripped.profiles.values_mut() {
             profile.gates.clear();
             profile.directories.clear();
@@ -549,6 +557,9 @@ impl ProjectAuthority {
         }
         if settings.proxy.is_some() {
             keys.push("[proxy]".to_string());
+        }
+        if settings.subagents.is_some() {
+            keys.push("[subagents]".to_string());
         }
         keys
     }
@@ -1295,6 +1306,46 @@ pub const DEFAULT_SUMMARY_TOKENS: u64 = 4_096;
 /// mid-task attempts use half.
 pub const DEFAULT_SUMMARY_TIMEOUT_SECS: u64 = 180;
 
+/// Hard upper bound on the summary generation cap.
+pub const MAX_SUMMARY_OUTPUT_TOKENS: u32 = 16_384;
+
+/// The effective summary generation cap for a model's configured output limit.
+#[must_use]
+pub const fn summary_generation_cap_for(max_output_tokens: Option<u32>) -> u32 {
+    match max_output_tokens {
+        Some(limit) if limit < MAX_SUMMARY_OUTPUT_TOKENS => limit,
+        _ => MAX_SUMMARY_OUTPUT_TOKENS,
+    }
+}
+
+/// Validate the static summary generation cap and reasoning allowance.
+///
+/// Returns the summary generation cap when the configured limits leave visible
+/// summary tokens.
+///
+/// # Errors
+///
+/// Returns an error when the summary generation cap is zero or the reasoning
+/// allowance leaves no visible summary tokens.
+pub fn validate_summary_generation_limits(
+    max_output_tokens: Option<u32>,
+    reasoning_max_tokens: Option<u32>,
+) -> anyhow::Result<u32> {
+    let cap = summary_generation_cap_for(max_output_tokens);
+    anyhow::ensure!(
+        cap > 0,
+        "configured max_output_tokens leaves no summary generation allowance"
+    );
+    if let Some(reasoning) = reasoning_max_tokens {
+        anyhow::ensure!(
+            reasoning < cap,
+            "configured reasoning_max_tokens {reasoning} leaves no visible summary allowance \
+             under the summary generation cap {cap}; refusing to change effort silently"
+        );
+    }
+    Ok(cap)
+}
+
 /// A configured compaction policy before window resolution.
 ///
 /// Its canonical serialized form carries the current scheduling and budget
@@ -1874,6 +1925,8 @@ pub struct LoadedSettings {
     pub profile_default_models: HashMap<String, Option<String>>,
     /// Effective `[proxy]` route for selected provider request classes.
     pub proxy: Option<ProxyRoute>,
+    /// Resolved `[subagents]` policy and named agent definitions.
+    pub subagents: ResolvedSubagentsSettings,
     /// Warnings about unrecognized keys in settings files, one per issue and
     /// already formatted with the source file path. Unrecognized keys are
     /// ignored (existing behavior); these warnings surface them instead of
@@ -2275,6 +2328,9 @@ pub enum SettingsError {
     #[error("Invalid [proxy] configuration: {message}")]
     InvalidProxyConfiguration { message: String },
 
+    #[error(transparent)]
+    Subagents(#[from] SubagentsError),
+
     #[error("Failed to parse settings file: {0}")]
     ParseError(#[from] toml::de::Error),
 
@@ -2505,7 +2561,10 @@ impl SettingsLoader {
                 message: error.to_string(),
             }
         })?;
-        Ok(acc.into_loaded(proxy))
+        let subagents = std::mem::take(&mut acc.subagents);
+        let mut loaded = acc.into_loaded(proxy);
+        loaded.subagents = subagents.resolve(&loaded)?;
+        Ok(loaded)
     }
 
     fn merge_source(
@@ -2727,6 +2786,8 @@ impl SettingsLoader {
         );
         acc.compaction.merge(settings.compaction.clone());
         acc.proxy.merge(settings.proxy.clone());
+        acc.subagents
+            .merge(settings.subagents.as_ref(), origin, source_path)?;
         for (name, profile) in &settings.profiles {
             acc.profiles
                 .entry(name.clone())
@@ -3053,6 +3114,7 @@ struct SettingsAccumulator {
     compaction: CompactionSettingsOverlay,
     compaction_summary_instructions_source: Option<CompactionSummaryInstructionsSource>,
     proxy: ProxySettings,
+    subagents: SubagentsAccumulator,
     warnings: Vec<String>,
 }
 
@@ -3176,6 +3238,7 @@ impl SettingsAccumulator {
             compaction_summary_instructions_source,
             profile_default_models,
             proxy,
+            subagents: ResolvedSubagentsSettings::default(),
             warnings: self.warnings,
         }
     }

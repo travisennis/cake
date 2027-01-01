@@ -42,7 +42,10 @@ use crate::clients::tools::Tool;
 use crate::config::blob_store::TOOL_OUTPUT_EXTERNALIZATION_THRESHOLD_BYTES;
 use crate::config::model::{ReasoningEffort, ResolvedModelConfig};
 use crate::config::settings::ResolvedImagePolicy;
-pub use crate::config::settings::{CompactionPolicy, ResolvedCompactionPolicy};
+pub use crate::config::settings::{
+    CompactionPolicy, MAX_SUMMARY_OUTPUT_TOKENS, ResolvedCompactionPolicy,
+    summary_generation_cap_for, validate_summary_generation_limits,
+};
 use crate::session_telemetry::{AgentRunnerTelemetryEvent, ProviderTermination};
 use crate::text::{utf8_index_ceil, utf8_index_floor};
 use crate::types::compaction::{
@@ -87,9 +90,6 @@ pub const BEST_EFFORT_SUMMARY_TIMEOUT_DIVISOR: u32 = 2;
 /// Default wall time spent in summary calls, including retries.
 pub const DEFAULT_SUMMARY_TIMEOUT: Duration =
     Duration::from_secs(crate::config::settings::DEFAULT_SUMMARY_TIMEOUT_SECS);
-
-/// Hard upper bound on the summary generation cap.
-pub const MAX_SUMMARY_OUTPUT_TOKENS: u32 = 16_384;
 
 /// Context-window headroom reserved alongside the summary output allowance.
 const SUMMARY_CONTEXT_MARGIN_TOKENS: u64 = 1024;
@@ -3889,34 +3889,6 @@ pub fn validate_summary_backend(config: &ResolvedModelConfig) -> anyhow::Result<
     .map(|_| ())
 }
 
-/// Validate the static summary generation cap and reasoning allowance.
-///
-/// Returns the summary generation cap when the configured limits leave visible
-/// summary tokens.
-///
-/// # Errors
-///
-/// Returns an error when the summary generation cap is zero or the reasoning
-/// allowance leaves no visible summary tokens.
-pub fn validate_summary_generation_limits(
-    max_output_tokens: Option<u32>,
-    reasoning_max_tokens: Option<u32>,
-) -> anyhow::Result<u32> {
-    let cap = summary_generation_cap_for(max_output_tokens);
-    anyhow::ensure!(
-        cap > 0,
-        "configured max_output_tokens leaves no summary generation allowance"
-    );
-    if let Some(reasoning) = reasoning_max_tokens {
-        anyhow::ensure!(
-            reasoning < cap,
-            "configured reasoning_max_tokens {reasoning} leaves no visible summary allowance \
-             under the summary generation cap {cap}; refusing to change effort silently"
-        );
-    }
-    Ok(cap)
-}
-
 /// The live request prefix captured when a continuation summary starts.
 pub(super) struct ContinuationBase {
     pub(super) body: Vec<u8>,
@@ -4104,18 +4076,12 @@ fn summary_config(base: &ResolvedModelConfig, generation_cap: u32) -> ResolvedMo
 }
 
 /// The summary generation cap for one resolved config.
-pub fn summary_generation_cap(config: &ResolvedModelConfig) -> u32 {
+pub const fn summary_generation_cap(config: &ResolvedModelConfig) -> u32 {
     summary_generation_cap_for(config.model_config.max_output_tokens)
 }
 
 /// The summary generation cap for a configured output limit.
 #[must_use]
-pub fn summary_generation_cap_for(max_output_tokens: Option<u32>) -> u32 {
-    max_output_tokens
-        .unwrap_or(MAX_SUMMARY_OUTPUT_TOKENS)
-        .min(MAX_SUMMARY_OUTPUT_TOKENS)
-}
-
 /// Read-only projection diagnostic input over one persisted context seed.
 pub struct ProjectionDiagnosticInput<'a> {
     pub seed: &'a ContextSeed,

@@ -80,6 +80,9 @@ pub const CHECK_CONFIG_CREDENTIAL: &str = "config.credential";
 /// Check id for a hook file that could not be read or parsed.
 pub const CHECK_CONFIG_HOOKS: &str = "config.hooks_invalid";
 
+/// Check id for the resolved `[subagents]` policy and named definitions.
+pub const CHECK_CONFIG_SUBAGENTS: &str = "config.subagents";
+
 /// Check id for authority-bearing project configuration that was not trusted
 /// during a configuration report.
 pub const CHECK_CONFIG_PROJECT_TRUST: &str = "config.project_trust";

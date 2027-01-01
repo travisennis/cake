@@ -273,6 +273,7 @@ const fn classify_settings_error(error: &SettingsError) -> u8 {
         | SettingsError::JudgeModelNotFound { .. }
         | SettingsError::InvalidGateConfiguration { .. }
         | SettingsError::InvalidProxyConfiguration { .. }
+        | SettingsError::Subagents(_)
         | SettingsError::ParseError(_)
         | SettingsError::SerializeError(_)
         | SettingsError::IoError(_) => code::INPUT_ERROR,

@@ -6,10 +6,10 @@
 use crate::cli::debug::project_trust_warning_message;
 use crate::cli::{
     CHECK_CONFIG_CREDENTIAL, CHECK_CONFIG_MODEL, CHECK_CONFIG_MODEL_CONFIGURED,
-    CHECK_CONFIG_MODEL_MISSING, CHECK_CONFIG_PROJECT_TRUST, CHECK_GRANTS_NONE, CHECK_GRANTS_PATH,
-    CHECK_GRANTS_PATH_OK, CHECK_GRANTS_POLICY, CHECK_GRANTS_SSH_AGENT, CHECK_SETTINGS_GLOBAL,
-    CHECK_SETTINGS_LOAD_FAILED, CHECK_SETTINGS_PROFILE, CHECK_SETTINGS_PROJECT,
-    CHECK_SETTINGS_UNKNOWN_KEY, DiagnosticFix,
+    CHECK_CONFIG_MODEL_MISSING, CHECK_CONFIG_PROJECT_TRUST, CHECK_CONFIG_SUBAGENTS,
+    CHECK_GRANTS_NONE, CHECK_GRANTS_PATH, CHECK_GRANTS_PATH_OK, CHECK_GRANTS_POLICY,
+    CHECK_GRANTS_SSH_AGENT, CHECK_SETTINGS_GLOBAL, CHECK_SETTINGS_LOAD_FAILED,
+    CHECK_SETTINGS_PROFILE, CHECK_SETTINGS_PROJECT, CHECK_SETTINGS_UNKNOWN_KEY, DiagnosticFix,
 };
 use crate::clients::GrantReport;
 use crate::config::trust::{ProjectTrustReport, TrustState};
@@ -119,6 +119,7 @@ fn settings_group(facts: &DoctorFacts<'_>) -> DoctorGroup {
         "Profile",
         facts.profile.unwrap_or("(none)"),
     ));
+    group.push(subagents_check(facts));
     for warning in &facts.load.settings.warnings {
         group.push(DoctorCheck::warning(
             CHECK_SETTINGS_UNKNOWN_KEY,
@@ -128,6 +129,66 @@ fn settings_group(facts: &DoctorFacts<'_>) -> DoctorGroup {
         ));
     }
     group
+}
+
+fn subagents_check(facts: &DoctorFacts<'_>) -> DoctorCheck {
+    let subagents = &facts.load.settings.subagents;
+    if !subagents.enabled {
+        let message = if subagents.definitions.is_empty() {
+            "disabled (default)".to_string()
+        } else {
+            format!(
+                "disabled ({} configured; set [subagents].enabled = true to enable)",
+                definition_count(subagents.definitions.len())
+            )
+        };
+        return DoctorCheck::ok(CHECK_CONFIG_SUBAGENTS, "Subagents", message);
+    }
+    if subagents.named_only && subagents.definitions.is_empty() {
+        return DoctorCheck::warning(
+            CHECK_CONFIG_SUBAGENTS,
+            "Subagents",
+            "enabled with named_only = true but no named definitions; delegation cannot run",
+            summary_fix("define [subagents.<name>] or set [subagents].named_only = false"),
+        );
+    }
+    let policy = if subagents.named_only {
+        "named definitions only"
+    } else {
+        "named or unnamed"
+    };
+    let definitions = if subagents.definitions.is_empty() {
+        "no named definitions; unnamed spawns inherit parent restrictions".to_string()
+    } else {
+        let entries: Vec<String> = subagents
+            .definitions
+            .iter()
+            .map(|(name, definition)| {
+                definition.model.as_ref().map_or_else(
+                    || format!("{name} (inherited model)"),
+                    |model| format!("{name} (model {model})"),
+                )
+            })
+            .collect();
+        format!(
+            "{}: {}",
+            definition_count(entries.len()),
+            entries.join(", ")
+        )
+    };
+    DoctorCheck::ok(
+        CHECK_CONFIG_SUBAGENTS,
+        "Subagents",
+        format!("enabled ({policy}; {definitions})"),
+    )
+}
+
+fn definition_count(count: usize) -> String {
+    if count == 1 {
+        "1 definition".to_string()
+    } else {
+        format!("{count} definitions")
+    }
 }
 
 fn project_settings_message(source: &SettingsSourceReport, facts: &DoctorFacts<'_>) -> String {

@@ -23,7 +23,10 @@ use crate::cli::{CmdRunner, CommandRunOptions, ProjectFlags};
 use crate::clients::GrantReport;
 use crate::config::DataDir;
 use crate::config::SettingsLoader;
-use crate::config::settings::{LoadedSettings, ModelDefinition, SettingsLoad, SettingsOrigin};
+use crate::config::settings::{
+    CompactionStrategy, LoadedSettings, ModelDefinition, SettingsLoad, SettingsOrigin,
+};
+use crate::config::subagents::{ResolvedSubagentsSettings, SubagentSandbox};
 use crate::config::trust::ProjectConfigMode;
 use clap::Parser;
 use serde::Serialize;
@@ -99,6 +102,59 @@ impl ConfiguredGrants {
             read_only: entries_for(report, &["sandbox_read_only"]),
         }
     }
+}
+
+/// Resolved `[subagents]` policy and definition metadata without prompt text.
+#[derive(Clone, Debug, Serialize)]
+struct ConfiguredSubagents {
+    enabled: bool,
+    named_only: bool,
+    definitions: Vec<ConfiguredSubagentDefinition>,
+}
+
+impl ConfiguredSubagents {
+    fn from_settings(settings: &ResolvedSubagentsSettings) -> Self {
+        let definitions = settings
+            .definitions
+            .iter()
+            .map(|(name, definition)| ConfiguredSubagentDefinition {
+                name: name.clone(),
+                model_source: if definition.model.is_some() {
+                    "definition"
+                } else {
+                    "inherited"
+                },
+                model: definition.model.clone(),
+                has_description: definition.description.is_some(),
+                has_instructions: definition.instructions.is_some(),
+                tools: definition.tools.clone(),
+                skills: definition.skills.clone(),
+                sandbox: definition.sandbox.map(SubagentSandbox::label),
+                compaction_strategy: definition
+                    .compaction_strategy
+                    .map(CompactionStrategy::as_str),
+            })
+            .collect();
+        Self {
+            enabled: settings.enabled,
+            named_only: settings.named_only,
+            definitions,
+        }
+    }
+}
+
+/// One named subagent definition reported without instructions or descriptions.
+#[derive(Clone, Debug, Serialize)]
+struct ConfiguredSubagentDefinition {
+    name: String,
+    model: Option<String>,
+    model_source: &'static str,
+    has_description: bool,
+    has_instructions: bool,
+    tools: Option<Vec<String>>,
+    skills: Option<Vec<String>>,
+    sandbox: Option<&'static str>,
+    compaction_strategy: Option<&'static str>,
 }
 
 /// The resolved `SSH_AUTH_SOCK` state, without opening the socket.
@@ -297,6 +353,7 @@ fn run_success(
         "model_source": facts.model.source,
         "model_configured": facts.model.configured,
         "credential": facts.model.credential.as_ref(),
+        "subagents": ConfiguredSubagents::from_settings(&load.settings.subagents),
     });
     let output = if json_output {
         render::render_json(&report, data)?
