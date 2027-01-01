@@ -1,12 +1,12 @@
 # Primary CI workflow.
 #
-# macOS is the primary development and validation platform for cake. Linux is
-# currently an aspirational compatibility target, so CI keeps Linux at compile
-# level plus a grant-policy generation check; it does not execute Landlock.
-# macOS compilation and rustdoc run on an Intel image because GitHub's arm64
-# macOS pool is capacity-constrained. Platform-neutral checks stay on Linux.
-# Pull request builds use Cargo's optimized profile; pushes also verify the
-# release profile on Linux, and tag builds use the release workflow.
+# macOS is the primary development platform for cake; Linux is supported. CI
+# compiles Linux, runs the optimized build, and checks SCM grant-policy
+# generation, but does not execute Landlock. macOS compilation and rustdoc run
+# on an Intel image because GitHub's arm64 macOS pool is capacity-constrained.
+# Platform-neutral checks stay on Linux. Pull request builds use Cargo's
+# optimized profile; pushes also verify the release profile on Linux, and tag
+# builds use the release workflow.
 
 name: CI
 
