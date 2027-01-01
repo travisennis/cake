@@ -2029,6 +2029,7 @@ fn evaluate_candidate(
         .saturating_add(costs.summary_prefix_tokens)
         .saturating_add(target.bounds.summary_tokens)
         .saturating_add(retained_item_tokens)
+        .saturating_add(costs.retained_metadata_tokens)
         .saturating_add(target.fixed_tokens.planning);
     if !target
         .bounds
@@ -2174,6 +2175,7 @@ impl SourceCosts {
             .saturating_add(self.summary_prefix_tokens)
             .saturating_add(summary_tokens)
             .saturating_add(self.retained_item_tokens)
+            .saturating_add(self.retained_metadata_tokens)
             .saturating_add(fixed_tokens)
     }
 
