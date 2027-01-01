@@ -219,6 +219,9 @@ impl CompactionCancellationWatcher {
     }
 
     /// Resolve once cancellation is requested.
+    ///
+    /// A closed cancellation channel never resolves this future because no
+    /// cancellation was requested.
     pub async fn cancelled(&mut self) {
         if *self.receiver.borrow() {
             return;
@@ -227,8 +230,9 @@ impl CompactionCancellationWatcher {
             tracing::debug!(
                 target: "cake",
                 %error,
-                "Compaction cancellation channel closed"
+                "Compaction cancellation channel closed without a cancellation request"
             );
+            std::future::pending::<()>().await;
         }
     }
 }
