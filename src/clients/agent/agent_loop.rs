@@ -52,7 +52,17 @@ pub(super) const SEMANTIC_RECOVERY_PROMPT: &str = "Your previous response ended 
 answer. Continue from the existing conversation and provide the final answer now. Do not repeat \
 completed tool calls or redo completed work.";
 
+/// Maximum number of schema-validated responses for one reused request: the
+/// initial response plus one schema-correction follow-up.
+const MAX_REUSE_SCHEMA_ATTEMPTS: u32 = 2;
+
 type FunctionCall = (String, String, String);
+
+/// What one reused response asks the reuse loop to do next.
+enum ReusedNext {
+    Finished(String),
+    FollowUp(Vec<u8>),
+}
 
 struct TurnContext<'a> {
     state: &'a mut InvocationState,
@@ -330,40 +340,82 @@ impl Agent {
     /// dispatch, whatever `tool_choice` the captured request carries. A
     /// successful response with no final assistant message receives one
     /// semantic continuation unless the provider reported terminal completion,
-    /// refusal, or content filtering.
-    pub async fn send_reused(&mut self, request: Vec<u8>) -> anyhow::Result<String> {
+    /// refusal, or content filtering. A final message that fails output-schema
+    /// validation receives one schema-correction follow-up before the failure
+    /// is reported.
+    pub async fn send_reused(&mut self, mut request: Vec<u8>) -> anyhow::Result<String> {
         let mut continuation_used = false;
-        let mut turn = self.run_reused_attempt(request.clone()).await?;
+        let mut schema_attempts: u32 = 0;
         loop {
-            let verdict = termination::classify(
-                self.intended_limits(),
-                TurnEvidence::Response {
-                    termination: turn.termination.as_ref(),
-                    usage: turn.usage,
-                },
-            );
-            if let Some(pressure) = verdict.pressure {
-                return Err(context_pressure_error(self.session_id, pressure).into());
-            }
-            if let Some(message) = Self::reused_assistant_messages(&turn).next_back()
-                && !verdict.marks_incomplete()
-            {
-                return Self::validate_reused_output(self.output_schema.as_deref(), message);
-            }
-            if continuation_used || !verdict.allows_semantic_continuation() {
-                anyhow::bail!("Reused request returned no final assistant message");
-            }
-            continuation_used = true;
-            let continuation = crate::clients::request_body::append_continuation(
+            let turn = self.run_reused_attempt(request.clone()).await?;
+            match self.reused_next_request(
                 &request,
-                self.config.model_config.api_type.as_str(),
-                Self::reused_assistant_messages(&turn),
-                SEMANTIC_RECOVERY_PROMPT,
-            )
-            .map_err(|detail| {
-                anyhow::anyhow!("Reused request could not append a semantic continuation: {detail}")
-            })?;
-            turn = self.run_reused_attempt(continuation).await?;
+                &turn,
+                &mut continuation_used,
+                &mut schema_attempts,
+            )? {
+                ReusedNext::Finished(document) => return Ok(document),
+                ReusedNext::FollowUp(next) => request = next,
+            }
+        }
+    }
+
+    fn reused_next_request(
+        &self,
+        request: &[u8],
+        turn: &TurnResult,
+        continuation_used: &mut bool,
+        schema_attempts: &mut u32,
+    ) -> anyhow::Result<ReusedNext> {
+        let verdict = termination::classify(
+            self.intended_limits(),
+            TurnEvidence::Response {
+                termination: turn.termination.as_ref(),
+                usage: turn.usage,
+            },
+        );
+        if let Some(pressure) = verdict.pressure {
+            return Err(context_pressure_error(self.session_id, pressure).into());
+        }
+        if let Some(message) = Self::reused_assistant_messages(turn).next_back()
+            && !verdict.marks_incomplete()
+        {
+            *schema_attempts = (*schema_attempts).saturating_add(1);
+            return self.reused_schema_step(request, message, *schema_attempts);
+        }
+        if *continuation_used || !verdict.allows_semantic_continuation() {
+            anyhow::bail!("Reused request returned no final assistant message");
+        }
+        *continuation_used = true;
+        let partials = Self::reused_assistant_messages(turn).collect::<Vec<_>>();
+        Ok(ReusedNext::FollowUp(self.reused_follow_up(
+            request,
+            &partials,
+            SEMANTIC_RECOVERY_PROMPT,
+            "semantic continuation",
+        )?))
+    }
+
+    fn reused_schema_step(
+        &self,
+        request: &[u8],
+        message: &str,
+        schema_attempts: u32,
+    ) -> anyhow::Result<ReusedNext> {
+        match Self::validate_reused_output(self.output_schema.as_deref(), message, schema_attempts)
+        {
+            Ok(document) => Ok(ReusedNext::Finished(document)),
+            Err(OutputSchemaError::Unsatisfied { detail, .. })
+                if schema_attempts < MAX_REUSE_SCHEMA_ATTEMPTS =>
+            {
+                Ok(ReusedNext::FollowUp(self.reused_follow_up(
+                    request,
+                    &[message],
+                    &schema_correction_instruction(&detail),
+                    "schema correction",
+                )?))
+            },
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -400,27 +452,32 @@ impl Agent {
         })
     }
 
+    fn reused_follow_up(
+        &self,
+        request: &[u8],
+        partials: &[&str],
+        instruction: &str,
+        kind: &str,
+    ) -> anyhow::Result<Vec<u8>> {
+        crate::clients::request_body::append_continuation(
+            request,
+            self.config.model_config.api_type.as_str(),
+            partials.iter().copied(),
+            instruction,
+        )
+        .map_err(|detail| anyhow::anyhow!("Reused request could not append a {kind}: {detail}"))
+    }
+
     fn validate_reused_output(
         schema: Option<&OutputSchema>,
         message: &str,
-    ) -> anyhow::Result<String> {
+        attempts: u32,
+    ) -> Result<String, OutputSchemaError> {
         let Some(schema) = schema else {
             return Ok(message.to_owned());
         };
-        let trimmed = message.trim();
-        let instance: serde_json::Value =
-            serde_json::from_str(trimmed).map_err(|error| OutputSchemaError::Unsatisfied {
-                attempts: 1,
-                detail: format!("the response is not a single valid JSON document: {error}"),
-            })?;
-        if let Some(detail) = schema.validation_detail(&instance) {
-            return Err(OutputSchemaError::Unsatisfied {
-                attempts: 1,
-                detail,
-            }
-            .into());
-        }
-        Ok(trimmed.to_string())
+        validate_final_message(schema, message)
+            .map_err(|detail| OutputSchemaError::Unsatisfied { attempts, detail })
     }
 
     /// Project the live conversation exactly as the coming turn will send it,
@@ -1317,12 +1374,7 @@ impl Agent {
         if let CorrectionOutcome::Exhausted { attempts } = state.begin_schema_correction() {
             return Err(OutputSchemaError::Unsatisfied { attempts, detail }.into());
         }
-        let corrective = format!(
-            "Your previous response failed output schema validation:\n{detail}\n\n\
-             Respond with only a single JSON document that validates against \
-             the required output schema. Do not include Markdown code fences, \
-             commentary, or any other text."
-        );
+        let corrective = schema_correction_instruction(&detail);
         let task_id = self.task_id.to_string();
         let item = self
             .conversation
@@ -1671,6 +1723,17 @@ fn final_output_constraint_for_turn(
             })
         })
         .flatten()
+}
+
+/// Build the corrective user message for a final message that failed output
+/// schema validation.
+fn schema_correction_instruction(detail: &str) -> String {
+    format!(
+        "Your previous response failed output schema validation:\n{detail}\n\n\
+         Respond with only a single JSON document that validates against \
+         the required output schema. Do not include Markdown code fences, \
+         commentary, or any other text."
+    )
 }
 
 /// Validate a final assistant message against the output schema.

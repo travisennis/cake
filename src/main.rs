@@ -175,9 +175,10 @@ pub(crate) struct CodingAssistant {
     /// message and preserves the captured tool choice. Requires `--resume`,
     /// does not accept `--tool-choice`, and implies `--read-only`. The request
     /// is sent once, plus one semantic continuation when the first response
-    /// has no final assistant message; a missing, stale, or incompatible
-    /// capture is an error, and the caller owns any fallback. A returned tool
-    /// call is an error, not an execution.
+    /// has no final assistant message and one schema-correction follow-up
+    /// when a final message fails the output schema; a missing, stale, or
+    /// incompatible capture is an error, and the caller owns any fallback. A
+    /// returned tool call is an error, not an execution.
     #[arg(long)]
     pub reuse_last_request: bool,
 
