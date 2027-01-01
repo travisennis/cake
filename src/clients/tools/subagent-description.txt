@@ -1,0 +1,5 @@
+Run a child Cake agent to completion with a fresh conversation and return its final text. The child starts without the parent conversation history, receives the parent's resolved system prompt, AGENTS.md, skills, runtime context, limits, gates, hooks, and sandbox policy narrowed by the selected definition, and shares the checkout. Large results externalize through ReadToolOutput.
+
+Set `agent` to a configured `[subagents.<name>]` definition, or omit it to inherit the parent's resolved configuration unless `[subagents].named_only = true` rejects unnamed spawns. Nested delegation is not available inside a child. Writable children share the checkout, so overlapping edits, stale reads, and partial changes after cancellation are possible; assign disjoint files. There is no rollback or worktree isolation.
+
+{{SUBAGENT_CATALOG}}

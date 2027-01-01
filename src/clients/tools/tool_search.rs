@@ -47,22 +47,31 @@ pub struct ToolSearchCatalog {
     entries: Vec<ToolSearchEntry>,
     lazy: Option<Arc<McpRuntime>>,
     tools: Arc<Mutex<McpToolState>>,
+    enabled_tools: Option<Vec<String>>,
 }
 
 impl ToolSearchCatalog {
-    /// Build a catalog from a search snapshot, lazy servers, and activation
-    /// state.
+    /// Build a catalog from a search snapshot, lazy servers, activation
+    /// state, and the caller's exact-name allowlist.
     #[must_use]
     pub const fn new(
         entries: Vec<ToolSearchEntry>,
         lazy: Option<Arc<McpRuntime>>,
         tools: Arc<Mutex<McpToolState>>,
+        enabled_tools: Option<Vec<String>>,
     ) -> Self {
         Self {
             entries,
             lazy,
             tools,
+            enabled_tools,
         }
+    }
+
+    fn tool_allowed(&self, name: &str) -> bool {
+        self.enabled_tools
+            .as_ref()
+            .is_none_or(|names| names.iter().any(|enabled| enabled == name))
     }
 
     /// Every server a search can reach, sorted for a stable message.
@@ -96,6 +105,7 @@ impl ToolSearchCatalog {
             for connected in &outcome.servers {
                 for tool in &connected.tools {
                     if !lazy.tool_enabled(&tool.registered_name)
+                        || !self.tool_allowed(&tool.registered_name)
                         || !seen.insert(tool.registered_name.clone())
                     {
                         continue;

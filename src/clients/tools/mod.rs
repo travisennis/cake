@@ -41,6 +41,7 @@ use crate::clients::SpawnScope;
 use crate::clients::tool_output::{READ_TOOL_OUTPUT_NAME, ToolOutputStore, is_projectable_tool};
 use crate::config::mcp::McpExposure;
 use crate::config::settings::ToolLimits;
+use crate::config::subagents::ResolvedSubagentsSettings;
 use crate::gates::composer::GatePipeline;
 use crate::session_telemetry::{CompensationEventTelemetry, CompensationKind};
 use crate::text::{bounded_description, utf8_index_ceil, utf8_index_floor};
@@ -116,6 +117,9 @@ pub struct ToolContext {
     /// tool batch. It lets `ReadToolOutput` retrieve a projected result
     /// without exposing paths, digests, or a session id to the model.
     tool_outputs: Arc<ToolOutputStore>,
+    /// Resolved temporary directories kept writable when a child narrows to
+    /// the read-only policy.
+    temp_dirs: Vec<PathBuf>,
 }
 
 impl ToolContext {
@@ -165,12 +169,35 @@ impl ToolContext {
     /// policy, gate pipeline, and limits while receiving fresh per-run Read
     /// tracking, Bash sessions, and tool-output state.
     pub(crate) fn for_child(&self) -> Self {
+        self.for_child_with_policy(self.sandbox_policy)
+    }
+
+    /// Derive a child tool context narrowed to `requested_policy`.
+    ///
+    /// The effective policy is the stricter of the parent policy and the
+    /// request, so a child can narrow but never widen its parent's sandbox.
+    /// The child shares the started gate processes through an independent
+    /// telemetry handle and gets fresh per-run Read tracking, Bash sessions,
+    /// and tool-output state.
+    pub(crate) fn for_child_with_policy(&self, requested_policy: SandboxPolicy) -> Self {
+        let effective = self.sandbox_policy.narrower_of(requested_policy);
+        let (path_grants, sandbox_config) = if effective == self.sandbox_policy {
+            (self.path_grants.clone(), self.sandbox_config.clone())
+        } else {
+            let grants = self.path_grants.narrowed(effective, &self.temp_dirs);
+            let config = sandbox::SandboxConfig::from_grants(&grants);
+            (grants, config)
+        };
+        let gates = self
+            .gates
+            .as_ref()
+            .map(|pipeline| Arc::new(pipeline.fork_telemetry()));
         Self {
             cwd: self.cwd.clone(),
-            sandbox_policy: self.sandbox_policy,
-            path_grants: self.path_grants.clone(),
-            sandbox_config: self.sandbox_config.clone(),
-            gates: self.gates.clone(),
+            sandbox_policy: effective,
+            path_grants,
+            sandbox_config,
+            gates,
             limits: self.limits,
             read_tracker: Arc::new(read_tracker::ReadTracker::default()),
             bash_sessions: bash_session_core::SessionRegistry::new(
@@ -179,6 +206,7 @@ impl ToolContext {
                 std::time::Duration::from_secs(self.limits.bash_session_exited_ttl_seconds),
             ),
             tool_outputs: Arc::new(ToolOutputStore::default()),
+            temp_dirs: self.temp_dirs.clone(),
         }
     }
 
@@ -242,10 +270,11 @@ impl ToolContext {
         settings_dirs: &[PathBuf],
         sandbox_policy: SandboxPolicy,
     ) -> Self {
+        let temp_dirs = temp_dirs.to_vec();
         let path_grants = Self::build_path_grants(
             sandbox_policy,
             &cwd,
-            temp_dirs,
+            &temp_dirs,
             additional_dirs,
             settings_dirs,
             skill_dirs,
@@ -267,6 +296,7 @@ impl ToolContext {
                 ),
             ),
             tool_outputs: Arc::new(ToolOutputStore::default()),
+            temp_dirs,
         }
     }
 
@@ -344,6 +374,7 @@ mod scheduling;
 mod script_evidence;
 mod secure_temp_dir;
 mod skill_search;
+mod subagent;
 mod tool_search;
 mod toolbox;
 mod write;
@@ -357,6 +388,8 @@ pub(super) use scheduling::{ScheduledToolCall, schedule_tool_calls};
 pub use skill_search::{
     SKILL_SEARCH_NAME, SkillSearchEntry, skill_search_enabled, skill_search_entry,
 };
+pub(super) use subagent::subagent_tool_entry;
+pub use subagent::{SUBAGENT_NAME, is_delegation_tool};
 pub use tool_search::{
     TOOL_SEARCH_NAME, ToolSearchCatalog, ToolSearchEntry, tool_search_enabled, tool_search_entry,
 };
@@ -1559,6 +1592,10 @@ pub struct ExternalServerInfo {
 }
 
 /// Format the tool list with the optional `SkillSearch` built-in.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the tool list needs sandbox, extensions, selection, model, and subagent inputs"
+)]
 pub fn format_tool_list_section_with_mcp_and_skill_search(
     sandbox_policy: SandboxPolicy,
     toolbox_tools: &[crate::config::toolbox::ToolboxTool],
@@ -1567,8 +1604,9 @@ pub fn format_tool_list_section_with_mcp_and_skill_search(
     enabled_tools: Option<&[String]>,
     supports_images: bool,
     has_skill_search: bool,
+    subagents: Option<&ResolvedSubagentsSettings>,
 ) -> String {
-    let mut registry = default_tool_registry();
+    let mut registry = registry_with_subagents(subagents);
     registry.retain_model_supported_tools(supports_images);
     if sandbox_policy == SandboxPolicy::ReadOnly {
         registry.retain_read_safe_tools();
@@ -1625,6 +1663,16 @@ pub fn format_tool_list_section_with_mcp_and_skill_search(
     }
     append_tool_availability_footer(&mut s, has_tools, has_deferred_tools);
     s
+}
+
+fn registry_with_subagents(settings: Option<&ResolvedSubagentsSettings>) -> ToolRegistry {
+    let mut registry = default_tool_registry();
+    if let Some(settings) = settings
+        && settings.enabled
+    {
+        registry.push_entry(subagent_tool_entry(settings));
+    }
+    registry
 }
 
 /// Append one model-visible line for each enabled built-in, toolbox, or MCP tool.
@@ -1728,6 +1776,7 @@ const BUILTIN_TOOL_NAMES: &[&str] = &[
     READ_TOOL_OUTPUT_NAME,
     "Edit",
     "Write",
+    SUBAGENT_NAME,
 ];
 
 fn filter_builtin_description(
@@ -1735,7 +1784,7 @@ fn filter_builtin_description(
     description: &str,
     available_names: &[String],
 ) -> String {
-    if !["Bash", "Read", "ReadImage", "Edit", "Write"].contains(&tool_name) {
+    if !["Bash", "Read", "ReadImage", "Edit", "Write", SUBAGENT_NAME].contains(&tool_name) {
         return description.to_string();
     }
 
@@ -1791,6 +1840,8 @@ pub enum BuiltinToolFilterReason {
     ReadOnlyPolicy,
     /// The resolved model cannot accept image input.
     ModelLacksImageSupport,
+    /// `[subagents].enabled` is false.
+    SubagentsDisabled,
     /// The exact-name selection does not include the tool.
     NotSelected,
     /// `--no-tools` selected no tools.
@@ -1804,6 +1855,7 @@ impl BuiltinToolFilterReason {
         match self {
             Self::ReadOnlyPolicy => "read-only policy",
             Self::ModelLacksImageSupport => "model has no image support",
+            Self::SubagentsDisabled => "subagents disabled",
             Self::NotSelected => "not in --tools",
             Self::NoTools => "--no-tools",
         }
@@ -1829,10 +1881,16 @@ pub struct BuiltinToolInventoryEntry {
 pub fn builtin_tool_inventory(
     sandbox_policy: SandboxPolicy,
     supports_images: bool,
+    subagents: &ResolvedSubagentsSettings,
     enabled_tools: Option<&[String]>,
 ) -> Vec<BuiltinToolInventoryEntry> {
     let mut registry = default_tool_registry();
     let mut filtered = Vec::new();
+    if subagents.enabled {
+        registry.push_entry(subagent_tool_entry(subagents));
+    } else {
+        filtered.push((SUBAGENT_NAME, BuiltinToolFilterReason::SubagentsDisabled));
+    }
 
     let before = registry.names();
     registry.retain_model_supported_tools(supports_images);

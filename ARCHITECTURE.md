@@ -14,6 +14,8 @@ Agent loop -----> API backend -----> OpenAI-compatible provider
  |
  +-----> tool registry
  |
+ +-----> Subagent synchronous child agent (fresh conversation, narrowed ToolContext)
+ |
  +-----> Read / ReadImage / Edit / Write path validation
  +-----> Bash external policy gate and OS sandbox
  +-----> toolbox executables (trusted extensions)
@@ -46,7 +48,10 @@ The CLI owns argument validation, configuration resolution, session selection, a
 
 The registry pairs provider-facing schemas with executors. Tools own argument and path validation plus their side effects. The agent owns hooks, concurrency, timeouts, result ordering, persistence, and feeding results back to the model.
 
-Built-in Edit, Write, Read, and ReadImage calls targeting the same canonical path execute sequentially in issue order when the turn mutates that path, so a read observes the mutation's effects rather than racing them. Other calls may execute concurrently, including Bash, toolbox, and MCP commands that happen to mutate the same path; results remain attributable to their original calls. Independent scheduling groups, pre-tool planning operations, and hook subprocesses are each bounded to eight active operations. This fixed defense-in-depth bound does not change the model-visible scheduling or result-ordering contract.
+The synchronous `Subagent` built-in is registered only for an eligible root run and delegates through the session-scoped runtime. It builds a child agent in-process with a fresh conversation from the parent's resolved prompt inputs, a same-or-narrower sandbox and grant context, independent Bash-session, read-tracking, and tool-output state, and its own persistence, blobs, telemetry, and backend when the parent persists. The child shares the parent's started gate processes and MCP runtime while keeping its own MCP activation state and allowlist-filtered discovery; tool hooks use child session and task IDs and lifecycle hooks do not fire for children. Children cannot delegate further in the initial single-level model. The parent's tool batch bound covers synchronous child runs, and parent and child share one checkout without cross-agent edit serialization. A child result returns to the parent as an ordinary tool result and externalizes through `ReadToolOutput` like other projectable
+built-ins.
+
+Built-in Edit, Write, Read, and ReadImage calls targeting the same canonical path execute sequentially in issue order when the turn mutates that path, so a read observes the mutation's effects rather than racing them. Other calls may execute concurrently, including Bash, toolbox, MCP, and synchronous `Subagent` commands that happen to mutate the same path; results remain attributable to their original calls. Independent scheduling groups, pre-tool planning operations, and hook subprocesses are each bounded to eight active operations. This fixed defense-in-depth bound does not change the model-visible scheduling or result-ordering contract.
 
 ### Host and model-generated commands
 

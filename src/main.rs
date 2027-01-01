@@ -3999,6 +3999,9 @@ impl CodingAssistant {
             },
             data_dir: data_dir.clone(),
             persists_session: plan.persists_session(),
+            subagents: resources.loaded.subagents.clone(),
+            model_definitions: resources.loaded.models.clone(),
+            proxy: resources.loaded.proxy.clone(),
         }));
         let subagent_runtime = SubagentRuntime::new(Arc::clone(&blueprint));
         let supervisor = subagent_runtime.handle(plan.session_id(), 0);

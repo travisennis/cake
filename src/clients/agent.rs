@@ -25,8 +25,8 @@ use crate::clients::tool_output::{READ_TOOL_OUTPUT_NAME, ToolOutputStore};
 use crate::clients::tools::{
     SKILL_SEARCH_NAME, SandboxPolicy, SkillSearchEntry, TOOL_SEARCH_NAME, ToolContext,
     ToolRegistry, ToolSearchCatalog, ToolSearchEntry, default_tool_registry, mcp_tool_entry,
-    skill_search_enabled, skill_search_entry, tool_search_enabled, tool_search_entry,
-    toolbox_tool_entry,
+    skill_search_enabled, skill_search_entry, subagent_tool_entry, tool_search_enabled,
+    tool_search_entry, toolbox_tool_entry,
 };
 use crate::config::model::ResolvedModelConfig;
 use crate::config::output_schema::OutputSchema;
@@ -34,6 +34,7 @@ use crate::config::settings::{
     CompactionPolicy, ResolvedCompactionPolicy, ResolvedImagePolicy, ResolvedLimits,
 };
 use crate::config::skills::Skill;
+use crate::config::subagents::ResolvedSubagentsSettings;
 use crate::config::toolbox::ToolboxTool;
 use crate::hooks::HookRunner;
 use crate::session_telemetry::{
@@ -493,6 +494,35 @@ impl Agent {
         self.tools.names()
     }
 
+    /// Return the parent's effective tool names for a child intersection,
+    /// including permitted deferred MCP catalog entries the parent can still
+    /// activate through `ToolSearch`.
+    pub(super) fn child_available_tool_names(&self) -> Vec<String> {
+        let mut names = self.tools.names();
+        let catalog = self
+            .mcp_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for entry in catalog.catalog() {
+            let name = &entry.tool.registered_name;
+            let permitted = self
+                .enabled_tool_names
+                .as_ref()
+                .is_none_or(|enabled| enabled.iter().any(|enabled| enabled == name));
+            if permitted && !names.iter().any(|existing| existing == name) {
+                names.push(name.clone());
+            }
+        }
+        drop(catalog);
+        names
+    }
+
+    /// Register the built-in `Subagent` tool for an eligible parent run.
+    pub(super) fn with_subagent_tool(mut self, settings: &ResolvedSubagentsSettings) -> Self {
+        self.tools.push_entry(subagent_tool_entry(settings));
+        self
+    }
+
     /// Return a stable digest of the non-MCP tool catalog.
     ///
     /// Built-in and toolbox definitions include their descriptions and JSON
@@ -764,6 +794,7 @@ impl Agent {
                 entries,
                 self.mcp_runtime.clone(),
                 Arc::clone(&self.mcp_tools),
+                self.enabled_tool_names.clone(),
             ))));
         self.tool_search_installed = true;
     }

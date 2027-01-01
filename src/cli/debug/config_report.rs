@@ -453,8 +453,15 @@ impl PromptReport {
 
 /// The pre-existing `debug config` built-in order. Membership comes from the
 /// shared inventory; this only preserves the command's established JSON order.
-const CONFIG_BUILTIN_ORDER: &[&str] =
-    &["Bash", "BashSession", "Edit", "Read", "ReadImage", "Write"];
+const CONFIG_BUILTIN_ORDER: &[&str] = &[
+    "Bash",
+    "BashSession",
+    "Edit",
+    "Read",
+    "ReadImage",
+    "Write",
+    "Subagent",
+];
 
 /// The effective tool selection and the built-in registry subset.
 #[derive(Debug, Serialize)]
@@ -488,12 +495,16 @@ impl ToolsReport {
         } else {
             "default"
         };
-        let mut builtin: Vec<String> =
-            builtin_tool_inventory(policy, model.supports_images, selected.as_deref())
-                .into_iter()
-                .filter(|entry| entry.enabled)
-                .map(|entry| entry.name.to_string())
-                .collect();
+        let mut builtin: Vec<String> = builtin_tool_inventory(
+            policy,
+            model.supports_images,
+            &loaded.subagents,
+            selected.as_deref(),
+        )
+        .into_iter()
+        .filter(|entry| entry.enabled)
+        .map(|entry| entry.name.to_string())
+        .collect();
         builtin.sort_by_key(|name| {
             CONFIG_BUILTIN_ORDER
                 .iter()

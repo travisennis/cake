@@ -29,12 +29,16 @@ use crate::clients::{
     format_tool_list_section_with_mcp_and_skill_search, skill_search_enabled, tool_search_enabled,
 };
 use crate::config::mcp::McpExposure;
+use crate::config::subagents::ResolvedSubagentsSettings;
 use crate::config::toolbox::ToolboxTool;
 use crate::config::{AgentsFile, ScopedAgentsFile, SkillCatalog, SkillCatalogBudget};
 use crate::types::Role;
 
 /// Built-in default system prompt, embedded at compile time from `system.md`.
 const BUILTIN_SYSTEM_PROMPT: &str = include_str!("system.md");
+
+/// Stable preamble prepended to every child agent's resolved prompt context.
+pub const SUBAGENT_PREAMBLE: &str = "You are a delegated subagent running inside a child Cake agent. Complete the assigned task using the available tools and return a concise final answer. You do not have the parent conversation history. Follow the same system prompt, project instructions, sandbox policy, and tool rules as the parent. Do not attempt to delegate to another subagent.";
 
 /// Instructions for a run whose reader is the `Read` tool.
 const SKILL_USAGE_INSTRUCTIONS_READ: &str = r"<skill_instructions>
@@ -297,6 +301,7 @@ pub fn resolve_system_prompt_with_mcp(
     supports_images: bool,
     has_skill_search: bool,
     include_project_prompt: bool,
+    subagents: Option<&ResolvedSubagentsSettings>,
 ) -> String {
     if let Some(path) = cli_system_prompt
         && let Some(prompt) = read_prompt_override(path, PromptSource::Cli)
@@ -328,6 +333,7 @@ pub fn resolve_system_prompt_with_mcp(
         enabled_tools,
         supports_images,
         has_skill_search,
+        subagents,
     )
 }
 
@@ -364,6 +370,10 @@ fn project_prompt_path(working_dir: &Path) -> Option<PathBuf> {
 }
 
 /// Render the built-in prompt, filling the tool list when the template has it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "built-in prompt rendering mirrors the resolved tool-list inputs"
+)]
 fn builtin_prompt(
     sandbox_policy: SandboxPolicy,
     toolbox_tools: &[ToolboxTool],
@@ -372,6 +382,7 @@ fn builtin_prompt(
     enabled_tools: Option<&[String]>,
     supports_images: bool,
     has_skill_search: bool,
+    subagents: Option<&ResolvedSubagentsSettings>,
 ) -> String {
     let builtin = BUILTIN_SYSTEM_PROMPT.trim().to_string();
     if builtin.contains("{{AVAILABLE_TOOLS}}") {
@@ -430,6 +441,7 @@ fn builtin_prompt(
                 enabled_tools,
                 supports_images,
                 has_skill_search,
+                subagents,
             ),
         )
     } else {
@@ -484,6 +496,7 @@ pub fn build_initial_prompt_messages_with_mcp(
     supports_images: bool,
     include_runtime_context: bool,
     include_project_prompt: bool,
+    subagents: Option<&ResolvedSubagentsSettings>,
 ) -> Vec<(Role, String)> {
     let skill_search_available = skill_search_enabled(enabled_tools)
         && !skill_catalog.skills.is_empty()
@@ -503,6 +516,7 @@ pub fn build_initial_prompt_messages_with_mcp(
             supports_images,
             skill_search_available,
             include_project_prompt,
+            subagents,
         ),
     )];
     let context = format_agents_context(agents_files);

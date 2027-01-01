@@ -1071,12 +1071,14 @@ impl Agent {
     }
 
     fn dispatch_spawn_scope(&self, call_id: &str) -> SpawnScope {
+        let available_tools = self.child_available_tool_names();
         let spawn_scope = SpawnScope::for_dispatch(
             self.session_id,
             self.task_id,
             self.depth,
             call_id,
             self.subagent_supervisor.as_ref(),
+            &available_tools,
         );
         tracing::debug!(
             target: "cake::subagent",

@@ -158,6 +158,7 @@ pub type GateFuture<'a> = Pin<Box<dyn Future<Output = GateAnswer> + Send + 'a>>;
 pub type GateShutdownFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
 /// One gate in pipeline order.
+#[derive(Clone)]
 struct GateStage {
     config: GateStageConfig,
     gate: Arc<dyn Gate>,
@@ -428,6 +429,19 @@ impl GatePipeline {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = None;
+    }
+
+    /// Share the same started gates and composition settings with an independent
+    /// telemetry sink, so a concurrent child run records gate events in its own
+    /// sidecar without replacing the parent's sink.
+    #[must_use]
+    pub fn fork_telemetry(&self) -> Self {
+        Self {
+            bypass: self.bypass,
+            stages: self.stages.clone(),
+            startup_failures: self.startup_failures.clone(),
+            telemetry: RwLock::new(None),
+        }
     }
 
     fn telemetry_sink(&self) -> Option<GateTelemetrySink> {

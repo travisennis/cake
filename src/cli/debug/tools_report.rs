@@ -404,7 +404,12 @@ fn build_report(
     let model = ModelReport::resolve(loaded, options);
     let selected =
         SettingsLoader::resolve_tools_config(no_tools, tools, loaded.tools_enabled.as_deref());
-    let inventory = builtin_tool_inventory(policy, model.supports_images, selected.as_deref());
+    let inventory = builtin_tool_inventory(
+        policy,
+        model.supports_images,
+        &loaded.subagents,
+        selected.as_deref(),
+    );
     let builtins: Vec<BuiltinToolRow> = inventory.iter().map(BuiltinToolRow::from).collect();
     let toolbox = ToolboxReport::build(current_dir, trust, options, policy);
     let (mcp, mcp_warnings) =

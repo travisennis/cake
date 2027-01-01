@@ -286,11 +286,12 @@ pub enum SubagentSelection<'a> {
     /// No named definition: inherit the parent's resolved configuration.
     Unnamed,
     /// A named definition selected by the agent argument.
-    #[expect(
-        dead_code,
-        reason = "249d reads the selected definition from this variant"
-    )]
-    Named(&'a ResolvedSubagentDefinition),
+    Named {
+        /// Configured definition name.
+        name: &'a str,
+        /// The selected definition.
+        definition: &'a ResolvedSubagentDefinition,
+    },
 }
 
 /// Why a delegation request cannot be served.
@@ -320,10 +321,6 @@ impl ResolvedSubagentsSettings {
     /// Returns an error when subagents are disabled, when `named_only` rejects
     /// an unnamed request, or when a named request does not match a definition.
     #[must_use = "selection errors must be reported to the caller"]
-    #[expect(
-        dead_code,
-        reason = "249d spawns children and enforces named_only through this selector"
-    )]
     pub fn select(
         &self,
         name: Option<&str>,
@@ -334,8 +331,11 @@ impl ResolvedSubagentsSettings {
         if let Some(name) = name {
             return self
                 .definitions
-                .get(name)
-                .map(SubagentSelection::Named)
+                .get_key_value(name)
+                .map(|(configured_name, definition)| SubagentSelection::Named {
+                    name: configured_name.as_str(),
+                    definition,
+                })
                 .ok_or_else(|| SubagentSelectionError::UnknownDefinition {
                     name: name.to_string(),
                     available: self.available_definitions(),

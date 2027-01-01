@@ -62,6 +62,25 @@ impl SandboxPolicy {
         }
     }
 
+    const fn rank(self) -> u8 {
+        match self {
+            Self::ReadOnly => 0,
+            Self::WorkspaceWrite => 1,
+            Self::WorkspaceWriteInteractive => 2,
+            Self::DangerFullAccess => 3,
+        }
+    }
+
+    /// The stricter of two policies; a policy can narrow but never widen.
+    #[must_use]
+    pub(crate) const fn narrower_of(self, other: Self) -> Self {
+        if self.rank() <= other.rank() {
+            self
+        } else {
+            other
+        }
+    }
+
     /// Whether Cake applies an OS filesystem sandbox under this policy.
     pub const fn applies_os_sandbox(self) -> bool {
         !matches!(self, Self::DangerFullAccess)
@@ -476,6 +495,46 @@ impl PathGrants {
             skill_dirs,
             home.as_deref(),
         )
+    }
+
+    /// Derive grants narrowed to `requested`, never widening the current policy.
+    ///
+    /// Non-read-only policies share the same path classes; moving to read-only
+    /// demotes every non-temporary writable path while keeping temporary paths
+    /// writable, matching [`Self::build`].
+    pub(super) fn narrowed(&self, requested: SandboxPolicy, temp_dirs: &[PathBuf]) -> Self {
+        let policy = self.policy.narrower_of(requested);
+        if policy == self.policy {
+            return self.clone();
+        }
+        let mut next = self.clone();
+        next.policy = policy;
+        if policy == SandboxPolicy::ReadOnly {
+            let temp_dirs = deduplicated_with_canonical(temp_dirs);
+            let (read_write, read_only, sandbox_writable) = Self::demote_read_write(
+                self.read_write.clone(),
+                &temp_dirs,
+                self.read_only.clone(),
+            );
+            next.read_write = read_write;
+            next.read_only = read_only;
+            next.sandbox_writable = sandbox_writable;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let (writable, read_execute) = bash_path_classes(
+                &next.read_write,
+                &next.read_only,
+                &next.sandbox_writable,
+                &next.sandbox_only_read,
+            );
+            next.bound = BoundGrants {
+                writable: bind_existing_paths(&writable),
+                writable_devices: Vec::new(),
+                read_execute: bind_existing_paths(&read_execute),
+            };
+        }
+        next
     }
 
     /// Whether `path` is a denied credential path.
