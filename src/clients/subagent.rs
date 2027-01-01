@@ -27,7 +27,7 @@ use crate::config::{
 };
 use crate::hooks::{HookContext, HookRunner};
 use crate::prompts::build_initial_prompt_messages_with_mcp;
-use crate::types::Role;
+use crate::types::{Role, SessionLineage};
 
 /// Resolved prompt inputs for one session.
 #[derive(Clone)]
@@ -114,6 +114,7 @@ pub struct AgentBlueprint {
     skill_locations: Arc<HashMap<PathBuf, Skill>>,
     hooks: SharedHookConfig,
     data_dir: DataDir,
+    persists_session: bool,
 }
 
 /// Resolved inputs for [`AgentBlueprint::new`].
@@ -144,6 +145,8 @@ pub struct AgentBlueprintParts {
     pub hooks: SharedHookConfig,
     /// Session data directory.
     pub data_dir: DataDir,
+    /// Whether the session owner persists sessions to disk.
+    pub persists_session: bool,
 }
 
 /// Per-agent identity and nesting state for [`AgentBlueprint::build_agent`].
@@ -178,7 +181,18 @@ impl AgentBlueprint {
             skill_locations,
             hooks: parts.hooks,
             data_dir: parts.data_dir,
+            persists_session: parts.persists_session,
         }
+    }
+
+    /// Whether the session owner persists sessions, blobs, and telemetry.
+    #[must_use]
+    #[expect(
+        dead_code,
+        reason = "249d uses this flag to keep ephemeral child runs entirely in memory"
+    )]
+    pub const fn persists_session(&self) -> bool {
+        self.persists_session
     }
 
     /// Build one agent from this blueprint.
@@ -203,10 +217,10 @@ impl AgentBlueprint {
             .with_session_id(identity.session_id)
             .with_task_id(identity.task_id)
             .with_depth(identity.depth)
+            .with_request_capture(identity.depth == 0 && self.persists_session)
             .with_subagent_supervisor(identity.supervisor)
             .with_model_config_name(self.model_config_name.clone())
             .with_tool_context(tool_context)
-            .with_session_transcript_path(self.data_dir.session_path(identity.session_id))
             .with_toolbox_tools(self.toolbox_tools.clone())
             .with_mcp_servers(self.mcp_servers.clone())
             .with_mcp_runtime(self.mcp_runtime.clone())
@@ -214,6 +228,10 @@ impl AgentBlueprint {
             .with_skill_locations((*self.skill_locations).clone())
             .with_image_policy(&self.image_policy)
             .with_limits(&self.limits);
+        if identity.depth == 0 || self.persists_session {
+            agent =
+                agent.with_session_transcript_path(self.data_dir.session_path(identity.session_id));
+        }
         if self.tool_context.gates.is_none() {
             agent = agent.without_bash_tools();
         }
@@ -529,5 +547,17 @@ impl SpawnScope {
     pub fn has_supervisor(&self) -> bool {
         self.supervisor()
             .is_some_and(SubagentSupervisor::is_connected)
+    }
+
+    /// Build the additive child-session lineage for a run dispatched here.
+    #[must_use]
+    pub fn child_lineage(&self, subagent: Option<&str>) -> SessionLineage {
+        SessionLineage::child(
+            self.parent_session_id.to_string(),
+            self.parent_task_id.to_string(),
+            self.tool_call_id.clone(),
+            subagent.map(ToOwned::to_owned),
+            self.depth,
+        )
     }
 }

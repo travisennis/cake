@@ -7,7 +7,7 @@ use crate::config::{
     session_metadata::{self, TitleSource, TitleState},
     settings::SettingsLoader,
 };
-use crate::types::Timestamp;
+use crate::types::{SessionLineage, Timestamp};
 use anyhow::{Context, ensure};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
@@ -134,14 +134,17 @@ impl CmdRunner for SessionsCommand {
     }
 }
 
-fn session_reader(path: &Path, id: Uuid) -> anyhow::Result<std::io::BufReader<std::fs::File>> {
+fn session_reader(
+    path: &Path,
+    id: Uuid,
+) -> anyhow::Result<(SessionHeader, std::io::BufReader<std::fs::File>)> {
     let mut reader = std::io::BufReader::new(session_metadata::open_regular(path)?);
     let header = SessionHeader::read(&mut reader).map_err(header_error)?;
     ensure!(
         Uuid::parse_str(&header.session_id)? == id,
         "Session UUID mismatch"
     );
-    Ok(reader)
+    Ok((header, reader))
 }
 
 async fn regenerate_title(
@@ -150,7 +153,8 @@ async fn regenerate_title(
     regenerate: bool,
     options: &CommandRunOptions<'_>,
 ) -> anyhow::Result<()> {
-    let mut reader = session_reader(&data.session_path(id), id)?;
+    let (header, mut reader) = session_reader(&data.session_path(id), id)?;
+    reject_child_auto_title(&header, id)?;
     let prompt = find_first_user_prompt(&mut reader, false).context("No user prompt found")?;
     let settings = SettingsLoader::load_with_project_config(
         &std::env::current_dir()?,
@@ -166,11 +170,19 @@ async fn regenerate_title(
         .context("Select a title model with --model")?;
     let prompt: String = prompt.chars().take(2000).collect();
     let job = session_title::Job::new(session_title::resolve(&settings, name)?, data, id);
-    if regenerate {
-        job.generate(prompt).await?;
+    let _title = if regenerate {
+        job.generate(prompt).await
     } else {
-        job.generate_if_untitled(prompt).await?;
-    }
+        job.generate_if_untitled(prompt).await
+    }?;
+    Ok(())
+}
+
+fn reject_child_auto_title(header: &SessionHeader, id: Uuid) -> anyhow::Result<()> {
+    ensure!(
+        !header.lineage.is_child(),
+        "session {id} is a subagent child session; automatic titles are disabled for child sessions. Use `cake sessions rename` to set a manual title."
+    );
     Ok(())
 }
 
@@ -231,6 +243,8 @@ struct SessionInfo {
     title: String,
     title_source: TitleSource,
     title_state: TitleState,
+    #[serde(flatten)]
+    lineage: SessionLineage,
 }
 
 /// The sessions found for one working directory, plus discovery warnings.
@@ -347,14 +361,21 @@ fn build_session_info(
             |meta| (meta.title, meta.title_source),
         );
     let title_state = session_metadata::probe_title_state(path);
+    let SessionHeader {
+        session_id,
+        timestamp,
+        lineage,
+        ..
+    } = header;
 
     SessionInfo {
-        session_id: header.session_id,
-        timestamp: header.timestamp,
+        session_id,
+        timestamp,
         first_prompt,
         title,
         title_source,
         title_state,
+        lineage,
     }
 }
 

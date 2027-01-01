@@ -403,7 +403,8 @@ impl DataDir {
                         return None;
                     },
                 };
-                (header.working_directory == working_dir).then_some((path, header))
+                (!header.lineage.is_child() && header.working_directory == working_dir)
+                    .then_some((path, header))
             })
             .max_by(|(_, left), (_, right)| {
                 left.timestamp
@@ -709,6 +710,11 @@ fn session_meta_record(session: &Session, tools: Vec<String>) -> SessionRecord {
         system_prompt: session.system_prompt.clone(),
         run_config: session.run_config.clone(),
         context_identity: session.context_identity.clone().map(Box::new),
+        parent_session_id: session.lineage.parent_session_id.clone(),
+        parent_task_id: session.lineage.parent_task_id.clone(),
+        parent_tool_call_id: session.lineage.parent_tool_call_id.clone(),
+        subagent: session.lineage.subagent.clone(),
+        depth: session.lineage.depth,
         git: session
             .git
             .clone()

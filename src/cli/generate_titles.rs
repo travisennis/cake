@@ -115,6 +115,7 @@ enum TitleSkipReason {
     Generated,
     Generating,
     NoPrompt,
+    Subagent,
 }
 
 /// Counts of skipped sessions by reason.
@@ -124,6 +125,7 @@ struct SkipCounts {
     generated: usize,
     generating: usize,
     no_prompt: usize,
+    subagent: usize,
 }
 
 impl SkipCounts {
@@ -141,6 +143,7 @@ impl SkipCounts {
             TitleSkipReason::Generated => self.generated = self.generated.saturating_add(1),
             TitleSkipReason::Generating => self.generating = self.generating.saturating_add(1),
             TitleSkipReason::NoPrompt => self.no_prompt = self.no_prompt.saturating_add(1),
+            TitleSkipReason::Subagent => self.subagent = self.subagent.saturating_add(1),
         }
     }
 
@@ -149,6 +152,7 @@ impl SkipCounts {
             .saturating_add(self.generated)
             .saturating_add(self.generating)
             .saturating_add(self.no_prompt)
+            .saturating_add(self.subagent)
     }
 }
 
@@ -399,6 +403,13 @@ fn inspect_session(scope: &TitleScope, path: &Path) -> anyhow::Result<Option<Fou
         return Ok(None);
     }
     let session_id = id.to_string();
+    if header.lineage.is_child() {
+        return Ok(Some(FoundSession::Skipped(SkippedSessionRow {
+            session_id,
+            timestamp: header.timestamp,
+            reason: TitleSkipReason::Subagent,
+        })));
+    }
     if let Some(reason) = existing_skip_reason(path, id) {
         return Ok(Some(FoundSession::Skipped(SkippedSessionRow {
             session_id,
@@ -733,12 +744,13 @@ fn format_report_footer(output: &mut String, report: &GenerationReport) {
     if report.skip_counts.total() > 0 {
         let _ = writeln!(
             output,
-            "Skipped: {} (manual {}, generated {}, generating {}, no prompt {})",
+            "Skipped: {} (manual {}, generated {}, generating {}, no prompt {}, subagent {})",
             report.skip_counts.total(),
             report.skip_counts.manual,
             report.skip_counts.generated,
             report.skip_counts.generating,
-            report.skip_counts.no_prompt
+            report.skip_counts.no_prompt,
+            report.skip_counts.subagent
         )
         .ok();
     }

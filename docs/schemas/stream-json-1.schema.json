@@ -925,6 +925,27 @@
         "context_identity": {
           "$ref": "#/$defs/context_identity"
         },
+        "parent_session_id": {
+          "type": "string",
+          "description": "Parent session UUID for a delegated child run. Absent on root and older sessions."
+        },
+        "parent_task_id": {
+          "type": "string",
+          "description": "Parent task UUID active when the child was dispatched."
+        },
+        "parent_tool_call_id": {
+          "type": "string",
+          "description": "Parent tool-call ID that requested the child run."
+        },
+        "subagent": {
+          "type": "string",
+          "description": "Selected named subagent definition; absent for unnamed spawns."
+        },
+        "depth": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Nesting depth; root sessions are 0 and older sessions omit the field."
+        },
         "git": {
           "$ref": "#/$defs/git_state"
         }

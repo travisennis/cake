@@ -1,4 +1,5 @@
 use anyhow::{Context, ensure};
+use std::io::BufReader;
 use std::path::PathBuf;
 use std::time::Duration;
 use uuid::Uuid;
@@ -8,6 +9,7 @@ use crate::clients::{agent_runner::AgentRunner, backend::Backend, provider_edge:
 use crate::clients::termination::{self, IntendedLimits, TurnEvidence};
 use crate::config::{
     DataDir, ResolvedModelConfig,
+    session_jsonl::SessionHeader,
     session_metadata::{self, TitleLease, TitleSource},
     settings::LoadedSettings,
 };
@@ -43,6 +45,9 @@ impl Job {
         id: Uuid,
     ) -> Option<Self> {
         if settings.sessions.generate_titles != Some(true) || !new_session {
+            return None;
+        }
+        if is_subagent_session(data, id) {
             return None;
         }
         let config = match settings.sessions.title_model.as_deref() {
@@ -184,6 +189,14 @@ impl Job {
         )?;
         Ok(GeneratedTitle { title, usage })
     }
+}
+
+fn is_subagent_session(data: &DataDir, id: Uuid) -> bool {
+    let Ok(file) = session_metadata::open_regular(&data.session_path(id)) else {
+        return false;
+    };
+    let mut reader = BufReader::new(file);
+    SessionHeader::read(&mut reader).is_ok_and(|header| header.lineage.is_child())
 }
 
 pub fn resolve(settings: &LoadedSettings, name: &str) -> anyhow::Result<ResolvedModelConfig> {

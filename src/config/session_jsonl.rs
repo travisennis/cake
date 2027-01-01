@@ -32,8 +32,8 @@ use uuid::Uuid;
 
 use crate::types::session::LEGACY_RESULT_TASK_ID;
 use crate::types::{
-    ContextIdentity, GitState, ProviderIdentity, SessionRecord, SessionRunConfig, TaskCompleteData,
-    TaskOutcome, TaskStartData, Usage,
+    ContextIdentity, GitState, ProviderIdentity, SessionLineage, SessionRecord, SessionRunConfig,
+    TaskCompleteData, TaskOutcome, TaskStartData, Usage,
 };
 
 /// Current on-disk session format version.
@@ -211,6 +211,8 @@ pub struct SessionHeader {
     pub run_config: Option<SessionRunConfig>,
     /// Context identity captured at creation.
     pub context_identity: Option<ContextIdentity>,
+    /// Additive subagent lineage; fields absent on older sessions are `None`.
+    pub lineage: SessionLineage,
     /// Git state captured at creation.
     pub git: GitState,
 }
@@ -248,6 +250,11 @@ impl SessionHeader {
             system_prompt,
             run_config,
             context_identity,
+            parent_session_id,
+            parent_task_id,
+            parent_tool_call_id,
+            subagent,
+            depth,
             git,
             ..
         } = &meta
@@ -263,6 +270,13 @@ impl SessionHeader {
         let system_prompt_value = system_prompt.clone();
         let run_config_value = run_config.clone();
         let context_identity_value = context_identity.as_deref().cloned();
+        let lineage = SessionLineage {
+            parent_session_id: parent_session_id.clone(),
+            parent_task_id: parent_task_id.clone(),
+            parent_tool_call_id: parent_tool_call_id.clone(),
+            subagent: subagent.clone(),
+            depth: *depth,
+        };
         let git_value = git.clone();
         Ok(Self {
             meta,
@@ -276,6 +290,7 @@ impl SessionHeader {
             system_prompt: system_prompt_value,
             run_config: run_config_value,
             context_identity: context_identity_value,
+            lineage,
             git: git_value,
         })
     }
@@ -325,6 +340,11 @@ fn decode_header_meta(
                     system_prompt: None,
                     run_config: None,
                     context_identity: None,
+                    parent_session_id: None,
+                    parent_task_id: None,
+                    parent_tool_call_id: None,
+                    subagent: None,
+                    depth: None,
                     git: GitState::default(),
                 },
             ))

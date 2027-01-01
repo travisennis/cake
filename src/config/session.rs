@@ -29,9 +29,9 @@ use crate::types::compaction::{
 };
 use crate::types::session::{SessionRecordEvent, SessionSequence};
 use crate::types::{
-    CompactionData, ContextIdentity, ContextProvenance, ContextSeed, GitState, Role, SessionRecord,
-    SessionRunConfig, StoredPromptPrefix, TaskOutcome, TaskStartData, TurnUsageData, Usage,
-    prompt_prefix_hash,
+    CompactionData, ContextIdentity, ContextProvenance, ContextSeed, GitState, Role,
+    SessionLineage, SessionRecord, SessionRunConfig, StoredPromptPrefix, TaskOutcome,
+    TaskStartData, TurnUsageData, Usage, prompt_prefix_hash,
 };
 
 /// Shared writer that holds the locked append handle for a session JSONL file.
@@ -355,6 +355,8 @@ pub struct Session {
     pub run_config: Option<SessionRunConfig>,
     /// Sanitized context identity captured when the session was created.
     pub context_identity: Option<ContextIdentity>,
+    /// Additive subagent lineage; old sessions decode every field as `None`.
+    pub lineage: SessionLineage,
     /// Git repository state captured when the session was created.
     pub git: Option<GitState>,
     /// Full record history (`SessionMeta`, task boundaries, messages, tool calls, etc.)
@@ -411,9 +413,17 @@ impl Session {
             system_prompt: None,
             run_config: None,
             context_identity: None,
+            lineage: SessionLineage::root(),
             git: None,
             records: Vec::new(),
         }
+    }
+
+    /// Replace the root lineage written for a delegated child session.
+    #[must_use]
+    pub fn with_lineage(mut self, lineage: SessionLineage) -> Self {
+        self.lineage = lineage;
+        self
     }
 
     /// Returns the full raw conversation and the latest checkpoint's boundary.
@@ -803,6 +813,7 @@ impl Session {
             system_prompt,
             run_config,
             context_identity,
+            lineage,
             git,
             ..
         } = header;
@@ -817,6 +828,7 @@ impl Session {
             system_prompt,
             run_config,
             context_identity,
+            lineage,
             git: Some(git),
             records,
         })

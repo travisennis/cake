@@ -27,7 +27,7 @@ use crate::config::session_jsonl::{
 };
 use crate::types::compaction::CompactionRecordTracker;
 use crate::types::session::{SessionRecord, SessionSequence};
-use crate::types::{Timestamp, Usage};
+use crate::types::{SessionLineage, Timestamp, Usage};
 
 /// Report cached session token usage.
 #[derive(Clone, Debug, Parser)]
@@ -171,6 +171,8 @@ struct SessionUsageRow {
     reported_task_count: u64,
     unreported_task_count: u64,
     usage: Option<UsageTokens>,
+    #[serde(flatten)]
+    lineage: SessionLineage,
 }
 
 /// The `data` payload of a usage diagnostic document.
@@ -262,7 +264,7 @@ struct ScannedSession {
 /// Whether a session file matched the requested scope.
 enum ScanStatus {
     Skipped,
-    Matched(ScannedSession),
+    Matched(Box<ScannedSession>),
 }
 
 /// A session scan failure plus whether the file was known to match the scope.
@@ -376,10 +378,11 @@ fn collect_directory_session(
 ) {
     match scan_session_path(path, scope) {
         Ok(ScanStatus::Matched(scanned)) => {
-            if let Some(message) = scanned.partial_tail {
+            let ScannedSession { row, partial_tail } = *scanned;
+            if let Some(message) = partial_tail {
                 warnings.warn(CHECK_SESSION_PARTIAL_TAIL, message);
             }
-            sessions.push(scanned.row);
+            sessions.push(row);
         },
         Ok(ScanStatus::Skipped) => {},
         Err(failure) => {
@@ -423,11 +426,12 @@ fn collect_named_usage(
         ));
     };
 
+    let ScannedSession { row, partial_tail } = *scanned;
     let mut warnings = DiscoveryWarnings::default();
-    if let Some(message) = scanned.partial_tail {
+    if let Some(message) = partial_tail {
         warnings.warn(CHECK_SESSION_PARTIAL_TAIL, message);
     }
-    let sessions = vec![scanned.row];
+    let sessions = vec![row];
     let totals = aggregate_usage(&sessions);
     Ok(UsageReport {
         scope: scope.clone(),
@@ -504,10 +508,10 @@ fn scan_open_session(
     let session_id = header_id.to_string();
     let body = scan_body(path, &mut framer, &header, &session_id)
         .map_err(|error| ScanError::new(true, error))?;
-    Ok(ScanStatus::Matched(ScannedSession {
+    Ok(ScanStatus::Matched(Box::new(ScannedSession {
         row: session_row(&header, &body.totals),
         partial_tail: body.partial_tail,
-    }))
+    })))
 }
 
 fn scan_body(
@@ -616,6 +620,7 @@ fn session_row(header: &SessionHeader, totals: &BodyTotals) -> SessionUsageRow {
         reported_task_count: totals.reported_task_count,
         unreported_task_count,
         usage: totals.usage,
+        lineage: header.lineage.clone(),
     }
 }
 

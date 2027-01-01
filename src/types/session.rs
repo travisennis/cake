@@ -32,6 +32,68 @@ pub struct GitState {
     pub commit_hash: Option<String>,
 }
 
+/// Additive lineage describing a delegated child session and its parent.
+///
+/// Root sessions created by this build carry `depth: Some(0)`; sessions written
+/// before lineage existed decode every field as `None`. A project definition or
+/// parent session may be removed without invalidating the stored lineage.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionLineage {
+    /// Invoking parent session UUID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    /// Parent task UUID active when the child was dispatched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<String>,
+    /// Parent tool-call ID that requested the child run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_tool_call_id: Option<String>,
+    /// Selected `[subagents.<name>]` definition, absent for unnamed spawns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<String>,
+    /// Nesting depth; the root session is depth 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<u32>,
+}
+
+impl SessionLineage {
+    /// Lineage written for a new root session.
+    #[must_use]
+    pub const fn root() -> Self {
+        Self {
+            parent_session_id: None,
+            parent_task_id: None,
+            parent_tool_call_id: None,
+            subagent: None,
+            depth: Some(0),
+        }
+    }
+
+    /// Lineage written for a delegated child session.
+    #[must_use]
+    pub const fn child(
+        parent_session_id: String,
+        parent_task_id: String,
+        parent_tool_call_id: String,
+        subagent: Option<String>,
+        parent_depth: u32,
+    ) -> Self {
+        Self {
+            parent_session_id: Some(parent_session_id),
+            parent_task_id: Some(parent_task_id),
+            parent_tool_call_id: Some(parent_tool_call_id),
+            subagent,
+            depth: Some(parent_depth.saturating_add(1)),
+        }
+    }
+
+    /// Whether this session belongs to a delegated child run.
+    #[must_use]
+    pub fn is_child(&self) -> bool {
+        self.parent_session_id.is_some() || self.depth.is_some_and(|depth| depth > 0)
+    }
+}
+
 /// Run choices stored with a session and reapplied on resume.
 ///
 /// These are the CLI selections that define how the session runs, not a
@@ -1140,6 +1202,10 @@ pub struct HookEventData {
 /// A single line in an append-only JSONL session file.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "additive lineage fields stay directly on the session_meta variant to preserve the on-disk and stream record shape"
+)]
 pub enum SessionRecord {
     /// First line of every persisted session file.
     SessionMeta {
@@ -1177,6 +1243,18 @@ pub enum SessionRecord {
         /// context identity was recorded. Boxed to keep the record enum small.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context_identity: Option<Box<ContextIdentity>>,
+        /// Additive to format version 4; absent on root sessions written before
+        /// subagent lineage was recorded and on root lineage fields.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_task_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tool_call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        depth: Option<u32>,
         #[serde(default)]
         git: GitState,
     },
@@ -1943,6 +2021,10 @@ pub enum ReplayErrorKind {
 /// text. New variants and fields are additive.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "additive lineage fields stay directly on the session_meta variant to preserve the stream record shape"
+)]
 pub enum StreamRecord {
     SessionMeta {
         format_version: u32,
@@ -1975,6 +2057,17 @@ pub enum StreamRecord {
         /// context identity was recorded. Boxed to keep the record enum small.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context_identity: Option<Box<ContextIdentity>>,
+        /// Additive to format version 4; absent on older or root sessions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_task_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tool_call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        depth: Option<u32>,
         #[serde(default)]
         git: GitState,
     },
@@ -2091,6 +2184,11 @@ impl From<StreamRecord> for SessionRecord {
                 system_prompt,
                 run_config,
                 context_identity,
+                parent_session_id,
+                parent_task_id,
+                parent_tool_call_id,
+                subagent,
+                depth,
                 git,
             } => Self::SessionMeta {
                 format_version,
@@ -2107,6 +2205,11 @@ impl From<StreamRecord> for SessionRecord {
                 system_prompt,
                 run_config,
                 context_identity,
+                parent_session_id,
+                parent_task_id,
+                parent_tool_call_id,
+                subagent,
+                depth,
                 git,
             },
             record => session_record_from_task_stream(record),
@@ -2207,6 +2310,11 @@ impl From<SessionRecord> for StreamRecord {
                 system_prompt,
                 run_config,
                 context_identity,
+                parent_session_id,
+                parent_task_id,
+                parent_tool_call_id,
+                subagent,
+                depth,
                 git,
             } => Self::SessionMeta {
                 format_version,
@@ -2223,6 +2331,11 @@ impl From<SessionRecord> for StreamRecord {
                 system_prompt,
                 run_config,
                 context_identity,
+                parent_session_id,
+                parent_task_id,
+                parent_tool_call_id,
+                subagent,
+                depth,
                 git,
             },
             record => session_record_to_task_stream(record),

@@ -11,13 +11,13 @@ use tracing::info;
 
 use crate::cli::context_identity;
 use crate::cli::run_mode::{RunMode, SessionPersistencePlan};
-use crate::clients::{Agent, AgentBlueprint, AgentIdentity, SubagentSupervisor};
+use crate::clients::{Agent, AgentBlueprint, AgentIdentity, SpawnScope, SubagentSupervisor};
 use crate::config::provider_identity::{self, SessionProviderIdentityCheck};
 use crate::config::proxy::ProxyRoute;
 use crate::config::{DataDir, ModelConfig, ModelDefinition, ResolvedModelConfig, Session};
 use crate::types::compaction::CompactionRecoveryEvidence;
 use crate::types::{
-    ContextIdentity, PromptPrefixDecision, ProviderIdentity, Role, SessionRecord,
+    ContextIdentity, PromptPrefixDecision, ProviderIdentity, Role, SessionLineage, SessionRecord,
     StoredPromptPrefix, prompt_prefix_hash,
 };
 
@@ -329,6 +329,14 @@ impl crate::CodingAssistant {
         let restored = data_dir
             .load_session(session_id)?
             .ok_or_else(|| anyhow::anyhow!("Session {session_id} not found"))?;
+        if restored.lineage.is_child() {
+            return Err(crate::cli::CliUsageError::new(format!(
+                "Session {session_id} is a child subagent session and cannot be resumed. \
+                 Use `cake replay {session_id}` or `cake debug session {session_id}` to inspect it, \
+                 or `cake --fork {session_id}` to start a new root session."
+            ))
+            .into());
+        }
         info!(target: "cake", "Resumed session: {}", restored.id);
         let persistence = (!read_only).then_some(SessionPersistencePlan::Append);
         self.restored_run(restored, inputs, persistence)
@@ -436,6 +444,10 @@ pub struct RunInputs<'a> {
     pub proxy: Option<&'a ProxyRoute>,
     pub include_runtime_context: bool,
     pub task_id: uuid::Uuid,
+    /// Spawn scope for a delegated child session, absent for root runs.
+    pub spawn_scope: Option<&'a SpawnScope>,
+    /// Selected subagent definition name for a child session, absent unnamed.
+    pub subagent: Option<&'a str>,
 }
 
 /// The state that distinguishes a new, restored, or forked run.
@@ -462,6 +474,7 @@ pub struct RunPlan {
     effective_provider_identity: ProviderIdentity,
     session_model_change_override: bool,
     current_dir: PathBuf,
+    lineage: SessionLineage,
     origin: RunOrigin,
 }
 
@@ -507,10 +520,11 @@ impl RunPlan {
         supervisor: Option<SubagentSupervisor>,
     ) -> anyhow::Result<RunSession> {
         let compaction_recovery = self.origin.compaction_recovery();
+        let lineage = self.lineage.clone();
         let agent = blueprint.build_agent(AgentIdentity {
             session_id: self.session_id,
             task_id: self.task_id,
-            depth: 0,
+            depth: lineage.depth.unwrap_or(0),
             supervisor,
         })?;
         let context = SeedContext {
@@ -531,7 +545,7 @@ impl RunPlan {
         let mut agent = agent;
         agent.set_prompt_prefix_runtime(self.include_runtime_context);
         let leading = agent.leading_prompt_messages();
-        let mut session = Session::new(self.session_id, seed.working_dir);
+        let mut session = Session::new(self.session_id, seed.working_dir).with_lineage(lineage);
         session.model = Some(self.resolved.model_config.model.clone());
         session.model_config = Some(self.model_config_name);
         session.provider_identity = seed.provider_identity;
@@ -662,6 +676,15 @@ impl SessionAssembly<'_> {
             RunOrigin::Restored { restored, .. } => restored.id,
             RunOrigin::New { .. } | RunOrigin::Forked { .. } => uuid::Uuid::new_v4(),
         };
+        let lineage = match &origin {
+            RunOrigin::Restored { restored, .. } => restored.lineage.clone(),
+            RunOrigin::New { .. } | RunOrigin::Forked { .. } => self
+                .inputs
+                .spawn_scope
+                .map_or_else(SessionLineage::root, |scope| {
+                    scope.child_lineage(self.inputs.subagent)
+                }),
+        };
         RunPlan {
             resolved: self.resolved,
             model_config_name: self.model_config_name,
@@ -671,6 +694,7 @@ impl SessionAssembly<'_> {
             effective_provider_identity: self.effective_provider_identity,
             session_model_change_override: self.session_model_change_override,
             current_dir: self.inputs.current_dir,
+            lineage,
             origin,
         }
     }

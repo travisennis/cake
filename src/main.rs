@@ -3949,6 +3949,8 @@ impl CodingAssistant {
                 proxy: resources.loaded.proxy.as_ref(),
                 include_runtime_context: !self.no_runtime_context,
                 task_id,
+                spawn_scope: None,
+                subagent: None,
             },
         )?;
         let tool_context = resolve_gated_tool_context(
@@ -3996,6 +3998,7 @@ impl CodingAssistant {
                 enabled: !invocation.run_mode.is_read_only(),
             },
             data_dir: data_dir.clone(),
+            persists_session: plan.persists_session(),
         }));
         let subagent_runtime = SubagentRuntime::new(Arc::clone(&blueprint));
         let supervisor = subagent_runtime.handle(plan.session_id(), 0);
