@@ -48,7 +48,7 @@ pub(in crate::clients) fn mcp_tool_entry(
     let server = server.to_string();
     let tool_name = tool.name.clone();
     let registered_name = tool.registered_name.clone();
-    ToolEntry::new(definition, move |context, _call_id, arguments| {
+    ToolEntry::new(definition, move |context, _scope, arguments| {
         let client = Arc::clone(&client);
         let server = server.clone();
         let tool_name = tool_name.clone();

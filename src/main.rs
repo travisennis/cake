@@ -39,7 +39,11 @@ use crate::clients::compaction::CompactionCancellation;
 use crate::clients::mcp::{McpRuntime, McpRuntimeEntry};
 use crate::clients::resolve_linked_worktree_dirs;
 use crate::clients::tool_search_enabled;
-use crate::clients::{Agent, SandboxPolicy, ToolContext, resolve_sandbox_policy};
+use crate::clients::{
+    Agent, AgentBlueprint, AgentBlueprintParts, PromptEnvironment, ResolvedCompaction,
+    SandboxPolicy, SharedHookConfig, SubagentRuntime, ToolContext, resolve_gated_tool_context,
+    resolve_sandbox_policy,
+};
 use crate::concurrency::MAX_CONCURRENT_AGENT_OPERATIONS;
 use crate::config::ResolvedModelConfig;
 use crate::config::settings::{
@@ -50,7 +54,7 @@ use crate::config::trust::{
     ProjectPromptError, ProjectTrustReport, TrustState,
 };
 use crate::config::{
-    AgentsFile, DataDir, DiagnosticLevel, HookSource, HooksLoader, ModelConfig, ModelDefinition,
+    AgentsFile, DataDir, DiagnosticLevel, HookSource, ModelConfig, ModelDefinition,
     ReasoningEffort, Session, SessionResumeConfig, SettingsLoader, SkillCatalog, discover_skills,
     discover_skills_with_paths, parse_skill_path_list, read_agents_files, user_skills_dir,
     worktree,
@@ -1472,22 +1476,25 @@ impl CodingAssistant {
     /// until compaction is enabled. An enabled policy resolves the separate
     /// summarizer configuration once and validates that backend before the
     /// run starts.
-    fn apply_compaction_policy(
-        agent: Agent,
+    fn resolve_compaction_environment(
         loaded: &LoadedSettings,
         conversation: &ResolvedModelConfig,
         persisted: bool,
         project_manifest: &ProjectManifest,
-    ) -> anyhow::Result<Agent> {
+    ) -> anyhow::Result<ResolvedCompaction> {
         let mut policy = loaded.compaction;
         let summarizer =
             Self::resolve_active_compaction(loaded, conversation, persisted, &mut policy)?;
-        let agent = agent.with_compaction(policy, summarizer)?;
-        if !policy.enabled {
-            return Ok(agent);
-        }
-        let instructions = Self::load_compaction_summary_instructions(loaded, project_manifest)?;
-        Ok(agent.with_compaction_summary_instructions(instructions))
+        let summary_instructions = if policy.enabled {
+            Self::load_compaction_summary_instructions(loaded, project_manifest)?
+        } else {
+            None
+        };
+        Ok(ResolvedCompaction {
+            policy,
+            summarizer,
+            summary_instructions,
+        })
     }
 
     const fn compaction_policy_applies(
@@ -1776,44 +1783,6 @@ impl CodingAssistant {
         }
 
         client.set_session_telemetry(writer, invocation_id);
-    }
-
-    fn attach_hooks_for_run(
-        client: Agent,
-        hook_context: HookContext,
-        hook_output_limit: Option<usize>,
-        project_hook_sources: &[HookFileSource],
-        read_only: bool,
-    ) -> anyhow::Result<(Agent, Option<Arc<HookRunner>>)> {
-        if read_only {
-            return Ok((client, None));
-        }
-        Self::attach_hooks(
-            client,
-            hook_context,
-            hook_output_limit,
-            project_hook_sources,
-        )
-    }
-
-    fn attach_hooks(
-        mut client: Agent,
-        hook_context: HookContext,
-        hook_output_limit: Option<usize>,
-        project_hook_sources: &[HookFileSource],
-    ) -> anyhow::Result<(Agent, Option<Arc<HookRunner>>)> {
-        let global_hooks = crate::config::config_dir().join("cake").join("hooks.json");
-        let hooks =
-            HooksLoader::load_with_project_sources(Some(&global_hooks), project_hook_sources)?;
-
-        if hooks.is_empty() {
-            return Ok((client, None));
-        }
-
-        let runner =
-            Arc::new(HookRunner::new(hooks, hook_context).with_output_limit(hook_output_limit));
-        client = client.with_hook_runner(Arc::clone(&runner));
-        Ok((client, Some(runner)))
     }
 
     /// Build the sole owner of hook-event emission.
@@ -3100,6 +3069,7 @@ struct SessionRuntime {
     agent: Agent,
     session: Session,
     session_writer: Option<crate::config::SessionWriter>,
+    subagent_runtime: Arc<SubagentRuntime>,
     base_hook_runner: Option<Arc<HookRunner>>,
     hook_runner: Option<Arc<HookRunner>>,
     output: CliOutputSink,
@@ -3118,6 +3088,12 @@ struct SessionRuntime {
     context_rebind: Option<ContextRebindTelemetry>,
     prompt_prefix: Option<PromptPrefixTelemetry>,
     session_model_change_override: bool,
+}
+
+impl Drop for SessionRuntime {
+    fn drop(&mut self) {
+        self.subagent_runtime.shutdown();
+    }
 }
 
 /// The terminal state of one serve task.
@@ -3962,38 +3938,69 @@ impl CodingAssistant {
             .system_prompt
             .as_deref()
             .map(|path| resolve_system_prompt_path(path, &prepared.current_dir));
-        let mut run_session = self.build_client_and_session(
+        let plan = self.prepare_run_plan(
             &invocation.run_mode,
             data_dir,
             RunInputs {
                 current_dir: prepared.current_dir.clone(),
-                config_dir: &config_dir,
-                cli_system_prompt: cli_system_prompt.as_deref(),
-                settings_system_prompt: resources.loaded.system_prompt.as_deref().map(Path::new),
-                agents_files: &resources.agents_files,
-                skill_catalog: &resources.skill_catalog,
                 models: &resources.loaded.models,
-                images: &resources.loaded.images,
                 default_model: resources.loaded.default_model.as_deref(),
-                skill_settings: &resources.loaded.skills,
-                tool_context: &resources.tool_context,
-                toolbox_tools: &resources.toolbox_tools,
-                mcp_servers: &resources.mcp_servers,
-                mcp_runtime: resources.mcp_runtime.as_ref(),
-                tools_enabled: resources.tools_enabled.as_deref(),
                 proxy: resources.loaded.proxy.as_ref(),
                 include_runtime_context: !self.no_runtime_context,
-                include_project_prompt: resources.project_config_mode.loads_project_config(),
                 task_id,
             },
         )?;
+        let tool_context = resolve_gated_tool_context(
+            &resources.tool_context,
+            &resources.loaded,
+            &plan.resolved().model_config,
+            self.no_gate,
+        )
+        .await;
+        let compaction = Self::resolve_compaction_environment(
+            &resources.loaded,
+            plan.resolved(),
+            plan.persists_session(),
+            &resources.project_manifest,
+        )?;
+        let blueprint = Arc::new(AgentBlueprint::new(AgentBlueprintParts {
+            resolved: plan.resolved().clone(),
+            model_config_name: plan.model_config_name().to_owned(),
+            prompt: PromptEnvironment {
+                working_dir: prepared.current_dir.clone(),
+                config_dir: config_dir.clone(),
+                cli_system_prompt: cli_system_prompt.clone(),
+                settings_system_prompt: resources
+                    .loaded
+                    .system_prompt
+                    .as_deref()
+                    .map(PathBuf::from),
+                agents_files: resources.agents_files.clone(),
+                skill_catalog: resources.skill_catalog.clone(),
+                skill_settings: resources.loaded.skills.clone(),
+                include_runtime_context: !self.no_runtime_context,
+                include_project_prompt: resources.project_config_mode.loads_project_config(),
+            },
+            tool_context,
+            limits: resources.loaded.limits,
+            image_policy: resources.loaded.images,
+            compaction,
+            toolbox_tools: resources.toolbox_tools.clone(),
+            mcp_servers: resources.mcp_servers.clone(),
+            mcp_runtime: resources.mcp_runtime.clone(),
+            tools_enabled: resources.tools_enabled.clone(),
+            hooks: SharedHookConfig {
+                project_sources: resources.project_hook_files.clone(),
+                output_limit: resources.loaded.limits.tool_limits.hook_output_limit,
+                enabled: !invocation.run_mode.is_read_only(),
+            },
+            data_dir: data_dir.clone(),
+        }));
+        let subagent_runtime = SubagentRuntime::new(Arc::clone(&blueprint));
+        let supervisor = subagent_runtime.handle(plan.session_id(), 0);
+        let mut run_session = plan.assemble(&blueprint, Some(supervisor))?;
         run_session.session.run_config =
             Some(self.session_run_config(&prepared, &resources, &invocation.invocation_dir));
-
-        run_session.agent = run_session
-            .agent
-            .with_policy_gates(&resources.loaded, self.no_gate)
-            .await;
 
         Self::warn_unavailable_tools(
             resources.tools_enabled.as_deref(),
@@ -4002,16 +4009,7 @@ impl CodingAssistant {
 
         run_session.agent = run_session
             .agent
-            .with_limits(&resources.loaded.limits)
-            .with_image_policy(&resources.loaded.images)
             .with_request_capture(invocation.run_mode.persists_session());
-        run_session.agent = Self::apply_compaction_policy(
-            run_session.agent,
-            &resources.loaded,
-            &run_session.resolved,
-            run_session.persistence.is_some(),
-            &resources.project_manifest,
-        )?;
         run_session
             .agent
             .apply_compaction_recovery(run_session.compaction_recovery);
@@ -4081,14 +4079,8 @@ impl CodingAssistant {
             cwd: prepared.current_dir.clone(),
             model: client.model_name().to_string(),
         };
-        let hook_output_limit = resources.loaded.limits.tool_limits.hook_output_limit;
-        let (mut client, hook_runner) = Self::attach_hooks_for_run(
-            client,
-            hook_context,
-            hook_output_limit,
-            &resources.project_hook_files,
-            invocation.run_mode.is_read_only(),
-        )?;
+        let hook_runner = blueprint.hook_runner(hook_context)?;
+        client = Self::attach_hook_runner(client, hook_runner.as_ref());
         let output = CliOutputSink::new(output_format, self.fail_on_error);
         client = output.attach_callbacks(client);
 
@@ -4100,6 +4092,7 @@ impl CodingAssistant {
             agent: client,
             session,
             session_writer,
+            subagent_runtime,
             hook_runner: hook_runner.clone(),
             base_hook_runner: hook_runner,
             output,
@@ -4123,6 +4116,13 @@ impl CodingAssistant {
             prompt_prefix,
             session_model_change_override,
         })
+    }
+
+    fn attach_hook_runner(mut client: Agent, hook_runner: Option<&Arc<HookRunner>>) -> Agent {
+        if let Some(runner) = hook_runner {
+            client = client.with_hook_runner(Arc::clone(runner));
+        }
+        client
     }
 
     fn clear_request_capture(data_dir: &DataDir, run_mode: &RunMode, session_id: uuid::Uuid) {

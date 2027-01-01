@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
+use crate::clients::SpawnScope;
 use crate::clients::tool_output::{READ_TOOL_OUTPUT_NAME, ToolOutputStore, is_projectable_tool};
 use crate::config::mcp::McpExposure;
 use crate::config::settings::ToolLimits;
@@ -156,6 +157,29 @@ impl ToolContext {
         let canonical = validate_path_in_cwd(self, path)?;
         let file = file_access::open_regular_file(&canonical)?;
         Ok((canonical, file.file))
+    }
+
+    /// Derive a child tool context from this parent.
+    ///
+    /// The child inherits the resolved working directory, path grants, sandbox
+    /// policy, gate pipeline, and limits while receiving fresh per-run Read
+    /// tracking, Bash sessions, and tool-output state.
+    pub(crate) fn for_child(&self) -> Self {
+        Self {
+            cwd: self.cwd.clone(),
+            sandbox_policy: self.sandbox_policy,
+            path_grants: self.path_grants.clone(),
+            sandbox_config: self.sandbox_config.clone(),
+            gates: self.gates.clone(),
+            limits: self.limits,
+            read_tracker: Arc::new(read_tracker::ReadTracker::default()),
+            bash_sessions: bash_session_core::SessionRegistry::new(
+                self.limits.bash_session_max,
+                self.limits.bash_session_output_cap(),
+                std::time::Duration::from_secs(self.limits.bash_session_exited_ttl_seconds),
+            ),
+            tool_outputs: Arc::new(ToolOutputStore::default()),
+        }
     }
 
     /// The cached Bash sandbox configuration derived from `path_grants`.
@@ -688,7 +712,7 @@ impl<T: Into<String>> From<T> for ToolError {
 }
 
 type ToolFuture = Pin<Box<dyn Future<Output = Result<ToolResult, ToolError>> + Send>>;
-type ToolExecutor = Arc<dyn Fn(Arc<ToolContext>, String, String) -> ToolFuture + Send + Sync>;
+type ToolExecutor = Arc<dyn Fn(Arc<ToolContext>, SpawnScope, String) -> ToolFuture + Send + Sync>;
 
 /// Extracts the canonical path a tool's call targets for scheduling from its
 /// arguments.
@@ -777,7 +801,7 @@ pub(super) struct ToolEntry {
 impl ToolEntry {
     fn new(
         definition: Tool,
-        execute: impl Fn(Arc<ToolContext>, String, String) -> ToolFuture + Send + Sync + 'static,
+        execute: impl Fn(Arc<ToolContext>, SpawnScope, String) -> ToolFuture + Send + Sync + 'static,
     ) -> Self {
         Self {
             definition,
@@ -974,8 +998,8 @@ impl ToolRegistry {
     pub(super) async fn execute(
         &self,
         context: Arc<ToolContext>,
+        scope: SpawnScope,
         name: &str,
-        call_id: &str,
         arguments: &str,
     ) -> Result<ToolResult, ToolError> {
         let Some(entry) = self.find(name) else {
@@ -987,7 +1011,7 @@ impl ToolRegistry {
         } else {
             strip_intent(arguments)
         };
-        (entry.execute)(context, call_id.to_string(), arguments).await
+        (entry.execute)(context, scope, arguments).await
     }
 
     /// Return whether a tool with `name` is registered.
@@ -1417,19 +1441,30 @@ fn resolve_nonexistent_path(
     Ok(final_path)
 }
 
-fn execute_bash_tool(context: Arc<ToolContext>, call_id: String, arguments: String) -> ToolFuture {
-    Box::pin(async move { bash::execute_bash_for_call(&context, &arguments, Some(call_id)).await })
+fn execute_bash_tool(
+    context: Arc<ToolContext>,
+    scope: SpawnScope,
+    arguments: String,
+) -> ToolFuture {
+    Box::pin(async move {
+        bash::execute_bash_for_call(&context, &arguments, Some(scope.tool_call_id().to_owned()))
+            .await
+    })
 }
 
 fn execute_bash_session_tool(
     context: Arc<ToolContext>,
-    _call_id: String,
+    _scope: SpawnScope,
     arguments: String,
 ) -> ToolFuture {
     Box::pin(async move { bash_session::execute(&context, &arguments).await })
 }
 
-fn execute_edit_tool(context: Arc<ToolContext>, _call_id: String, arguments: String) -> ToolFuture {
+fn execute_edit_tool(
+    context: Arc<ToolContext>,
+    _scope: SpawnScope,
+    arguments: String,
+) -> ToolFuture {
     Box::pin(async move {
         tokio::task::spawn_blocking(move || edit::execute_edit(&context, &arguments))
             .await
@@ -1438,7 +1473,11 @@ fn execute_edit_tool(context: Arc<ToolContext>, _call_id: String, arguments: Str
     })
 }
 
-fn execute_read_tool(context: Arc<ToolContext>, _call_id: String, arguments: String) -> ToolFuture {
+fn execute_read_tool(
+    context: Arc<ToolContext>,
+    _scope: SpawnScope,
+    arguments: String,
+) -> ToolFuture {
     Box::pin(async move {
         tokio::task::spawn_blocking(move || read::execute_read(&context, &arguments))
             .await
@@ -1449,7 +1488,7 @@ fn execute_read_tool(context: Arc<ToolContext>, _call_id: String, arguments: Str
 
 fn execute_read_tool_output(
     context: Arc<ToolContext>,
-    _call_id: String,
+    _scope: SpawnScope,
     arguments: String,
 ) -> ToolFuture {
     Box::pin(async move {
@@ -1463,7 +1502,7 @@ fn execute_read_tool_output(
 
 fn execute_read_image_tool(
     context: Arc<ToolContext>,
-    _call_id: String,
+    _scope: SpawnScope,
     arguments: String,
 ) -> ToolFuture {
     Box::pin(async move {
@@ -1476,7 +1515,7 @@ fn execute_read_image_tool(
 
 fn execute_write_tool(
     context: Arc<ToolContext>,
-    _call_id: String,
+    _scope: SpawnScope,
     arguments: String,
 ) -> ToolFuture {
     Box::pin(async move {

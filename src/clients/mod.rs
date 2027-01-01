@@ -32,6 +32,7 @@ mod responses_types;
 pub mod retry;
 pub mod session_title;
 mod sse;
+mod subagent;
 pub mod termination;
 mod tls;
 pub mod tool_output;
@@ -41,6 +42,10 @@ pub use agent::Agent;
 #[doc(inline)]
 pub use backend::ToolChoice;
 pub use prompt_images::{PromptImageSource, PromptImageValidator};
+pub use subagent::{
+    AgentBlueprint, AgentBlueprintParts, AgentIdentity, PromptEnvironment, ResolvedCompaction,
+    SharedHookConfig, SpawnScope, SubagentRuntime, SubagentSupervisor, resolve_gated_tool_context,
+};
 pub use tls::set_interactive_trust;
 pub use tls::validate_environment as validate_tls_environment;
 pub use tools::ToolContext;

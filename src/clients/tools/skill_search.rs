@@ -75,7 +75,7 @@ pub fn skill_search_entry(entries: Vec<SkillSearchEntry>) -> ToolEntry {
             "required": ["query"]
         }),
     };
-    ToolEntry::new(definition, move |_context, _call_id, arguments| {
+    ToolEntry::new(definition, move |_context, _scope, arguments| {
         let entries = entries.clone();
         Box::pin(async move { execute(&entries, &arguments) })
     })

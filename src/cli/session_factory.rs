@@ -1,8 +1,7 @@
 //! Session construction from CLI arguments.
 //!
-//! Provides the free function [`skill_locations`] and
-//! `impl CodingAssistant` methods that build agent/session pairs
-//! for new, restored, and forked runs.
+//! Provides `impl CodingAssistant` methods that resolve a [`RunPlan`] and
+//! assemble agent/session pairs for new, restored, and forked runs.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -12,18 +11,10 @@ use tracing::info;
 
 use crate::cli::context_identity;
 use crate::cli::run_mode::{RunMode, SessionPersistencePlan};
-use crate::clients::mcp::{McpRuntime, McpServer};
-use crate::clients::{Agent, ToolContext};
+use crate::clients::{Agent, AgentBlueprint, AgentIdentity, SubagentSupervisor};
 use crate::config::provider_identity::{self, SessionProviderIdentityCheck};
 use crate::config::proxy::ProxyRoute;
-use crate::config::settings::{ResolvedImagePolicy, SkillSettings};
-use crate::config::skills::Skill;
-use crate::config::toolbox::ToolboxTool;
-use crate::config::{
-    AgentsFile, DataDir, ModelConfig, ModelDefinition, ResolvedModelConfig, Session, SkillCatalog,
-    SkillCatalogBudget,
-};
-use crate::prompts::build_initial_prompt_messages_with_mcp;
+use crate::config::{DataDir, ModelConfig, ModelDefinition, ResolvedModelConfig, Session};
 use crate::types::compaction::CompactionRecoveryEvidence;
 use crate::types::{
     ContextIdentity, PromptPrefixDecision, ProviderIdentity, Role, SessionRecord,
@@ -208,19 +199,6 @@ fn build_reused_prefix(
     prefix
 }
 
-/// Build a map of skill file paths to skills for activation deduplication.
-pub fn skill_locations(skill_catalog: &SkillCatalog) -> HashMap<PathBuf, Skill> {
-    crate::concurrency::map_ordered(&skill_catalog.skills, |s| {
-        let location = s
-            .location
-            .canonicalize()
-            .unwrap_or_else(|_| s.location.clone());
-        (location, s.clone())
-    })
-    .into_iter()
-    .collect()
-}
-
 /// Warn once when a restored or forked history carries images the resolved
 /// model cannot accept.
 ///
@@ -258,13 +236,13 @@ fn omitted_history_images_warning(
 }
 
 impl crate::CodingAssistant {
-    /// Build the agent/session pair for the selected run mode.
-    pub(crate) fn build_client_and_session(
+    /// Resolve the session plan for the selected run mode.
+    pub(crate) fn prepare_run_plan(
         &self,
         run_mode: &RunMode,
         data_dir: &DataDir,
         inputs: RunInputs<'_>,
-    ) -> anyhow::Result<RunSession> {
+    ) -> anyhow::Result<RunPlan> {
         match run_mode {
             RunMode::Resume {
                 session_id,
@@ -275,7 +253,6 @@ impl crate::CodingAssistant {
             },
             RunMode::NewSession | RunMode::Ephemeral => self.new_run(
                 inputs,
-                data_dir,
                 run_mode
                     .persists_session()
                     .then_some(SessionPersistencePlan::Create {
@@ -286,12 +263,10 @@ impl crate::CodingAssistant {
         }
     }
 
-    /// Apply model overrides and build the pre-prompt state shared by every
-    /// run mode.
+    /// Apply model overrides and build the shared pre-assembly state.
     fn prepare_assembly<'a>(
         &self,
         inputs: RunInputs<'a>,
-        data_dir: &'a DataDir,
         config: ModelConfig,
         model_config_name: String,
         provider_identity: ProviderIdentity,
@@ -299,30 +274,23 @@ impl crate::CodingAssistant {
     ) -> anyhow::Result<SessionAssembly<'a>> {
         let resolved = ResolvedModelConfig::resolve(self.apply_cli_overrides_to_config(config))?
             .with_proxy(inputs.proxy.cloned());
-        let initial_messages = inputs.initial_messages(
-            resolved.model_config.supports_images,
-            resolved.model_config.context_window,
-        );
         Ok(SessionAssembly {
             inputs,
-            data_dir,
             resolved,
             model_config_name,
             effective_provider_identity: provider_identity,
             session_model_change_override,
-            initial_messages,
         })
     }
 
     /// Resolve a restored session's model, verify its pinned provider
-    /// identity, and rebuild the pair.
-    fn restored_run<'a>(
+    /// identity, and build its run plan.
+    fn restored_run(
         &self,
         restored: Session,
-        data_dir: &'a DataDir,
-        inputs: RunInputs<'a>,
+        inputs: RunInputs<'_>,
         persistence: Option<SessionPersistencePlan>,
-    ) -> anyhow::Result<RunSession> {
+    ) -> anyhow::Result<RunPlan> {
         let (config, model_config_name) = self.resolve_model_selection(
             inputs.models,
             inputs.default_model,
@@ -336,18 +304,18 @@ impl crate::CodingAssistant {
             self.allow_session_model_change,
             restored.id,
         )?;
-        self.prepare_assembly(
-            inputs,
-            data_dir,
-            config,
-            model_config_name,
-            provider_identity,
-            session_model_change_override,
-        )?
-        .assemble(RunOrigin::Restored {
-            restored: Box::new(restored),
-            persistence,
-        })
+        Ok(self
+            .prepare_assembly(
+                inputs,
+                config,
+                model_config_name,
+                provider_identity,
+                session_model_change_override,
+            )?
+            .plan(RunOrigin::Restored {
+                restored: Box::new(restored),
+                persistence,
+            }))
     }
 
     /// `--resume <UUID>`: restore the named session.
@@ -357,13 +325,13 @@ impl crate::CodingAssistant {
         read_only: bool,
         data_dir: &DataDir,
         inputs: RunInputs<'_>,
-    ) -> anyhow::Result<RunSession> {
+    ) -> anyhow::Result<RunPlan> {
         let restored = data_dir
             .load_session(session_id)?
             .ok_or_else(|| anyhow::anyhow!("Session {session_id} not found"))?;
         info!(target: "cake", "Resumed session: {}", restored.id);
         let persistence = (!read_only).then_some(SessionPersistencePlan::Append);
-        self.restored_run(restored, data_dir, inputs, persistence)
+        self.restored_run(restored, inputs, persistence)
     }
 
     /// `--fork`: start a fresh session seeded from a prior one.
@@ -372,7 +340,7 @@ impl crate::CodingAssistant {
         run_mode: &RunMode,
         data_dir: &DataDir,
         inputs: RunInputs<'_>,
-    ) -> anyhow::Result<RunSession> {
+    ) -> anyhow::Result<RunPlan> {
         info!(target: "cake", "Forking session");
         let restored = fork_source(run_mode, data_dir, &inputs.current_dir)?;
         info!(target: "cake", "Forking from session: {}", restored.id);
@@ -389,38 +357,31 @@ impl crate::CodingAssistant {
             self.allow_session_model_change,
             restored.id,
         )?;
-        self.prepare_assembly(
-            inputs,
-            data_dir,
-            config,
-            model_config_name,
-            provider_identity,
-            session_model_change_override,
-        )?
-        .assemble(RunOrigin::Forked {
-            restored: &restored,
-        })
+        Ok(self
+            .prepare_assembly(
+                inputs,
+                config,
+                model_config_name,
+                provider_identity,
+                session_model_change_override,
+            )?
+            .plan(RunOrigin::Forked {
+                restored: Box::new(restored),
+            }))
     }
 
     /// New and ephemeral runs: start fresh from the CLI-selected model.
-    fn new_run<'a>(
+    fn new_run(
         &self,
-        inputs: RunInputs<'a>,
-        data_dir: &'a DataDir,
+        inputs: RunInputs<'_>,
         persistence: Option<SessionPersistencePlan>,
-    ) -> anyhow::Result<RunSession> {
+    ) -> anyhow::Result<RunPlan> {
         let (config, model_config_name) =
             self.resolve_configured_model(inputs.models, inputs.default_model)?;
         let provider_identity = provider_identity::build(&config, &model_config_name)?;
-        self.prepare_assembly(
-            inputs,
-            data_dir,
-            config,
-            model_config_name,
-            provider_identity,
-            false,
-        )?
-        .assemble(RunOrigin::New { persistence })
+        Ok(self
+            .prepare_assembly(inputs, config, model_config_name, provider_identity, false)?
+            .plan(RunOrigin::New { persistence }))
     }
 }
 
@@ -470,64 +431,15 @@ fn verify_session_provider_identity(
 /// Construction inputs every run-mode step shares.
 pub struct RunInputs<'a> {
     pub current_dir: PathBuf,
-    pub config_dir: &'a Path,
-    pub cli_system_prompt: Option<&'a Path>,
-    pub settings_system_prompt: Option<&'a Path>,
-    pub agents_files: &'a [AgentsFile],
-    pub skill_catalog: &'a SkillCatalog,
     pub models: &'a HashMap<String, ModelDefinition>,
-    pub images: &'a ResolvedImagePolicy,
     pub default_model: Option<&'a str>,
-    pub skill_settings: &'a SkillSettings,
-    pub tool_context: &'a Arc<ToolContext>,
-    pub toolbox_tools: &'a [ToolboxTool],
-    pub mcp_servers: &'a [McpServer],
-    pub mcp_runtime: Option<&'a Arc<McpRuntime>>,
-    pub tools_enabled: Option<&'a [String]>,
     pub proxy: Option<&'a ProxyRoute>,
     pub include_runtime_context: bool,
-    pub include_project_prompt: bool,
     pub task_id: uuid::Uuid,
 }
 
-impl RunInputs<'_> {
-    /// Build the initial prompt messages for a resolved model.
-    ///
-    /// The tool list is built after the model is resolved so it can reflect
-    /// model capabilities: a model that does not accept image input never
-    /// advertises `ReadImage`.
-    fn initial_messages(
-        &self,
-        supports_images: bool,
-        context_window: Option<u32>,
-    ) -> Vec<(Role, String)> {
-        let skill_budget = SkillCatalogBudget::resolve(
-            context_window,
-            self.skill_settings.catalog_budget(),
-            self.skill_settings.description_budget(),
-        );
-        build_initial_prompt_messages_with_mcp(
-            &self.current_dir,
-            self.config_dir,
-            self.cli_system_prompt,
-            self.settings_system_prompt,
-            self.agents_files,
-            self.skill_catalog,
-            skill_budget,
-            self.tool_context.sandbox_policy(),
-            self.toolbox_tools,
-            self.mcp_servers,
-            self.mcp_runtime.map(Arc::as_ref),
-            self.tools_enabled,
-            supports_images,
-            self.include_runtime_context,
-            self.include_project_prompt,
-        )
-    }
-}
-
 /// The state that distinguishes a new, restored, or forked run.
-enum RunOrigin<'a> {
+enum RunOrigin {
     New {
         persistence: Option<SessionPersistencePlan>,
     },
@@ -536,155 +448,103 @@ enum RunOrigin<'a> {
         persistence: Option<SessionPersistencePlan>,
     },
     Forked {
-        restored: &'a Session,
+        restored: Box<Session>,
     },
 }
 
-/// Session fields selected by the run origin before the shared assembly step.
-struct SessionSeed {
-    id: uuid::Uuid,
-    working_dir: PathBuf,
-    provider_identity: Option<ProviderIdentity>,
-    context_identity: Option<ContextIdentity>,
-    stored_prompt_prefixes: Vec<StoredPromptPrefix>,
-    prompt_prefix_decision: PromptPrefixDecision,
-    persistence: Option<SessionPersistencePlan>,
-    session_model_change_override: bool,
-}
-
-/// One owner for the shared Agent and Session builder chain.
-struct SessionAssembly<'a> {
-    inputs: RunInputs<'a>,
-    data_dir: &'a DataDir,
+/// Resolved session identity and origin that precede blueprint assembly.
+pub struct RunPlan {
     resolved: ResolvedModelConfig,
     model_config_name: String,
+    session_id: uuid::Uuid,
+    task_id: uuid::Uuid,
+    include_runtime_context: bool,
     effective_provider_identity: ProviderIdentity,
     session_model_change_override: bool,
-    initial_messages: Vec<(Role, String)>,
+    current_dir: PathBuf,
+    origin: RunOrigin,
 }
 
-impl SessionAssembly<'_> {
-    fn base_agent(&self, restored_session_id: Option<uuid::Uuid>) -> Agent {
-        let agent = Agent::new(self.resolved.clone(), &self.initial_messages)
-            .with_task_id(self.inputs.task_id)
-            .with_model_config_name(self.model_config_name.clone())
-            .with_tool_context(Arc::clone(self.inputs.tool_context));
-        let agent = match restored_session_id {
-            Some(id) => agent.with_session_id(id),
-            None => agent,
-        };
-        agent
-            .with_toolbox_tools(self.inputs.toolbox_tools.to_vec())
-            .with_mcp_servers(self.inputs.mcp_servers.to_vec())
-            .with_mcp_runtime(self.inputs.mcp_runtime.cloned())
-            .with_enabled_tools(self.inputs.tools_enabled)
-            .with_skill_locations(skill_locations(self.inputs.skill_catalog))
-            .with_image_policy(self.inputs.images)
+impl RunPlan {
+    /// The resolved conversation model configuration.
+    #[must_use]
+    pub(crate) const fn resolved(&self) -> &ResolvedModelConfig {
+        &self.resolved
     }
 
-    fn fork_provider_identity(&self, restored: &Session) -> Option<ProviderIdentity> {
-        restored
-            .provider_identity
-            .as_ref()
-            .map(|_| self.effective_provider_identity.clone())
+    /// The resolved `[[models]]` entry name.
+    #[must_use]
+    pub(crate) fn model_config_name(&self) -> &str {
+        &self.model_config_name
     }
 
-    fn assemble(self, origin: RunOrigin<'_>) -> anyhow::Result<RunSession> {
-        let compaction_recovery = origin.compaction_recovery();
-        let restored_session_id = match &origin {
-            RunOrigin::Restored { restored, .. } => Some(restored.id),
-            RunOrigin::New { .. } | RunOrigin::Forked { .. } => None,
-        };
-        let mut agent = self.base_agent(restored_session_id);
-        let seed = match origin {
-            RunOrigin::New { persistence } => {
-                let id = agent.session_id();
-                agent = agent.with_session_transcript_path(self.data_dir.session_path(id));
-                info!(target: "cake", "New session: {id}");
-                SessionSeed {
-                    id,
-                    working_dir: self.inputs.current_dir.clone(),
-                    provider_identity: Some(self.effective_provider_identity.clone()),
-                    context_identity: None,
-                    stored_prompt_prefixes: Vec::new(),
-                    prompt_prefix_decision: PromptPrefixDecision::Initial,
-                    persistence,
-                    session_model_change_override: false,
-                }
+    /// The session UUID this run owns.
+    #[must_use]
+    pub(crate) const fn session_id(&self) -> uuid::Uuid {
+        self.session_id
+    }
+
+    /// Whether this run persists session records.
+    #[must_use]
+    pub(crate) const fn persists_session(&self) -> bool {
+        match &self.origin {
+            RunOrigin::New { persistence } | RunOrigin::Restored { persistence, .. } => {
+                persistence.is_some()
             },
+            RunOrigin::Forked { .. } => true,
+        }
+    }
+
+    /// Build the agent and session from the immutable session blueprint.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the blueprint cannot build an agent for this
+    /// plan's resolved model, or when a restored context seed is invalid.
+    pub(crate) fn assemble(
+        self,
+        blueprint: &AgentBlueprint,
+        supervisor: Option<SubagentSupervisor>,
+    ) -> anyhow::Result<RunSession> {
+        let compaction_recovery = self.origin.compaction_recovery();
+        let agent = blueprint.build_agent(AgentIdentity {
+            session_id: self.session_id,
+            task_id: self.task_id,
+            depth: 0,
+            supervisor,
+        })?;
+        let context = SeedContext {
+            resolved: &self.resolved,
+            model_config_name: &self.model_config_name,
+            effective_provider_identity: &self.effective_provider_identity,
+            current_dir: &self.current_dir,
+            session_id: self.session_id,
+        };
+        let (agent, seed) = match self.origin {
+            RunOrigin::New { persistence } => (agent, new_seed(&context, persistence)),
             RunOrigin::Restored {
                 restored,
                 persistence,
-            } => {
-                let restored = *restored;
-                let stored_prompt_prefixes = restored.stored_prompt_prefixes();
-                let id = restored.id;
-                agent = agent
-                    .with_session_transcript_path(self.data_dir.session_path(id))
-                    .with_active_mcp_tools(restored.activated_mcp_tools())
-                    .with_context_seed(restored.context_seed())
-                    .map_err(|error| anyhow::anyhow!("Cannot restore session {id}: {error:#}"))?
-                    .with_last_usage(restored.last_turn_usage())
-                    .with_activated_skills(restored.activated_skills());
-                warn_omitted_history_images(&agent, &self.resolved, &self.model_config_name);
-                SessionSeed {
-                    id,
-                    working_dir: restored.working_dir,
-                    provider_identity: restored.provider_identity,
-                    context_identity: restored.context_identity,
-                    stored_prompt_prefixes,
-                    prompt_prefix_decision: PromptPrefixDecision::Rebuilt,
-                    persistence,
-                    session_model_change_override: self.session_model_change_override,
-                }
-            },
-            RunOrigin::Forked { restored } => {
-                let stored_prompt_prefixes = restored.stored_prompt_prefixes();
-                let id = agent.session_id();
-                agent = agent
-                    .with_session_transcript_path(self.data_dir.session_path(id))
-                    .with_active_mcp_tools(restored.activated_mcp_tools())
-                    .with_context_seed(restored.context_seed().for_session(id.to_string()))
-                    .map_err(|error| {
-                        anyhow::anyhow!("Cannot fork session {}: {error:#}", restored.id)
-                    })?
-                    .with_last_usage(restored.last_turn_usage())
-                    .with_activated_skills(restored.activated_skills());
-                warn_omitted_history_images(&agent, &self.resolved, &self.model_config_name);
-                info!(target: "cake", "New forked session: {id}");
-                SessionSeed {
-                    id,
-                    working_dir: self.inputs.current_dir.clone(),
-                    provider_identity: self.fork_provider_identity(restored),
-                    context_identity: None,
-                    stored_prompt_prefixes,
-                    prompt_prefix_decision: PromptPrefixDecision::Rebuilt,
-                    persistence: Some(SessionPersistencePlan::Create {
-                        seed_records: fork_seed_records(restored, id),
-                        blob_source: Some(restored.id),
-                    }),
-                    session_model_change_override: self.session_model_change_override,
-                }
-            },
+            } => restored_seed(agent, *restored, persistence, &context)?,
+            RunOrigin::Forked { restored } => forked_seed(agent, &restored, &context)?,
         };
-        agent.set_prompt_prefix_runtime(self.inputs.include_runtime_context);
-        let mut session = Session::new(seed.id, seed.working_dir);
+        let mut agent = agent;
+        agent.set_prompt_prefix_runtime(self.include_runtime_context);
+        let leading = agent.leading_prompt_messages();
+        let mut session = Session::new(self.session_id, seed.working_dir);
         session.model = Some(self.resolved.model_config.model.clone());
         session.model_config = Some(self.model_config_name);
         session.provider_identity = seed.provider_identity;
         session.context_identity = seed.context_identity;
-        session.system_prompt = self
-            .initial_messages
-            .first()
-            .map(|(_, content)| content.clone());
+        session.system_prompt = leading.first().map(|(_, content)| content.clone());
         Ok(RunSession {
             agent,
             session,
             persistence: seed.persistence,
             effective_provider_identity: Some(self.effective_provider_identity),
-            session_model_change_override: seed.session_model_change_override,
+            session_model_change_override: self.session_model_change_override,
             stored_prompt_prefixes: seed.stored_prompt_prefixes,
-            include_runtime_context: self.inputs.include_runtime_context,
+            include_runtime_context: self.include_runtime_context,
             prompt_prefix_decision: seed.prompt_prefix_decision,
             resolved: Box::new(self.resolved),
             compaction_recovery,
@@ -692,7 +552,131 @@ impl SessionAssembly<'_> {
     }
 }
 
-impl RunOrigin<'_> {
+/// Session fields selected by the run origin before the shared assembly step.
+struct SessionSeed {
+    working_dir: PathBuf,
+    provider_identity: Option<ProviderIdentity>,
+    context_identity: Option<ContextIdentity>,
+    stored_prompt_prefixes: Vec<StoredPromptPrefix>,
+    prompt_prefix_decision: PromptPrefixDecision,
+    persistence: Option<SessionPersistencePlan>,
+}
+
+/// Plan values seed builders need without long argument lists.
+struct SeedContext<'a> {
+    resolved: &'a ResolvedModelConfig,
+    model_config_name: &'a str,
+    effective_provider_identity: &'a ProviderIdentity,
+    current_dir: &'a Path,
+    session_id: uuid::Uuid,
+}
+
+fn new_seed(context: &SeedContext<'_>, persistence: Option<SessionPersistencePlan>) -> SessionSeed {
+    info!(target: "cake", "New session: {}", context.session_id);
+    SessionSeed {
+        working_dir: context.current_dir.to_path_buf(),
+        provider_identity: Some(context.effective_provider_identity.clone()),
+        context_identity: None,
+        stored_prompt_prefixes: Vec::new(),
+        prompt_prefix_decision: PromptPrefixDecision::Initial,
+        persistence,
+    }
+}
+
+fn restored_seed(
+    agent: Agent,
+    restored: Session,
+    persistence: Option<SessionPersistencePlan>,
+    context: &SeedContext<'_>,
+) -> anyhow::Result<(Agent, SessionSeed)> {
+    let stored_prompt_prefixes = restored.stored_prompt_prefixes();
+    let id = restored.id;
+    let agent = agent
+        .with_active_mcp_tools(restored.activated_mcp_tools())
+        .with_context_seed(restored.context_seed())
+        .map_err(|error| anyhow::anyhow!("Cannot restore session {id}: {error:#}"))?
+        .with_last_usage(restored.last_turn_usage())
+        .with_activated_skills(restored.activated_skills());
+    warn_omitted_history_images(&agent, context.resolved, context.model_config_name);
+    Ok((
+        agent,
+        SessionSeed {
+            working_dir: restored.working_dir,
+            provider_identity: restored.provider_identity,
+            context_identity: restored.context_identity,
+            stored_prompt_prefixes,
+            prompt_prefix_decision: PromptPrefixDecision::Rebuilt,
+            persistence,
+        },
+    ))
+}
+
+fn forked_seed(
+    agent: Agent,
+    restored: &Session,
+    context: &SeedContext<'_>,
+) -> anyhow::Result<(Agent, SessionSeed)> {
+    let stored_prompt_prefixes = restored.stored_prompt_prefixes();
+    let id = context.session_id;
+    let agent = agent
+        .with_active_mcp_tools(restored.activated_mcp_tools())
+        .with_context_seed(restored.context_seed().for_session(id.to_string()))
+        .map_err(|error| anyhow::anyhow!("Cannot fork session {}: {error:#}", restored.id))?
+        .with_last_usage(restored.last_turn_usage())
+        .with_activated_skills(restored.activated_skills());
+    warn_omitted_history_images(&agent, context.resolved, context.model_config_name);
+    info!(target: "cake", "New forked session: {id}");
+    let provider_identity = restored
+        .provider_identity
+        .as_ref()
+        .map(|_| context.effective_provider_identity.clone());
+    let persistence = Some(SessionPersistencePlan::Create {
+        seed_records: fork_seed_records(restored, id),
+        blob_source: Some(restored.id),
+    });
+    Ok((
+        agent,
+        SessionSeed {
+            working_dir: context.current_dir.to_path_buf(),
+            provider_identity,
+            context_identity: None,
+            stored_prompt_prefixes,
+            prompt_prefix_decision: PromptPrefixDecision::Rebuilt,
+            persistence,
+        },
+    ))
+}
+
+/// One owner for the shared Agent and Session builder chain.
+struct SessionAssembly<'a> {
+    inputs: RunInputs<'a>,
+    resolved: ResolvedModelConfig,
+    model_config_name: String,
+    effective_provider_identity: ProviderIdentity,
+    session_model_change_override: bool,
+}
+
+impl SessionAssembly<'_> {
+    fn plan(self, origin: RunOrigin) -> RunPlan {
+        let session_id = match &origin {
+            RunOrigin::Restored { restored, .. } => restored.id,
+            RunOrigin::New { .. } | RunOrigin::Forked { .. } => uuid::Uuid::new_v4(),
+        };
+        RunPlan {
+            resolved: self.resolved,
+            model_config_name: self.model_config_name,
+            session_id,
+            task_id: self.inputs.task_id,
+            include_runtime_context: self.inputs.include_runtime_context,
+            effective_provider_identity: self.effective_provider_identity,
+            session_model_change_override: self.session_model_change_override,
+            current_dir: self.inputs.current_dir,
+            origin,
+        }
+    }
+}
+
+impl RunOrigin {
     fn compaction_recovery(&self) -> CompactionRecoveryEvidence {
         match self {
             Self::Restored { restored, .. } => restored.compaction_recovery_evidence(),

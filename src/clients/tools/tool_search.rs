@@ -159,7 +159,7 @@ pub fn tool_search_entry(catalog: Arc<ToolSearchCatalog>) -> ToolEntry {
             "required": ["query"]
         }),
     };
-    ToolEntry::new(definition, move |_context, _call_id, arguments| {
+    ToolEntry::new(definition, move |_context, _scope, arguments| {
         let catalog = Arc::clone(&catalog);
         Box::pin(async move { execute(&catalog, &arguments).await })
     })

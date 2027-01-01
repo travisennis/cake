@@ -18,6 +18,7 @@ use crate::clients::image_budget::{ImagePlanEntry, plan_prompt_images, prune_req
 use crate::clients::provider_edge::TurnRequest;
 use crate::clients::provider_stream::ProviderStreamSink;
 use crate::clients::retry::{RequestOverrides, RetryReason, RetryStatus};
+use crate::clients::subagent::SpawnScope;
 use crate::clients::termination::{
     self, ContextPressure, IntendedLimits, TerminationVerdict, TurnEvidence,
 };
@@ -1012,6 +1013,37 @@ impl Agent {
             .flatten()
     }
 
+    fn dispatch_spawn_scope(&self, call_id: &str) -> SpawnScope {
+        let spawn_scope = SpawnScope::for_dispatch(
+            self.session_id,
+            self.task_id,
+            self.depth,
+            call_id,
+            self.subagent_supervisor.as_ref(),
+        );
+        tracing::debug!(
+            target: "cake::subagent",
+            parent_session_id = %spawn_scope.parent_session_id(),
+            parent_task_id = %spawn_scope.parent_task_id(),
+            depth = spawn_scope.depth(),
+            tool_call_id = spawn_scope.tool_call_id(),
+            supervised = spawn_scope.has_supervisor(),
+            "dispatching tool with spawn scope"
+        );
+        spawn_scope
+    }
+
+    async fn execute_tool_call(
+        &self,
+        scope: SpawnScope,
+        name: &str,
+        arguments: &str,
+    ) -> Result<ToolResult, ToolError> {
+        self.tools
+            .execute(Arc::clone(&self.tool_context), scope, name, arguments)
+            .await
+    }
+
     async fn run_tool_call(
         &self,
         call_id: String,
@@ -1035,10 +1067,8 @@ impl Agent {
             } => {
                 let started_at = crate::types::Timestamp::now();
                 let start = Instant::now();
-                let result = self
-                    .tools
-                    .execute(Arc::clone(&self.tool_context), &name, &call_id, &arguments)
-                    .await;
+                let spawn_scope = self.dispatch_spawn_scope(&call_id);
+                let result = self.execute_tool_call(spawn_scope, &name, &arguments).await;
                 let post_context = post_tool_context_for_result(
                     self.hook_runner.as_ref(),
                     &self.tools,

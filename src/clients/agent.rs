@@ -20,6 +20,7 @@ use crate::clients::compaction::{
     FixedRequest, MeasuredInput, MeasuredSurface, fixed_request_tokens,
 };
 use crate::clients::mcp::{McpClient, McpRuntime, McpServer, McpTool, McpToolState};
+use crate::clients::subagent::SubagentSupervisor;
 use crate::clients::tool_output::{READ_TOOL_OUTPUT_NAME, ToolOutputStore};
 use crate::clients::tools::{
     SKILL_SEARCH_NAME, SandboxPolicy, SkillSearchEntry, TOOL_SEARCH_NAME, ToolContext,
@@ -307,6 +308,11 @@ pub struct Agent {
     tool_outputs: Arc<ToolOutputStore>,
     /// Session ID for tracking
     session_id: uuid::Uuid,
+    /// Nesting depth of this agent; the session owner is depth zero.
+    depth: u32,
+    /// Supervisor handle bound to this agent's own session, when the session
+    /// owns a subagent runtime.
+    subagent_supervisor: Option<SubagentSupervisor>,
     /// Active-session lookup identity projected beside historical summaries.
     summary_lookup: Option<HistoricalSummaryLookup>,
     /// Task ID for the current CLI invocation.
@@ -444,6 +450,8 @@ impl Agent {
             tool_context,
             tool_outputs,
             session_id,
+            depth: 0,
+            subagent_supervisor: None,
             summary_lookup: None,
             task_id: uuid::Uuid::new_v4(),
             prompt_id: None,
@@ -573,37 +581,6 @@ impl Agent {
             .clone()
             .with_tool_outputs(Arc::clone(&self.tool_outputs));
         self.tool_context = Arc::new(context);
-        self
-    }
-
-    /// Initialize policy gates after resolving a new, resumed, or forked model.
-    /// Failed startup removes both execution surfaces; an explicit bypass is
-    /// the only way to expose Bash without a ready enforce gate.
-    pub async fn with_policy_gates(
-        mut self,
-        loaded: &crate::config::settings::LoadedSettings,
-        no_gate: bool,
-    ) -> Self {
-        let pipeline = crate::gates::runtime::start(
-            &loaded.gates,
-            &loaded.judge,
-            &loaded.models,
-            Some(&self.config.model_config),
-            &self.tool_context.cwd,
-            no_gate,
-        )
-        .await;
-        let gates = match pipeline {
-            Ok(pipeline) => Some(Arc::new(pipeline)),
-            Err(error) => {
-                eprintln!(
-                    "Bash and BashSession disabled: {error}. Run cake gates doctor or configure cake-safety-judge."
-                );
-                self.tools.remove_bash_tools();
-                None
-            },
-        };
-        self.tool_context = Arc::new((*self.tool_context).clone().with_gates(gates));
         self
     }
 
@@ -1375,6 +1352,24 @@ impl Agent {
     /// Sets the task ID for the current invocation.
     pub const fn with_task_id(mut self, id: uuid::Uuid) -> Self {
         self.task_id = id;
+        self
+    }
+
+    /// Sets the nesting depth for child-agent execution.
+    pub const fn with_depth(mut self, depth: u32) -> Self {
+        self.depth = depth;
+        self
+    }
+
+    /// Attach the supervisor handle bound to this agent's session.
+    pub fn with_subagent_supervisor(mut self, supervisor: Option<SubagentSupervisor>) -> Self {
+        self.subagent_supervisor = supervisor;
+        self
+    }
+
+    /// Remove Bash and `BashSession` when no command-policy gate is available.
+    pub fn without_bash_tools(mut self) -> Self {
+        self.tools.remove_bash_tools();
         self
     }
 
