@@ -31,8 +31,8 @@ use crate::clients::compaction::{
     self, BEST_EFFORT_SUMMARY_TIMEOUT_DIVISOR, MAX_OVER_BUDGET_CORRECTIONS, MAX_SAFETY_ROUNDS,
     MAX_SUMMARY_OUTPUT_TOKENS, MAX_SUMMARY_PROMPT_BYTES, MAX_SUMMARY_REQUESTS,
     MAX_TRANSIENT_RETRY_GROWTH_MULTIPLIER, MIN_REDUCTION_DIVISOR, ProjectionDiagnosticInput,
-    RETRY_GROWTH_DIVISOR, SUMMARY_ATTEMPTS_PER_BATCH, SUMMARY_RESERVATION_BYTES,
-    SchedulingDecisionDiagnostic, retry_growth_tokens, retry_suppression_threshold,
+    RETRY_GROWTH_DIVISOR, SUMMARY_ATTEMPTS_PER_BATCH, SchedulingDecisionDiagnostic,
+    retry_growth_tokens, retry_suppression_threshold, summary_reservation_bytes,
 };
 use crate::config::DataDir;
 use crate::config::session::Session;
@@ -424,7 +424,7 @@ struct LimitsReport {
 }
 
 impl LimitsReport {
-    const fn defaults() -> Self {
+    fn defaults() -> Self {
         Self {
             max_summary_requests: MAX_SUMMARY_REQUESTS,
             summary_attempts_per_batch: SUMMARY_ATTEMPTS_PER_BATCH,
@@ -433,7 +433,7 @@ impl LimitsReport {
             min_reduction_divisor: MIN_REDUCTION_DIVISOR,
             max_summary_output_tokens: MAX_SUMMARY_OUTPUT_TOKENS,
             max_summary_prompt_bytes: MAX_SUMMARY_PROMPT_BYTES,
-            summary_reservation_bytes: SUMMARY_RESERVATION_BYTES,
+            summary_reservation_bytes: summary_reservation_bytes(DEFAULT_SUMMARY_TOKENS),
             max_checkpoint_record_bytes: MAX_CHECKPOINT_RECORD_BYTES,
             max_compaction_reason_bytes: MAX_COMPACTION_REASON_BYTES,
             max_safety_rounds: MAX_SAFETY_ROUNDS,

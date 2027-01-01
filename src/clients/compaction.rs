@@ -97,8 +97,26 @@ const SUMMARY_CONTEXT_MARGIN_TOKENS: u64 = 1024;
 /// One extra over-budget corrective request per compaction operation.
 pub const MAX_OVER_BUDGET_CORRECTIONS: u32 = 1;
 
-/// Serialized-summary reservation kept inside the checkpoint ceiling.
-pub const SUMMARY_RESERVATION_BYTES: usize = 256 * 1024;
+/// Serialized bytes reserved per estimated summary token.
+///
+/// The content-class estimator allows at most four characters per token before
+/// its one-quarter margin, and one character serializes to at most six bytes in
+/// JSON.
+const SUMMARY_RESERVATION_BYTES_PER_TOKEN: usize = 20;
+
+/// Fixed serialized bytes reserved for checkpoint fields that only the final
+/// record carries and for the recomputed after-estimate digits.
+const SUMMARY_RESERVATION_OVERHEAD_BYTES: usize = 1024;
+
+/// Serialized-byte reservation kept inside the checkpoint ceiling for one
+/// summary at the effective summary token budget.
+#[must_use]
+pub fn summary_reservation_bytes(summary_tokens: u64) -> usize {
+    usize::try_from(summary_tokens)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(SUMMARY_RESERVATION_BYTES_PER_TOKEN)
+        .saturating_add(SUMMARY_RESERVATION_OVERHEAD_BYTES)
+}
 
 /// The minimum reduction: `ceil(source / 10)`.
 pub const MIN_REDUCTION_DIVISOR: u64 = 10;
@@ -1286,6 +1304,7 @@ fn candidate_checkpoint_fits(
     estimated_input: EstimatedInput,
     retained_bytes: usize,
     retained_records: usize,
+    summary_tokens: u64,
 ) -> bool {
     let mut envelope = candidate_checkpoint(input, &[], estimated_input);
     envelope.summary = "x".to_string();
@@ -1296,7 +1315,7 @@ fn candidate_checkpoint_fits(
     bytes
         .len()
         .saturating_add(retained_array)
-        .saturating_add(SUMMARY_RESERVATION_BYTES)
+        .saturating_add(summary_reservation_bytes(summary_tokens))
         <= MAX_CHECKPOINT_RECORD_BYTES
 }
 
@@ -2220,6 +2239,7 @@ fn fast_no_image_candidate(
         estimated,
         costs.retained_bytes,
         costs.retained_records,
+        target.bounds.summary_tokens,
     )
     .then(|| AcceptedCandidate {
         after_tokens,
@@ -2388,6 +2408,7 @@ fn evaluated_step(
                 estimated,
                 costs.retained_bytes,
                 costs.retained_records,
+                target.bounds.summary_tokens,
             );
             if !fits {
                 return CandidateStep::Continue;
