@@ -699,38 +699,6 @@ const fn record_image_count(record: &RetainedRecord) -> usize {
     }
 }
 
-/// Estimate the planned post-checkpoint request: fresh prompts, summary
-/// allowance, retained tail, and fixed request surface.
-fn estimate_planned_after(
-    prefix: &[ConversationItem],
-    retained_items: &[ConversationItem],
-    summary_tokens: u64,
-    fixed_tokens: u64,
-    summary_lookup: Option<&HistoricalSummaryLookup>,
-) -> u64 {
-    let prefix_tokens = estimate_items_tokens(prefix);
-    let retained_tokens = estimate_items_tokens(retained_items);
-    prefix_tokens
-        .saturating_add(estimate_text_tokens(&historical_summary_prefix(
-            summary_lookup,
-        )))
-        .saturating_add(summary_tokens)
-        .saturating_add(retained_tokens)
-        .saturating_add(fixed_tokens)
-}
-
-/// Estimate the non-summary part of the reported post-compaction request from
-/// the planned prompt prefix, retained projection, and fixed request surface.
-fn reported_after_base_tokens(
-    prefix: &[ConversationItem],
-    retained_items: &[ConversationItem],
-    fixed: FixedRequestTokens,
-) -> u64 {
-    estimate_items_tokens_without_margin(prefix)
-        .saturating_add(estimate_items_tokens_without_margin(retained_items))
-        .saturating_add(fixed.reported)
-}
-
 /// Estimate the reported post-checkpoint request from the final visible summary.
 fn estimate_reported_after(
     base_tokens: u64,
@@ -812,12 +780,26 @@ struct PlannedProjection<'a> {
     pinned_omission: Option<String>,
 }
 
+/// An admitted image plan reusable while the projected image sequence holds.
+///
+/// The plan entries align with the image slots in projection order; retiring
+/// content with no images leaves that sequence untouched even as item indices
+/// shift, so the expensive slot preparation runs once per distinct sequence.
+#[derive(Default)]
+struct ImagePlanCache {
+    entries: Vec<ImagePlanEntry>,
+    pinned_omission: Option<String>,
+    every_image_kept: bool,
+    valid: bool,
+}
+
 /// Plan and apply request image admission to one projection.
 fn plan_request_projection<'a>(
     items: &'a [ConversationItem],
     pinned_items: &[bool],
     policy: &ResolvedImagePolicy,
     supports_images: bool,
+    cache: &mut ImagePlanCache,
 ) -> Result<PlannedProjection<'a>, RetainedImageFailure> {
     if !supports_images {
         if !items.iter().any(|item| !item_images(item).is_empty()) {
@@ -842,31 +824,37 @@ fn plan_request_projection<'a>(
             pinned_omission: None,
         });
     }
-    let plan = match plan_admitted_images(&slots, policy) {
-        Ok(plan) => plan,
-        Err(error) => {
-            return Err(
-                pinned_image_no_fit_reason(&error, pinned_count).map_or_else(
-                    || RetainedImageFailure::Hard(error.into()),
-                    RetainedImageFailure::NoFit,
-                ),
-            );
-        },
-    };
-    let pinned_omission = pinned_omission_reason(&slots, &plan, pinned_count);
-    let every_image_kept = plan
-        .entries
-        .iter()
-        .all(|entry| matches!(entry, ImagePlanEntry::Keep));
+    if !cache.valid {
+        let plan = match plan_admitted_images(&slots, policy) {
+            Ok(plan) => plan,
+            Err(error) => {
+                return Err(
+                    pinned_image_no_fit_reason(&error, pinned_count).map_or_else(
+                        || RetainedImageFailure::Hard(error.into()),
+                        RetainedImageFailure::NoFit,
+                    ),
+                );
+            },
+        };
+        cache.pinned_omission = pinned_omission_reason(&slots, &plan, pinned_count);
+        cache.every_image_kept = plan
+            .entries
+            .iter()
+            .all(|entry| matches!(entry, ImagePlanEntry::Keep));
+        cache.entries = plan.entries;
+        cache.valid = true;
+    }
     drop(slots);
-    if every_image_kept {
+    let pinned_omission = cache.pinned_omission.clone();
+    if cache.every_image_kept {
         return Ok(PlannedProjection {
             items: Cow::Borrowed(items),
             pinned_omission,
         });
     }
     let mut planned = items.to_vec();
-    apply_plan_to_history(&mut planned, &owners, plan).map_err(RetainedImageFailure::Hard)?;
+    apply_plan_to_history(&mut planned, &owners, &cache.entries)
+        .map_err(RetainedImageFailure::Hard)?;
     Ok(PlannedProjection {
         items: Cow::Owned(planned),
         pinned_omission,
@@ -1289,13 +1277,56 @@ fn simulate_output(data: &mut crate::types::session::FunctionCallOutputData) {
     }
 }
 
-/// The serialized size of the externalized checkpoint with a one-byte summary
-/// placeholder, plus the full summary reservation.
-fn checkpoint_bytes_with_reservation(checkpoint: &CompactionData) -> anyhow::Result<usize> {
-    let mut measured = simulated_externalized(checkpoint);
-    measured.summary = "x".to_string();
-    let bytes = measured.to_record_bytes()?;
-    Ok(bytes.len().saturating_add(SUMMARY_RESERVATION_BYTES))
+/// Whether the serialized checkpoint for a candidate plus the summary
+/// reservation fits under the record ceiling, using the precomputed record
+/// bytes of the retained tail.
+fn candidate_checkpoint_fits(
+    input: &PreparationInput<'_>,
+    estimated_input: EstimatedInput,
+    retained_bytes: usize,
+    retained_records: usize,
+) -> bool {
+    let mut envelope = candidate_checkpoint(input, &[], estimated_input);
+    envelope.summary = "x".to_string();
+    let Ok(bytes) = envelope.to_record_bytes() else {
+        return false;
+    };
+    let retained_array = retained_bytes.saturating_add(retained_records.saturating_sub(1));
+    bytes
+        .len()
+        .saturating_add(retained_array)
+        .saturating_add(SUMMARY_RESERVATION_BYTES)
+        <= MAX_CHECKPOINT_RECORD_BYTES
+}
+
+/// Serialized externalized size of each checkpoint-retained source record.
+///
+/// Records before `prefix_len` are never checkpoint-retained and keep a zero
+/// cost. Each length is the record's externalized JSON as one element of the
+/// checkpoint's `retained` array.
+fn simulated_record_bytes(source: &[RetainedRecord], prefix_len: usize) -> Vec<usize> {
+    source
+        .iter()
+        .enumerate()
+        .map(|(index, record)| {
+            if index < prefix_len {
+                return 0;
+            }
+            let mut retained = record.clone();
+            match &mut retained.record {
+                RetainedConversationRecord::Message(data) => {
+                    data.images.iter_mut().for_each(simulate_image);
+                },
+                RetainedConversationRecord::FunctionCallOutput(data) => {
+                    data.images.iter_mut().for_each(simulate_image);
+                    simulate_output(data);
+                },
+                RetainedConversationRecord::Reasoning(_)
+                | RetainedConversationRecord::FunctionCall(_) => {},
+            }
+            serde_json::to_vec(&retained).map_or(usize::MAX, |bytes| bytes.len())
+        })
+        .collect()
 }
 
 /// Build the checkpoint envelope used for size measurement.
@@ -1339,7 +1370,7 @@ fn candidate_checkpoint(
 /// Returns an error for an invalid policy or a source projection whose images
 /// cannot be planned safely.
 pub fn measure(input: &PreparationInput<'_>) -> anyhow::Result<PreparationMeasure> {
-    Ok(measure_with_policy(input)?.0)
+    Ok(measure_with_policy(input)?.measure)
 }
 
 /// Input for measuring an already projected request without rebuilding
@@ -1411,9 +1442,15 @@ fn measure_projected_items<F>(input: MeasureProjection<'_, F>) -> anyhow::Result
 where
     F: Fn(usize) -> u64,
 {
-    let planned =
-        plan_request_projection(input.items, &[], input.image_policy, input.supports_images)
-            .map_err(projection_failure)?;
+    let mut image_plan = ImagePlanCache::default();
+    let planned = plan_request_projection(
+        input.items,
+        &[],
+        input.image_policy,
+        input.supports_images,
+        &mut image_plan,
+    )
+    .map_err(projection_failure)?;
     let (before_tokens, basis) = estimate_before(
         input.measured,
         input.surface,
@@ -1438,9 +1475,16 @@ where
     })
 }
 
-fn measure_with_policy(
-    input: &PreparationInput<'_>,
-) -> anyhow::Result<(PreparationMeasure, ResolvedCompactionPolicy)> {
+/// The measured projection's provider items and fixed request surface, reused
+/// by preparation so item conversion and tool-schema serialization run once.
+struct MeasuredProjection {
+    measure: PreparationMeasure,
+    resolved: ResolvedCompactionPolicy,
+    items: Vec<ConversationItem>,
+    fixed_tokens: FixedRequestTokens,
+}
+
+fn measure_with_policy(input: &PreparationInput<'_>) -> anyhow::Result<MeasuredProjection> {
     let resolved = input.policy.validate(input.context_window)?;
     anyhow::ensure!(
         input.prompt_prefix_len <= input.source.len(),
@@ -1449,13 +1493,13 @@ fn measure_with_policy(
         input.source.len()
     );
     let items = source_items(input.source, input.projections);
-    let fixed_tokens = fixed_request_tokens(&input.fixed);
+    let fixed_tokens = fixed_request_token_parts(&input.fixed);
     let measure = measure_projected_items(MeasureProjection {
         resolved,
         cause: input.cause,
         prompt_prefix_len: input.prompt_prefix_len,
         items: &items,
-        fixed_tokens,
+        fixed_tokens: fixed_tokens.planning,
         measured: input.measured.as_ref(),
         surface: &input.surface,
         supports_images: input.supports_images,
@@ -1464,7 +1508,12 @@ fn measure_with_policy(
             source_metadata_tokens(input.source.get(start..).unwrap_or_default())
         },
     })?;
-    Ok((measure, resolved))
+    Ok(MeasuredProjection {
+        measure,
+        resolved,
+        items,
+        fixed_tokens,
+    })
 }
 
 fn projection_failure(failure: RetainedImageFailure) -> anyhow::Error {
@@ -1502,8 +1551,8 @@ fn below_trigger_reason(measure: PreparationMeasure) -> String {
     reason = "preparation is one decision tree over the immutable input; a borrowed input would not change behavior"
 )]
 pub fn prepare(input: PreparationInput<'_>) -> anyhow::Result<Preparation> {
-    let (measure, resolved) = measure_with_policy(&input)?;
-    prepare_with_policy(&input, measure, resolved)
+    let measured = measure_with_policy(&input)?;
+    prepare_with_policy(&input, measured)
 }
 
 /// Prepare using the before estimate already computed for this decision.
@@ -1541,14 +1590,29 @@ pub(super) fn prepare_with_before(
         trigger_tokens: threshold_tokens,
         trigger_reached: input.cause.trigger_reached(before_tokens, threshold_tokens),
     };
-    prepare_with_policy(&input, measure, resolved)
+    let items = source_items(input.source, input.projections);
+    let fixed_tokens = fixed_request_token_parts(&input.fixed);
+    prepare_with_policy(
+        &input,
+        MeasuredProjection {
+            measure,
+            resolved,
+            items,
+            fixed_tokens,
+        },
+    )
 }
 
 fn prepare_with_policy(
     input: &PreparationInput<'_>,
-    measure: PreparationMeasure,
-    resolved: ResolvedCompactionPolicy,
+    measured: MeasuredProjection,
 ) -> anyhow::Result<Preparation> {
+    let MeasuredProjection {
+        measure,
+        resolved,
+        items,
+        fixed_tokens,
+    } = measured;
     if !measure.trigger_reached {
         return Ok(Preparation {
             outcome: PrepareOutcome::NoOp {
@@ -1575,14 +1639,7 @@ fn prepare_with_policy(
     let source = apply_pins(input)?;
     let exchanges = segment_exchanges(&source, input.prompt_prefix_len)?;
     validate_exchanges(&source, &exchanges)?;
-    let items = source_items(&source, input.projections);
-    let prefix = &items[..input.prompt_prefix_len];
-    let body_exchanges: Vec<Exchange> = exchanges
-        .iter()
-        .filter(|exchange| exchange.range.start >= input.prompt_prefix_len)
-        .cloned()
-        .collect();
-    if body_exchanges.is_empty() {
+    if exchanges.is_empty() {
         return Ok(Preparation {
             outcome: PrepareOutcome::NoOp {
                 reason: "the projected request has no retirable history".to_string(),
@@ -1591,7 +1648,6 @@ fn prepare_with_policy(
         });
     }
 
-    let fixed_tokens = fixed_request_token_parts(&input.fixed);
     let minimum_reduction = measure
         .before_tokens
         .saturating_add(MIN_REDUCTION_DIVISOR - 1)
@@ -1601,8 +1657,7 @@ fn prepare_with_policy(
         input,
         &source,
         &items,
-        &body_exchanges,
-        prefix,
+        &exchanges,
         measure.before_tokens,
         minimum_reduction,
         bounds,
@@ -1613,7 +1668,7 @@ fn prepare_with_policy(
             selection,
             input,
             &source,
-            &body_exchanges,
+            &exchanges,
             measure.before_tokens,
             minimum_reduction,
             measure.basis,
@@ -1756,12 +1811,6 @@ fn pinned_source_records(source: &[RetainedRecord], exchanges: &[Exchange]) -> V
     pinned
 }
 
-struct PlannedPostCheckpoint {
-    prefix_items: Vec<ConversationItem>,
-    retained_items: Vec<ConversationItem>,
-    pinned_omission: Option<String>,
-}
-
 enum RetainedImageFailure {
     NoFit(String),
     Hard(anyhow::Error),
@@ -1782,52 +1831,6 @@ fn pinned_image_no_fit_reason(error: &ImageBudgetError, pinned_count: usize) -> 
         | ImageBudgetError::DimensionProbe { .. }
         | ImageBudgetError::DecompressionBomb { .. } => None,
     }
-}
-
-/// Plan the exact projection after a candidate checkpoint.
-///
-/// The projection is the prompt prefix, the synthetic summary record, and the
-/// candidate retained records with their original images. Admission decides in
-/// source order, so a pinned image omitted behind an older eligible image is a
-/// candidate failure the selection can resolve by retiring more history.
-fn plan_post_checkpoint(
-    prefix: &[ConversationItem],
-    retained: &[RetainedRecord],
-    source_indices: &[usize],
-    pinned_source: &[bool],
-    input: &PreparationInput<'_>,
-) -> Result<PlannedPostCheckpoint, RetainedImageFailure> {
-    let mut projection = prefix.to_vec();
-    projection.push(summary_placeholder(input.summary_lookup));
-    let retained_offset = projection.len();
-    let retained_projections: Vec<Option<Arc<str>>> = source_indices
-        .iter()
-        .map(|index| {
-            input
-                .projections
-                .get(*index)
-                .and_then(Option::as_ref)
-                .map(Arc::clone)
-        })
-        .collect();
-    projection.extend(source_items(retained, &retained_projections));
-    let mut pinned_items = vec![false; retained_offset];
-    pinned_items.extend(
-        source_indices
-            .iter()
-            .map(|index| pinned_source.get(*index).copied().unwrap_or(false)),
-    );
-    let planned = plan_request_projection(
-        &projection,
-        &pinned_items,
-        input.image_policy,
-        input.supports_images,
-    )?;
-    Ok(PlannedPostCheckpoint {
-        prefix_items: planned.items[..prefix.len()].to_vec(),
-        retained_items: planned.items[retained_offset..].to_vec(),
-        pinned_omission: planned.pinned_omission,
-    })
 }
 
 /// Effective post-compaction bounds for one preparation.
@@ -1922,92 +1925,144 @@ enum CandidateEvaluation {
     Rejected,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one candidate evaluation threads the same source, bounds, and request surface as selection"
-)]
-fn evaluate_candidate(
-    input: &PreparationInput<'_>,
-    source: &[RetainedRecord],
-    prefix: &[ConversationItem],
-    retired_ranges: &[Range<usize>],
-    pinned_source: &[bool],
+/// The target bounds, before estimate, and fixed request surface one
+/// selection attempt applies to a candidate.
+#[derive(Debug, Clone, Copy)]
+struct SelectionTarget {
     before_tokens: u64,
     minimum_reduction: u64,
     bounds: SelectionBounds,
     fixed_tokens: FixedRequestTokens,
+}
+
+struct AcceptedCandidate {
+    after_tokens: u64,
+    reported_after_base_tokens: u64,
+}
+
+/// The post-checkpoint projection shared across candidate evaluations: the
+/// prompt prefix, the summary placeholder, and the current retained tail.
+struct ImageProjection {
+    items: Vec<ConversationItem>,
+    pinned: Vec<bool>,
+}
+
+impl ImageProjection {
+    fn new(
+        prefix: &[ConversationItem],
+        placeholder: ConversationItem,
+        items: &[ConversationItem],
+        pinned_source: &[bool],
+        prefix_len: usize,
+    ) -> Self {
+        let mut projected = Vec::with_capacity(items.len() + 1);
+        projected.extend(prefix.iter().cloned());
+        projected.push(placeholder);
+        projected.extend(items[prefix_len..].iter().cloned());
+        let mut pinned = vec![false; prefix_len + 1];
+        pinned.extend(
+            (prefix_len..items.len())
+                .map(|index| pinned_source.get(index).copied().unwrap_or(false)),
+        );
+        Self {
+            items: projected,
+            pinned,
+        }
+    }
+
+    fn retire(&mut self, start: usize, len: usize) {
+        self.items.drain(start..start + len);
+        self.pinned.drain(start..start + len);
+    }
+}
+
+fn evaluate_candidate(
+    input: &PreparationInput<'_>,
+    projection: &ImageProjection,
+    prefix_len: usize,
+    target: SelectionTarget,
+    costs: &SourceCosts,
+    image_plan: &mut ImagePlanCache,
 ) -> anyhow::Result<CandidateEvaluation> {
-    let retained_indices =
-        retained_source_indices(source.len(), input.prompt_prefix_len, retired_ranges);
-    let retained: Vec<RetainedRecord> = retained_indices
-        .iter()
-        .map(|index| source[*index].clone())
-        .collect();
-    let planned =
-        match plan_post_checkpoint(prefix, &retained, &retained_indices, pinned_source, input) {
-            Ok(planned) => planned,
-            Err(RetainedImageFailure::NoFit(reason)) => {
-                return Ok(CandidateEvaluation::PinnedNoFit(reason));
-            },
-            Err(RetainedImageFailure::Hard(error)) => return Err(error),
-        };
+    let planned = match plan_request_projection(
+        &projection.items,
+        &projection.pinned,
+        input.image_policy,
+        input.supports_images,
+        image_plan,
+    ) {
+        Ok(planned) => planned,
+        Err(RetainedImageFailure::NoFit(reason)) => {
+            return Ok(CandidateEvaluation::PinnedNoFit(reason));
+        },
+        Err(RetainedImageFailure::Hard(error)) => return Err(error),
+    };
     if let Some(reason) = planned.pinned_omission {
         return Ok(CandidateEvaluation::PinnedOmission(reason));
     }
-    let after_tokens = estimate_planned_after(
-        &planned.prefix_items,
-        &planned.retained_items,
-        bounds.summary_tokens,
-        fixed_tokens.planning,
-        input.summary_lookup,
-    );
-    let retained_tokens = estimate_items_tokens(&planned.retained_items)
-        .saturating_add(source_metadata_tokens(&retained));
-    if !bounds.meets_bounds(before_tokens, after_tokens, minimum_reduction) {
-        return Ok(CandidateEvaluation::Rejected);
-    }
-    let checkpoint = candidate_checkpoint(
-        input,
-        &retained,
-        EstimatedInput {
-            before_tokens,
-            after_tokens,
-            basis: EstimateBasis::ContentClass,
-        },
-    );
-    if !checkpoint_bytes_with_reservation(&checkpoint)
-        .is_ok_and(|bytes| bytes <= MAX_CHECKPOINT_RECORD_BYTES)
+    let (prefix_tokens, retained_item_tokens, prefix_reported, retained_reported) =
+        match &planned.items {
+            Cow::Borrowed(_) => (
+                costs.prefix_tokens,
+                costs.retained_item_tokens,
+                costs.prefix_without_margin_tokens,
+                costs.retained_without_margin_tokens,
+            ),
+            Cow::Owned(planned_items) => {
+                let retained_start = prefix_len + 1;
+                (
+                    estimate_items_tokens(&planned_items[..prefix_len]),
+                    estimate_items_tokens(&planned_items[retained_start..]),
+                    estimate_items_tokens_without_margin(&planned_items[..prefix_len]),
+                    estimate_items_tokens_without_margin(&planned_items[retained_start..]),
+                )
+            },
+        };
+    let after_tokens = prefix_tokens
+        .saturating_add(costs.summary_prefix_tokens)
+        .saturating_add(target.bounds.summary_tokens)
+        .saturating_add(retained_item_tokens)
+        .saturating_add(target.fixed_tokens.planning);
+    if !target
+        .bounds
+        .meets_bounds(target.before_tokens, after_tokens, target.minimum_reduction)
     {
         return Ok(CandidateEvaluation::Rejected);
     }
     Ok(CandidateEvaluation::Evaluated(EvaluatedCandidate {
         after: after_tokens,
-        retained: retained_tokens,
-        reported_base: reported_after_base_tokens(
-            &planned.prefix_items,
-            &planned.retained_items,
-            fixed_tokens,
-        ),
+        retained: retained_item_tokens.saturating_add(costs.retained_metadata_tokens),
+        reported_base: prefix_reported
+            .saturating_add(retained_reported)
+            .saturating_add(target.fixed_tokens.reported),
     }))
 }
 
-/// Per-record costs that let selection reject most candidates without cloning
-/// history or re-planning images.
+/// Per-record token, metadata, and checkpoint-byte costs that let selection
+/// evaluate candidates without cloning history or re-planning images.
 ///
 /// The fast path is exact only when the projection carries no images. With an
-/// image, admission can omit or re-encode it, so selection must build and plan
-/// the real projection before deciding.
-struct SourceTokenCosts {
+/// image, admission can omit or re-encode it, so a candidate must be planned
+/// against the shared projection before deciding.
+struct SourceCosts {
     prefix_tokens: u64,
     prefix_has_images: bool,
+    prefix_without_margin_tokens: u64,
     summary_prefix_tokens: u64,
     item_tokens: Vec<u64>,
+    item_tokens_without_margin: Vec<u64>,
+    metadata_tokens: Vec<u64>,
     image_counts: Vec<usize>,
+    record_bytes: Vec<usize>,
     retained_item_tokens: u64,
+    retained_without_margin_tokens: u64,
+    retained_metadata_tokens: u64,
     retained_images: usize,
+    retained_bytes: usize,
+    retained_records: usize,
 }
 
-impl SourceTokenCosts {
+impl SourceCosts {
     fn new(
         items: &[ConversationItem],
         source: &[RetainedRecord],
@@ -2015,8 +2070,18 @@ impl SourceTokenCosts {
         summary_prefix_tokens: u64,
     ) -> Self {
         let item_tokens: Vec<u64> = items.iter().map(estimate_item_tokens).collect();
+        let item_tokens_without_margin: Vec<u64> = items
+            .iter()
+            .map(estimate_item_tokens_without_margin)
+            .collect();
+        let metadata_tokens: Vec<u64> = source.iter().map(record_metadata_tokens).collect();
         let image_counts: Vec<usize> = source.iter().map(record_image_count).collect();
+        let record_bytes = simulated_record_bytes(source, prefix_len);
         let prefix_tokens = item_tokens
+            .iter()
+            .take(prefix_len)
+            .fold(0_u64, |total, tokens| total.saturating_add(*tokens));
+        let prefix_without_margin_tokens = item_tokens_without_margin
             .iter()
             .take(prefix_len)
             .fold(0_u64, |total, tokens| total.saturating_add(*tokens));
@@ -2025,19 +2090,47 @@ impl SourceTokenCosts {
             .iter()
             .skip(prefix_len)
             .fold(0_u64, |total, tokens| total.saturating_add(*tokens));
+        let retained_without_margin_tokens = item_tokens_without_margin
+            .iter()
+            .skip(prefix_len)
+            .fold(0_u64, |total, tokens| total.saturating_add(*tokens));
+        let retained_metadata_tokens = metadata_tokens
+            .iter()
+            .skip(prefix_len)
+            .fold(0_u64, |total, tokens| total.saturating_add(*tokens));
         let retained_images = image_counts
             .iter()
             .skip(prefix_len)
             .fold(0_usize, |total, count| total.saturating_add(*count));
+        let retained_bytes = record_bytes
+            .iter()
+            .skip(prefix_len)
+            .fold(0_usize, |total, bytes| total.saturating_add(*bytes));
+        let retained_records = source.len().saturating_sub(prefix_len);
         Self {
             prefix_tokens,
             prefix_has_images,
+            prefix_without_margin_tokens,
             summary_prefix_tokens,
             item_tokens,
+            item_tokens_without_margin,
+            metadata_tokens,
             image_counts,
+            record_bytes,
             retained_item_tokens,
+            retained_without_margin_tokens,
+            retained_metadata_tokens,
             retained_images,
+            retained_bytes,
+            retained_records,
         }
+    }
+
+    fn retired_images(&self, range: &Range<usize>) -> usize {
+        range
+            .clone()
+            .map(|index| self.image_counts.get(index).copied().unwrap_or_default())
+            .fold(0_usize, usize::saturating_add)
     }
 
     fn retire(&mut self, range: &Range<usize>) {
@@ -2045,9 +2138,23 @@ impl SourceTokenCosts {
             self.retained_item_tokens = self
                 .retained_item_tokens
                 .saturating_sub(self.item_tokens.get(index).copied().unwrap_or_default());
+            self.retained_without_margin_tokens =
+                self.retained_without_margin_tokens.saturating_sub(
+                    self.item_tokens_without_margin
+                        .get(index)
+                        .copied()
+                        .unwrap_or_default(),
+                );
+            self.retained_metadata_tokens = self
+                .retained_metadata_tokens
+                .saturating_sub(self.metadata_tokens.get(index).copied().unwrap_or_default());
             self.retained_images = self
                 .retained_images
                 .saturating_sub(self.image_counts.get(index).copied().unwrap_or_default());
+            self.retained_bytes = self
+                .retained_bytes
+                .saturating_sub(self.record_bytes.get(index).copied().unwrap_or_default());
+            self.retained_records = self.retained_records.saturating_sub(1);
         }
     }
 
@@ -2063,23 +2170,52 @@ impl SourceTokenCosts {
             .saturating_add(fixed_tokens)
     }
 
-    fn cannot_fit_without_images(
-        &self,
-        before_tokens: u64,
-        minimum_reduction: u64,
-        bounds: SelectionBounds,
-        fixed_tokens: FixedRequestTokens,
-        eligible_seen: usize,
-        eligible_total: usize,
-    ) -> bool {
-        if !self.can_estimate_without_image_plan() {
-            return false;
-        }
-        let after_tokens =
-            self.after_tokens_without_images(bounds.summary_tokens, fixed_tokens.planning);
-        !bounds.meets_bounds(before_tokens, after_tokens, minimum_reduction)
-            || !bounds.selection_ready(self.retained_item_tokens, eligible_seen, eligible_total)
+    const fn reported_without_images(&self, fixed_tokens: u64) -> u64 {
+        self.prefix_without_margin_tokens
+            .saturating_add(self.retained_without_margin_tokens)
+            .saturating_add(fixed_tokens)
     }
+}
+
+/// Evaluate the exact no-image candidate from incremental costs. Returns the
+/// accepted numbers only when the bounds, retained target, and checkpoint
+/// ceiling all hold.
+fn fast_no_image_candidate(
+    input: &PreparationInput<'_>,
+    target: SelectionTarget,
+    costs: &SourceCosts,
+    eligible_seen: usize,
+    eligible_total: usize,
+) -> Option<AcceptedCandidate> {
+    let after_tokens = costs
+        .after_tokens_without_images(target.bounds.summary_tokens, target.fixed_tokens.planning);
+    let retained_tokens = costs
+        .retained_item_tokens
+        .saturating_add(costs.retained_metadata_tokens);
+    if !target
+        .bounds
+        .meets_bounds(target.before_tokens, after_tokens, target.minimum_reduction)
+        || !target
+            .bounds
+            .selection_ready(retained_tokens, eligible_seen, eligible_total)
+    {
+        return None;
+    }
+    let estimated = EstimatedInput {
+        before_tokens: target.before_tokens,
+        after_tokens,
+        basis: EstimateBasis::ContentClass,
+    };
+    candidate_checkpoint_fits(
+        input,
+        estimated,
+        costs.retained_bytes,
+        costs.retained_records,
+    )
+    .then(|| AcceptedCandidate {
+        after_tokens,
+        reported_after_base_tokens: costs.reported_without_images(target.fixed_tokens.reported),
+    })
 }
 
 #[expect(
@@ -2091,59 +2227,182 @@ fn select_exchanges(
     source: &[RetainedRecord],
     items: &[ConversationItem],
     body_exchanges: &[Exchange],
-    prefix: &[ConversationItem],
     before_tokens: u64,
     minimum_reduction: u64,
     bounds: SelectionBounds,
     fixed_tokens: FixedRequestTokens,
 ) -> anyhow::Result<Selection> {
     let first_target = bounds.preferred_target.or(bounds.recovery_target);
-    let first = select_with_target(
+    let first_selection = select_with_target(
         input,
         source,
         items,
         body_exchanges,
-        prefix,
-        before_tokens,
-        minimum_reduction,
-        bounds.with_target(first_target),
-        fixed_tokens,
+        SelectionTarget {
+            before_tokens,
+            minimum_reduction,
+            bounds: bounds.with_target(first_target),
+            fixed_tokens,
+        },
     )?;
-    if !matches!(first, Selection::None) {
-        return Ok(first);
+    if !matches!(first_selection, Selection::None) {
+        return Ok(first_selection);
     }
     let recovery = bounds.recovery_target;
     if recovery.is_none() || first_target == recovery {
-        return Ok(first);
+        return Ok(first_selection);
     }
     select_with_target(
         input,
         source,
         items,
         body_exchanges,
-        prefix,
-        before_tokens,
-        minimum_reduction,
-        bounds.with_target(recovery),
-        fixed_tokens,
+        SelectionTarget {
+            before_tokens,
+            minimum_reduction,
+            bounds: bounds.with_target(recovery),
+            fixed_tokens,
+        },
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "selection threads the source, target, and fixed request surface"
-)]
+enum CandidateStep {
+    Continue,
+    PinnedOmission(String),
+    PinnedNoFit(String),
+    Fits(AcceptedCandidate),
+}
+
+/// Mutable state of one selection walk: the shared image projection, its
+/// cached plan, and how many retired records were removed from the front.
+struct SelectionState {
+    image_projection: Option<ImageProjection>,
+    image_plan: ImagePlanCache,
+    retired_records: usize,
+}
+
+impl SelectionState {
+    fn new(
+        input: &PreparationInput<'_>,
+        prefix: &[ConversationItem],
+        items: &[ConversationItem],
+        pinned_source: &[bool],
+        costs: &SourceCosts,
+    ) -> Self {
+        let image_projection = (!costs.can_estimate_without_image_plan()).then(|| {
+            ImageProjection::new(
+                prefix,
+                summary_placeholder(input.summary_lookup),
+                items,
+                pinned_source,
+                input.prompt_prefix_len,
+            )
+        });
+        Self {
+            image_projection,
+            image_plan: ImagePlanCache::default(),
+            retired_records: 0,
+        }
+    }
+
+    fn step(
+        &mut self,
+        input: &PreparationInput<'_>,
+        target: SelectionTarget,
+        costs: &SourceCosts,
+        exchange: &Exchange,
+        eligible_seen: usize,
+        eligible_total: usize,
+    ) -> anyhow::Result<CandidateStep> {
+        if costs.can_estimate_without_image_plan() {
+            self.image_projection = None;
+            return Ok(fast_no_image_candidate(
+                input,
+                target,
+                costs,
+                eligible_seen,
+                eligible_total,
+            )
+            .map_or(CandidateStep::Continue, CandidateStep::Fits));
+        }
+        let Some(projection) = self.image_projection.as_mut() else {
+            return Ok(CandidateStep::Continue);
+        };
+        let prefix_len = input.prompt_prefix_len;
+        let start = prefix_len + 1 + (exchange.range.start - prefix_len - self.retired_records);
+        let retired_len = exchange.range.end - exchange.range.start;
+        projection.retire(start, retired_len);
+        self.retired_records += retired_len;
+        let evaluated = evaluate_candidate(
+            input,
+            projection,
+            prefix_len,
+            target,
+            costs,
+            &mut self.image_plan,
+        )?;
+        Ok(evaluated_step(
+            input,
+            target,
+            costs,
+            evaluated,
+            eligible_seen,
+            eligible_total,
+        ))
+    }
+}
+
+fn evaluated_step(
+    input: &PreparationInput<'_>,
+    target: SelectionTarget,
+    costs: &SourceCosts,
+    evaluated: CandidateEvaluation,
+    eligible_seen: usize,
+    eligible_total: usize,
+) -> CandidateStep {
+    match evaluated {
+        CandidateEvaluation::Evaluated(candidate) => {
+            let ready =
+                target
+                    .bounds
+                    .selection_ready(candidate.retained, eligible_seen, eligible_total);
+            if !ready {
+                return CandidateStep::Continue;
+            }
+            let estimated = EstimatedInput {
+                before_tokens: target.before_tokens,
+                after_tokens: candidate.after,
+                basis: EstimateBasis::ContentClass,
+            };
+            let fits = candidate_checkpoint_fits(
+                input,
+                estimated,
+                costs.retained_bytes,
+                costs.retained_records,
+            );
+            if !fits {
+                return CandidateStep::Continue;
+            }
+            CandidateStep::Fits(AcceptedCandidate {
+                after_tokens: candidate.after,
+                reported_after_base_tokens: candidate.reported_base,
+            })
+        },
+        CandidateEvaluation::PinnedOmission(reason) => CandidateStep::PinnedOmission(reason),
+        CandidateEvaluation::PinnedNoFit(reason) => CandidateStep::PinnedNoFit(reason),
+        CandidateEvaluation::Rejected => CandidateStep::Continue,
+    }
+}
+
 fn select_with_target(
     input: &PreparationInput<'_>,
     source: &[RetainedRecord],
     items: &[ConversationItem],
     body_exchanges: &[Exchange],
-    prefix: &[ConversationItem],
-    before_tokens: u64,
-    minimum_reduction: u64,
-    bounds: SelectionBounds,
-    fixed_tokens: FixedRequestTokens,
+    target: SelectionTarget,
 ) -> anyhow::Result<Selection> {
+    let prefix_len = input.prompt_prefix_len;
+    let prefix = &items[..prefix_len];
     let pinned_source = pinned_source_records(source, body_exchanges);
     let eligible_total = body_exchanges
         .iter()
@@ -2153,12 +2412,8 @@ fn select_with_target(
     let mut retired_ranges: Vec<Range<usize>> = Vec::new();
     let summary_prefix_tokens =
         estimate_text_tokens(&historical_summary_prefix(input.summary_lookup));
-    let mut source_costs = SourceTokenCosts::new(
-        items,
-        source,
-        input.prompt_prefix_len,
-        summary_prefix_tokens,
-    );
+    let mut costs = SourceCosts::new(items, source, prefix_len, summary_prefix_tokens);
+    let mut state = SelectionState::new(input, prefix, items, &pinned_source, &costs);
     let mut pinned_failure = None;
     for exchange in body_exchanges
         .iter()
@@ -2166,42 +2421,28 @@ fn select_with_target(
     {
         eligible_seen += 1;
         retired_ranges.push(exchange.range.clone());
-        source_costs.retire(&exchange.range);
-        if source_costs.cannot_fit_without_images(
-            before_tokens,
-            minimum_reduction,
-            bounds,
-            fixed_tokens,
+        if costs.retired_images(&exchange.range) > 0 {
+            state.image_plan.valid = false;
+        }
+        costs.retire(&exchange.range);
+        match state.step(
+            input,
+            target,
+            &costs,
+            exchange,
             eligible_seen,
             eligible_total,
-        ) {
-            pinned_failure = None;
-            continue;
-        }
-        match evaluate_candidate(
-            input,
-            source,
-            prefix,
-            &retired_ranges,
-            &pinned_source,
-            before_tokens,
-            minimum_reduction,
-            bounds,
-            fixed_tokens,
         )? {
-            CandidateEvaluation::Evaluated(candidate) => {
-                pinned_failure = None;
-                if bounds.selection_ready(candidate.retained, eligible_seen, eligible_total) {
-                    return Ok(Selection::Fits {
-                        retired_ranges,
-                        after_tokens: candidate.after,
-                        reported_after_base_tokens: candidate.reported_base,
-                    });
-                }
+            CandidateStep::Fits(candidate) => {
+                return Ok(Selection::Fits {
+                    retired_ranges,
+                    after_tokens: candidate.after_tokens,
+                    reported_after_base_tokens: candidate.reported_after_base_tokens,
+                });
             },
-            CandidateEvaluation::PinnedOmission(reason) => pinned_failure = Some(reason),
-            CandidateEvaluation::PinnedNoFit(reason) => return Ok(Selection::PinnedNoFit(reason)),
-            CandidateEvaluation::Rejected => pinned_failure = None,
+            CandidateStep::PinnedOmission(reason) => pinned_failure = Some(reason),
+            CandidateStep::PinnedNoFit(reason) => return Ok(Selection::PinnedNoFit(reason)),
+            CandidateStep::Continue => pinned_failure = None,
         }
     }
     if let Some(reason) = pinned_failure {

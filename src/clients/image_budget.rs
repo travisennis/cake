@@ -745,7 +745,7 @@ pub fn prune_request_with_plan<'a>(
         });
     }
     let mut owned = history.into_owned();
-    apply_plan_to_history(&mut owned, &owners, plan.clone())?;
+    apply_plan_to_history(&mut owned, &owners, &plan.entries)?;
     Ok(RequestImagePlan {
         history: Cow::Owned(owned),
         plan,
@@ -772,31 +772,31 @@ pub fn verify_request_images(history: &[ConversationItem]) -> Result<(), ImageBu
 
 /// Apply a plan to a request projection in place.
 ///
-/// `owners` must align with `plan.entries` and come from the same history the
+/// `owners` must align with the plan entries and come from the same history the
 /// plan was computed from. Replacements are assigned first; omissions remove
 /// their image and append their marker in source order.
 pub fn apply_plan_to_history(
     history: &mut [ConversationItem],
     owners: &[ImageOwner],
-    plan: ImageBudgetPlan,
+    entries: &[ImagePlanEntry],
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
-        owners.len() == plan.entries.len(),
+        owners.len() == entries.len(),
         "image plan has {} entries for {} owners",
-        plan.entries.len(),
+        entries.len(),
         owners.len()
     );
     let mut markers_by_item: Vec<Vec<String>> = vec![Vec::new(); history.len()];
     let mut omissions_by_item: Vec<Vec<usize>> = vec![Vec::new(); history.len()];
 
-    for (owner, entry) in owners.iter().zip(plan.entries) {
+    for (owner, entry) in owners.iter().zip(entries) {
         match entry {
             ImagePlanEntry::Keep => {},
-            ImagePlanEntry::Replace(image) => replace_image(history, *owner, image)?,
+            ImagePlanEntry::Replace(image) => replace_image(history, *owner, image.clone())?,
             ImagePlanEntry::Omit { marker, .. } => record_omission(
                 history,
                 *owner,
-                marker,
+                marker.clone(),
                 &mut markers_by_item,
                 &mut omissions_by_item,
             )?,
