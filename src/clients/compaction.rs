@@ -2685,33 +2685,33 @@ fn transcript_instruction(base: &str, guidance: &SummaryOutputGuidance) -> Strin
 /// Serialize one retained record as labeled summary data.
 fn format_summary_record(record: &RetainedRecord, output_limit: usize) -> String {
     match &record.record {
-        RetainedConversationRecord::Message(data) => format_message(data),
+        RetainedConversationRecord::Message(data) => format_message(data, output_limit),
         RetainedConversationRecord::FunctionCall(data) => format!(
             "TOOL CALL {} ({})\n{}",
             data.name,
             data.call_id,
-            escape_structural_lines(&data.arguments)
+            escape_structural_lines(&excerpt_text(&data.arguments, output_limit))
         ),
         RetainedConversationRecord::FunctionCallOutput(data) => {
             format_summary_output(data, output_limit)
         },
-        RetainedConversationRecord::Reasoning(data) => format_reasoning(data),
+        RetainedConversationRecord::Reasoning(data) => format_reasoning(data, output_limit),
     }
 }
 
-fn format_message(data: &MessageData) -> String {
+fn format_message(data: &MessageData, output_limit: usize) -> String {
     let mut text = if data.role == Role::User
         && let Some(summary) = historical_summary_text(&data.content)
     {
         format!(
             "[previous summary]\n{}",
-            escape_structural_lines(summary.trim())
+            escape_structural_lines(&excerpt_text(summary.trim(), output_limit))
         )
     } else {
         format!(
             "[{}]\n{}",
             data.role.as_str(),
-            escape_structural_lines(&data.content)
+            escape_structural_lines(&excerpt_text(&data.content, output_limit))
         )
     };
     append_image_labels(&mut text, &data.images);
@@ -2736,7 +2736,7 @@ fn append_image_labels(text: &mut String, images: &[ImagePart]) {
     }
 }
 
-fn format_reasoning(data: &ReasoningData) -> String {
+fn format_reasoning(data: &ReasoningData, output_limit: usize) -> String {
     let mut parts = Vec::new();
     if let Some(summary) = &data.summary {
         parts.extend(summary.iter().map(|item| item.text.clone()));
@@ -2747,7 +2747,7 @@ fn format_reasoning(data: &ReasoningData) -> String {
     if !parts.is_empty() {
         return format!(
             "[reasoning]\n{}",
-            escape_structural_lines(&parts.join("\n"))
+            escape_structural_lines(&excerpt_text(&parts.join("\n"), output_limit))
         );
     }
     if data.encrypted_content.is_some() {
@@ -2758,9 +2758,15 @@ fn format_reasoning(data: &ReasoningData) -> String {
 }
 
 /// Excerpt long text with a labeled head and tail.
+///
+/// The returned text carries at most `limit` bytes of the original content
+/// plus the excerpt marker; a zero limit yields empty text.
 fn excerpt_text(text: &str, limit: usize) -> String {
-    if text.len() <= limit || limit == 0 {
+    if text.len() <= limit {
         return text.to_string();
+    }
+    if limit == 0 {
+        return String::new();
     }
     let head_len = limit.saturating_mul(3) / 4;
     let tail_len = limit.saturating_sub(head_len);
@@ -2777,7 +2783,7 @@ fn excerpt_text(text: &str, limit: usize) -> String {
 
 /// Format one retired exchange within a byte budget.
 fn format_exchange(exchange: &[RetainedRecord], max_bytes: usize) -> String {
-    if exchange.is_empty() {
+    if exchange.is_empty() || max_bytes == 0 {
         return String::new();
     }
     let per_record = max_bytes.saturating_div(exchange.len()).max(512);
@@ -2788,12 +2794,26 @@ fn format_exchange(exchange: &[RetainedRecord], max_bytes: usize) -> String {
         }
         formatted.push_str(&format_summary_record(record, per_record));
         if formatted.len() > max_bytes {
-            formatted.truncate(utf8_index_floor(&formatted, 0, max_bytes));
-            formatted.push_str("\n[exchange excerpted to fit the summary prompt]");
+            truncate_with_marker(
+                &mut formatted,
+                max_bytes,
+                "\n[exchange excerpted to fit the summary prompt]",
+            );
             break;
         }
     }
     formatted
+}
+
+/// Truncate `text` to at most `max_bytes` and append `marker` inside the
+/// budget so the marker never pushes the result past the ceiling.
+fn truncate_with_marker(text: &mut String, max_bytes: usize, marker: &str) {
+    let keep = max_bytes.saturating_sub(marker.len());
+    let end = utf8_index_floor(text, 0, keep);
+    text.truncate(end);
+    if marker.len() <= max_bytes {
+        text.push_str(marker);
+    }
 }
 
 /// Build the prompt messages for one batch.
