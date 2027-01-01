@@ -32,17 +32,18 @@ use crate::clients::compaction::{
     MAX_SUMMARY_OUTPUT_TOKENS, MAX_SUMMARY_PROMPT_BYTES, MAX_SUMMARY_REQUESTS,
     MAX_TRANSIENT_RETRY_GROWTH_MULTIPLIER, MIN_REDUCTION_DIVISOR, ProjectionDiagnosticInput,
     RETRY_GROWTH_DIVISOR, SUMMARY_ATTEMPTS_PER_BATCH, SchedulingDecisionDiagnostic,
-    retry_growth_tokens, retry_suppression_threshold, summary_reservation_bytes,
+    retry_growth_tokens, retry_suppression_threshold, summary_generation_cap_for,
+    summary_reservation_bytes, validate_summary_generation_limits,
 };
 use crate::config::DataDir;
 use crate::config::session::Session;
 use crate::config::session_paths::{validate_session_parent, validate_session_target};
 use crate::config::settings::{
-    CompactionPolicy, DEFAULT_MID_TASK_PERCENT, DEFAULT_RETAINED_TOKENS,
-    DEFAULT_SOFT_CEILING_TOKENS, DEFAULT_SOFT_PERCENT, DEFAULT_SUMMARY_TIMEOUT_SECS,
-    DEFAULT_SUMMARY_TOKENS, LoadedSettings, ResolvedCompactionPolicy, ResolvedImagePolicy,
-    SAFETY_HEADROOM_PERCENT, SEPARATE_SUMMARIZER_CONTINUATION_REASON, SettingsLoad,
-    StaticStrategyResolution,
+    CompactionPolicy, CompactionSummarizerSelection, DEFAULT_MID_TASK_PERCENT,
+    DEFAULT_RETAINED_TOKENS, DEFAULT_SOFT_CEILING_TOKENS, DEFAULT_SOFT_PERCENT,
+    DEFAULT_SUMMARY_TIMEOUT_SECS, DEFAULT_SUMMARY_TOKENS, LoadedSettings, ResolvedCompactionPolicy,
+    ResolvedImagePolicy, SAFETY_HEADROOM_PERCENT, SEPARATE_SUMMARIZER_CONTINUATION_REASON,
+    SettingsLoad, StaticStrategyResolution,
 };
 use crate::types::compaction::{
     CompactionCause, CompactionData, CompactionEndData, CompactionStartData, CompactionStatus,
@@ -120,9 +121,11 @@ pub(super) fn run_compaction(
     }
     let selected = SelectedModel::resolve(&load.settings, options.model);
     let model = ModelSummary::from_selected(&selected);
+    let summary_backend = SummaryBackendReport::from_selected(&load.settings, &selected);
     let resolved = load.settings.compaction.validate(model.context_window);
     let mut checks = configuration_checks(&load, &model, &resolved);
-    let configuration = ConfigurationReport::build(&load.settings, model.clone(), &resolved);
+    let configuration =
+        ConfigurationReport::build(&load.settings, model.clone(), summary_backend, &resolved);
     let scheduling = SchedulingReport::build(&load.settings.compaction, &resolved);
 
     let session = match inputs.session {
@@ -217,6 +220,7 @@ struct ConfigurationReport {
     diagnostics_independent_of_enabled: bool,
     enabled: bool,
     model: ModelSummary,
+    summary_backend: SummaryBackendReport,
     configured: ConfiguredPolicy,
     effective: Option<EffectivePolicyReport>,
     validation_error: Option<String>,
@@ -230,6 +234,7 @@ impl ConfigurationReport {
     fn build(
         loaded: &LoadedSettings,
         model: ModelSummary,
+        summary_backend: SummaryBackendReport,
         resolved: &anyhow::Result<ResolvedCompactionPolicy>,
     ) -> Self {
         let policy = &loaded.compaction;
@@ -247,13 +252,66 @@ impl ConfigurationReport {
             diagnostics_independent_of_enabled: true,
             enabled: policy.enabled,
             model,
+            summary_backend,
             configured: ConfiguredPolicy::from(loaded),
             effective,
             validation_error,
             strategy: StrategyReport::from(loaded),
             defaults: DefaultsReport::defaults(),
-            limits: LimitsReport::defaults(),
+            limits: LimitsReport::build(resolved),
             legacy_aliases: LegacyAliasesReport::defaults(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct SummaryBackendReport {
+    source: &'static str,
+    name: Option<String>,
+    configured: bool,
+    max_output_tokens: Option<u32>,
+    generation_cap: Option<u32>,
+    reasoning_max_tokens: Option<u32>,
+    reasoning_cap_valid: Option<bool>,
+    validation_error: Option<String>,
+}
+
+impl SummaryBackendReport {
+    fn from_selected(loaded: &LoadedSettings, selected: &SelectedModel<'_>) -> Self {
+        let (source, name, definition) = match loaded.resolve_compaction_summarizer_selection() {
+            Some(CompactionSummarizerSelection::Model { name, .. }) => {
+                let definition = loaded.models.get(&name);
+                ("separate_model", Some(name), definition)
+            },
+            Some(CompactionSummarizerSelection::ReasoningEffort(_)) | None => {
+                ("conversation", selected.name.clone(), selected.definition)
+            },
+        };
+        let configured = definition.is_some();
+        let max_output_tokens = definition.and_then(|definition| definition.max_output_tokens);
+        let generation_cap =
+            definition.map(|definition| summary_generation_cap_for(definition.max_output_tokens));
+        let reasoning_max_tokens =
+            definition.and_then(|definition| definition.reasoning_max_tokens);
+        let (reasoning_cap_valid, validation_error) = definition.map_or(
+            (None, None),
+            |definition| match validate_summary_generation_limits(
+                definition.max_output_tokens,
+                definition.reasoning_max_tokens,
+            ) {
+                Ok(_) => (Some(true), None),
+                Err(error) => (Some(false), Some(format!("{error:#}"))),
+            },
+        );
+        Self {
+            source,
+            name,
+            configured,
+            max_output_tokens,
+            generation_cap,
+            reasoning_max_tokens,
+            reasoning_cap_valid,
+            validation_error,
         }
     }
 }
@@ -415,7 +473,7 @@ struct LimitsReport {
     min_reduction_divisor: u64,
     max_summary_output_tokens: u32,
     max_summary_prompt_bytes: usize,
-    summary_reservation_bytes: usize,
+    summary_reservation_bytes: Option<usize>,
     max_checkpoint_record_bytes: usize,
     max_compaction_reason_bytes: usize,
     max_safety_rounds: u32,
@@ -424,7 +482,7 @@ struct LimitsReport {
 }
 
 impl LimitsReport {
-    fn defaults() -> Self {
+    fn build(resolved: &anyhow::Result<ResolvedCompactionPolicy>) -> Self {
         Self {
             max_summary_requests: MAX_SUMMARY_REQUESTS,
             summary_attempts_per_batch: SUMMARY_ATTEMPTS_PER_BATCH,
@@ -433,7 +491,10 @@ impl LimitsReport {
             min_reduction_divisor: MIN_REDUCTION_DIVISOR,
             max_summary_output_tokens: MAX_SUMMARY_OUTPUT_TOKENS,
             max_summary_prompt_bytes: MAX_SUMMARY_PROMPT_BYTES,
-            summary_reservation_bytes: summary_reservation_bytes(DEFAULT_SUMMARY_TOKENS),
+            summary_reservation_bytes: resolved
+                .as_ref()
+                .ok()
+                .map(|policy| summary_reservation_bytes(policy.summary_tokens)),
             max_checkpoint_record_bytes: MAX_CHECKPOINT_RECORD_BYTES,
             max_compaction_reason_bytes: MAX_COMPACTION_REASON_BYTES,
             max_safety_rounds: MAX_SAFETY_ROUNDS,
@@ -1704,6 +1765,19 @@ fn format_configuration(config: &ConfigurationReport, output: &mut String) {
         opt_number(config.model.context_window.map(u64::from)),
         yes_no(config.model.supports_images)
     );
+    let backend = &config.summary_backend;
+    _ = writeln!(
+        output,
+        "  summary backend: source={} name={} configured={} max_output_tokens={} generation_cap={} reasoning_max_tokens={} reasoning_cap_valid={} validation_error={}",
+        backend.source,
+        text(backend.name.as_deref()),
+        yes_no(backend.configured),
+        opt_number(backend.max_output_tokens.map(u64::from)),
+        opt_number(backend.generation_cap.map(u64::from)),
+        opt_number(backend.reasoning_max_tokens.map(u64::from)),
+        opt_bool(backend.reasoning_cap_valid),
+        text(backend.validation_error.as_deref())
+    );
     _ = writeln!(
         output,
         "  configured: strategy={} soft_tokens={} soft_percent={} mid_task_tokens={} mid_task_percent={} retained_tokens={} summary_tokens={} summary_timeout_secs={}",
@@ -1792,6 +1866,9 @@ fn format_defaults_and_limits(config: &ConfigurationReport, output: &mut String)
         defaults.best_effort_timeout_divisor
     );
     let limits = &config.limits;
+    let reservation = limits
+        .summary_reservation_bytes
+        .map_or_else(|| "unknown".to_string(), |bytes| bytes.to_string());
     _ = writeln!(
         output,
         "  limits: requests={} attempts_per_batch={} best_effort_attempts={} over_budget_corrections={} min_reduction_divisor={} summary_output_cap={} prompt_bytes={} reservation_bytes={} checkpoint_bytes={} reason_bytes={} safety_rounds={} retry_growth_divisor={} max_transient_growth_multiplier={}",
@@ -1802,7 +1879,7 @@ fn format_defaults_and_limits(config: &ConfigurationReport, output: &mut String)
         limits.min_reduction_divisor,
         limits.max_summary_output_tokens,
         limits.max_summary_prompt_bytes,
-        limits.summary_reservation_bytes,
+        reservation,
         limits.max_checkpoint_record_bytes,
         limits.max_compaction_reason_bytes,
         limits.max_safety_rounds,

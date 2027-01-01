@@ -3882,19 +3882,39 @@ async fn summarize_batch<C: SummaryCaller>(
 /// Returns an error when the summary generation cap is zero or the reasoning
 /// allowance leaves no visible summary tokens.
 pub fn validate_summary_backend(config: &ResolvedModelConfig) -> anyhow::Result<()> {
-    let cap = summary_generation_cap(config);
+    validate_summary_generation_limits(
+        config.model_config.max_output_tokens,
+        config.model_config.reasoning_max_tokens,
+    )
+    .map(|_| ())
+}
+
+/// Validate the static summary generation cap and reasoning allowance.
+///
+/// Returns the summary generation cap when the configured limits leave visible
+/// summary tokens.
+///
+/// # Errors
+///
+/// Returns an error when the summary generation cap is zero or the reasoning
+/// allowance leaves no visible summary tokens.
+pub fn validate_summary_generation_limits(
+    max_output_tokens: Option<u32>,
+    reasoning_max_tokens: Option<u32>,
+) -> anyhow::Result<u32> {
+    let cap = summary_generation_cap_for(max_output_tokens);
     anyhow::ensure!(
         cap > 0,
         "configured max_output_tokens leaves no summary generation allowance"
     );
-    if let Some(reasoning) = config.model_config.reasoning_max_tokens {
+    if let Some(reasoning) = reasoning_max_tokens {
         anyhow::ensure!(
             reasoning < cap,
             "configured reasoning_max_tokens {reasoning} leaves no visible summary allowance \
              under the summary generation cap {cap}; refusing to change effort silently"
         );
     }
-    Ok(())
+    Ok(cap)
 }
 
 /// The live request prefix captured when a continuation summary starts.
@@ -4085,9 +4105,13 @@ fn summary_config(base: &ResolvedModelConfig, generation_cap: u32) -> ResolvedMo
 
 /// The summary generation cap for one resolved config.
 pub fn summary_generation_cap(config: &ResolvedModelConfig) -> u32 {
-    config
-        .model_config
-        .max_output_tokens
+    summary_generation_cap_for(config.model_config.max_output_tokens)
+}
+
+/// The summary generation cap for a configured output limit.
+#[must_use]
+pub fn summary_generation_cap_for(max_output_tokens: Option<u32>) -> u32 {
+    max_output_tokens
         .unwrap_or(MAX_SUMMARY_OUTPUT_TOKENS)
         .min(MAX_SUMMARY_OUTPUT_TOKENS)
 }
