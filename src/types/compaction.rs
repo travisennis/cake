@@ -896,10 +896,11 @@ pub struct ModelIdentity {
     pub reasoning_effort: Option<String>,
 }
 
-/// Who authored a retained user-role message.
+/// Who authored a retained message.
 ///
 /// An absent origin on a historical record means unknown: older sessions did
-/// not record whether a user-role message came from the user or from Cake.
+/// not record whether a message came from the user, from Cake, or from a
+/// delegated agent.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageOrigin {
@@ -907,6 +908,10 @@ pub enum MessageOrigin {
     User,
     /// Cake-authored synthetic input, such as a schema-correction prompt.
     Synthetic,
+    /// Context Cake added on behalf of a delegated agent, such as a subagent
+    /// completion notification, so transcripts never attribute it to the
+    /// human user.
+    Agent,
 }
 
 /// Why a checkpoint retained an exact record or complete exchange.
@@ -973,6 +978,7 @@ impl RetainedConversationRecord {
                 timestamp: *timestamp,
                 images: images.clone(),
                 undelivered: false,
+                origin: None,
             }),
             ConversationItem::Reasoning {
                 id,
@@ -1179,7 +1185,8 @@ impl RetainedRecord {
              message"
         );
         anyhow::ensure!(
-            self.origin.is_none(),
+            self.origin
+                .is_none_or(|origin| origin == MessageOrigin::Agent),
             "Compaction checkpoint developer_context pin must not carry a user origin"
         );
         Ok(())
@@ -2486,6 +2493,7 @@ pub fn historical_summary_record(
             timestamp: Some(checkpoint.timestamp),
             images: Vec::new(),
             undelivered: false,
+            origin: None,
         }),
         pin: None,
         unconsumed_images: false,

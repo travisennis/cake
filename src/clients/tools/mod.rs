@@ -375,6 +375,7 @@ mod script_evidence;
 mod secure_temp_dir;
 mod skill_search;
 mod subagent;
+mod subagent_session;
 mod tool_search;
 mod toolbox;
 mod write;
@@ -389,7 +390,8 @@ pub use skill_search::{
     SKILL_SEARCH_NAME, SkillSearchEntry, skill_search_enabled, skill_search_entry,
 };
 pub(super) use subagent::subagent_tool_entry;
-pub use subagent::{SUBAGENT_NAME, is_delegation_tool};
+pub use subagent::{SUBAGENT_NAME, SUBAGENT_SESSION_NAME, is_delegation_tool};
+pub(super) use subagent_session::subagent_session_tool_entry;
 pub use tool_search::{
     TOOL_SEARCH_NAME, ToolSearchCatalog, ToolSearchEntry, tool_search_enabled, tool_search_entry,
 };
@@ -968,16 +970,19 @@ impl ToolRegistry {
         self.refresh_definitions();
     }
 
-    /// Retain selected names, including `BashSession` when Bash is selected so
-    /// every yielded command has a model-visible controller. A first-phase
+    /// Retain selected names, including `BashSession` when Bash is selected
+    /// and `SubagentSession` when `Subagent` is selected, so every yielded
+    /// command or child run has a model-visible controller. A first-phase
     /// tool also retains `ReadToolOutput` so an externalized result remains
     /// retrievable under an exact-name selection.
     pub(super) fn retain_enabled_tools(&mut self, enabled: &[String]) {
         let bash_enabled = enabled.iter().any(|name| name == "Bash");
+        let subagent_enabled = enabled.iter().any(|name| name == SUBAGENT_NAME);
         let retrieval_enabled = enabled.iter().any(|name| is_projectable_tool(name));
         self.entries.retain(|entry| {
             enabled.iter().any(|name| name == &entry.definition.name)
                 || (bash_enabled && entry.definition.name == "BashSession")
+                || (subagent_enabled && entry.definition.name == SUBAGENT_SESSION_NAME)
                 || (retrieval_enabled && entry.definition.name == READ_TOOL_OUTPUT_NAME)
         });
         self.refresh_definitions();
@@ -1671,6 +1676,7 @@ fn registry_with_subagents(settings: Option<&ResolvedSubagentsSettings>) -> Tool
         && settings.enabled
     {
         registry.push_entry(subagent_tool_entry(settings));
+        registry.push_entry(subagent_session_tool_entry());
     }
     registry
 }
@@ -1777,6 +1783,7 @@ const BUILTIN_TOOL_NAMES: &[&str] = &[
     "Edit",
     "Write",
     SUBAGENT_NAME,
+    SUBAGENT_SESSION_NAME,
 ];
 
 fn filter_builtin_description(
@@ -1784,7 +1791,17 @@ fn filter_builtin_description(
     description: &str,
     available_names: &[String],
 ) -> String {
-    if !["Bash", "Read", "ReadImage", "Edit", "Write", SUBAGENT_NAME].contains(&tool_name) {
+    if ![
+        "Bash",
+        "Read",
+        "ReadImage",
+        "Edit",
+        "Write",
+        SUBAGENT_NAME,
+        SUBAGENT_SESSION_NAME,
+    ]
+    .contains(&tool_name)
+    {
         return description.to_string();
     }
 
@@ -1888,8 +1905,13 @@ pub fn builtin_tool_inventory(
     let mut filtered = Vec::new();
     if subagents.enabled {
         registry.push_entry(subagent_tool_entry(subagents));
+        registry.push_entry(subagent_session_tool_entry());
     } else {
         filtered.push((SUBAGENT_NAME, BuiltinToolFilterReason::SubagentsDisabled));
+        filtered.push((
+            SUBAGENT_SESSION_NAME,
+            BuiltinToolFilterReason::SubagentsDisabled,
+        ));
     }
 
     let before = registry.names();

@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::OutputFormat;
 use crate::clients::agent::invocation::{NativeConstraintState, TurnMode};
-use crate::clients::agent_observer::{AgentObserver, HealthCallback};
+use crate::clients::agent_observer::{AgentObserver, HealthCallback, StreamSink};
 use crate::clients::agent_runner::AgentRunner;
 use crate::clients::agent_state::{ConversationState, SourceRef, accumulate_usage};
 use crate::clients::backend::{Backend, ToolChoice};
@@ -25,8 +25,8 @@ use crate::clients::tool_output::{READ_TOOL_OUTPUT_NAME, ToolOutputStore};
 use crate::clients::tools::{
     SKILL_SEARCH_NAME, SandboxPolicy, SkillSearchEntry, TOOL_SEARCH_NAME, ToolContext,
     ToolRegistry, ToolSearchCatalog, ToolSearchEntry, default_tool_registry, mcp_tool_entry,
-    skill_search_enabled, skill_search_entry, subagent_tool_entry, tool_search_enabled,
-    tool_search_entry, toolbox_tool_entry,
+    skill_search_enabled, skill_search_entry, subagent_session_tool_entry, subagent_tool_entry,
+    tool_search_enabled, tool_search_entry, toolbox_tool_entry,
 };
 use crate::config::model::ResolvedModelConfig;
 use crate::config::output_schema::OutputSchema;
@@ -38,8 +38,9 @@ use crate::config::subagents::ResolvedSubagentsSettings;
 use crate::config::toolbox::ToolboxTool;
 use crate::hooks::HookRunner;
 use crate::session_telemetry::{
-    GateTelemetrySink, ProviderTermination, SessionTelemetryContext, SessionTelemetryRecord,
-    SessionTelemetrySettings, SessionTelemetryWriter, SharedSessionTelemetryWriter,
+    GateTelemetrySink, ProviderTermination, SessionTelemetryContext, SessionTelemetryHandle,
+    SessionTelemetryRecord, SessionTelemetrySettings, SessionTelemetryWriter,
+    SharedSessionTelemetryWriter,
 };
 use crate::types::compaction::HistoricalSummaryLookup;
 use crate::types::{
@@ -517,10 +518,29 @@ impl Agent {
         names
     }
 
-    /// Register the built-in `Subagent` tool for an eligible parent run.
+    /// Register the built-in `Subagent` and `SubagentSession` tools for an
+    /// eligible parent run.
     pub(super) fn with_subagent_tool(mut self, settings: &ResolvedSubagentsSettings) -> Self {
         self.tools.push_entry(subagent_tool_entry(settings));
+        self.tools.push_entry(subagent_session_tool_entry());
         self
+    }
+
+    /// Cloneable live stream sink for records emitted outside the agent loop,
+    /// such as subagent lifecycle records.
+    pub(crate) fn stream_record_sink(&self) -> Option<StreamSink> {
+        self.observer.streaming_sink()
+    }
+
+    /// Cloneable handle to the current invocation's telemetry writer and
+    /// identity, for records emitted outside the agent loop.
+    pub(crate) fn telemetry_handle(&self) -> Option<SessionTelemetryHandle> {
+        self.telemetry
+            .as_ref()
+            .map(|telemetry| SessionTelemetryHandle {
+                context: telemetry.context.clone(),
+                writer: Arc::clone(&telemetry.writer),
+            })
     }
 
     /// Return a stable digest of the non-MCP tool catalog.

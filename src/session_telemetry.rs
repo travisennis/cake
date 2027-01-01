@@ -147,6 +147,29 @@ pub struct SessionTelemetryContext {
     pub invocation_id: String,
 }
 
+/// Cloneable handle to one invocation's telemetry writer and identity.
+///
+/// The subagent runtime captures this handle for each child run at dispatch so
+/// a start and its finish record carry the originating invocation even when
+/// the run completes during serve idle or a later task.
+#[derive(Clone)]
+pub struct SessionTelemetryHandle {
+    pub context: SessionTelemetryContext,
+    pub writer: Arc<SharedSessionTelemetryWriter>,
+}
+
+impl SessionTelemetryHandle {
+    /// Append one record through the shared writer, logging a terminal failure.
+    pub fn append(&self, record: &SessionTelemetryRecord) {
+        if let TelemetryAppend::Failed(error) = self.writer.append(record) {
+            tracing::warn!(
+                target: "cake",
+                "Disabling session telemetry after write failure: {error}"
+            );
+        }
+    }
+}
+
 /// One explicit working-directory rebind for this invocation.
 ///
 /// The sidecar records one-way digests rather than the working directories, so
@@ -375,6 +398,43 @@ pub struct ToolCallTelemetry {
     pub completed_at: Option<Timestamp>,
     pub output_bytes: usize,
     pub was_error: bool,
+}
+
+/// Shared subagent-run fields for telemetry lifecycle records.
+#[derive(Debug, Clone, Serialize)]
+pub struct SubagentRunTelemetry {
+    /// Child session UUID identifying the run.
+    pub run_id: String,
+    /// Originating parent task UUID; retained after the active task changes.
+    pub task_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_bounded_optional"
+    )]
+    pub definition: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_digested_optional"
+    )]
+    pub parent_tool_call_id: Option<String>,
+}
+
+/// Terminal fields for one subagent finish telemetry record.
+#[derive(Debug, Clone, Serialize)]
+pub struct SubagentFinishTelemetry {
+    #[serde(flatten)]
+    pub run: SubagentRunTelemetry,
+    /// Terminal outcome label matching `task_complete` subtypes.
+    pub outcome: crate::types::session::TaskCompleteSubtype,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_bounded_optional"
+    )]
+    pub error: Option<String>,
+    pub duration_ms: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -918,6 +978,22 @@ pub enum SessionTelemetryRecord {
         timestamp: Timestamp,
         #[serde(flatten)]
         evidence: GateEvidenceTelemetry,
+    },
+    /// A child agent run started from this parent session.
+    SubagentStart {
+        session_id: String,
+        invocation_id: String,
+        timestamp: Timestamp,
+        #[serde(flatten)]
+        subagent: SubagentRunTelemetry,
+    },
+    /// A child agent run reached a terminal outcome.
+    SubagentFinish {
+        session_id: String,
+        invocation_id: String,
+        timestamp: Timestamp,
+        #[serde(flatten)]
+        subagent: SubagentFinishTelemetry,
     },
     SessionSummary {
         session_id: String,

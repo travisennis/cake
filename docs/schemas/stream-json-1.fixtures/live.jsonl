@@ -1,2 +1,5 @@
 {"type":"message_delta","task_id":"22222222-2222-4222-8222-222222222222","id":"msg-stream-1","delta":"Fixture streamed ","timestamp":"2026-12-20T12:00:15Z"}
 {"type":"message_aborted","task_id":"22222222-2222-4222-8222-222222222222","id":"msg-stream-1","timestamp":"2026-12-20T12:00:16Z"}
+{"type":"subagent_start","session_id":"11111111-1111-4111-8111-111111111111","task_id":"22222222-2222-4222-8222-222222222222","run_id":"33333333-3333-4333-8333-333333333333","definition":"reviewer","parent_tool_call_id":"call-subagent-1","timestamp":"2026-12-20T12:00:15Z"}
+{"type":"subagent_finish","session_id":"11111111-1111-4111-8111-111111111111","task_id":"22222222-2222-4222-8222-222222222222","run_id":"33333333-3333-4333-8333-333333333333","definition":"reviewer","parent_tool_call_id":"call-subagent-1","outcome":"success","duration_ms":1200,"timestamp":"2026-12-20T12:00:16Z"}
+{"type":"message","role":"developer","content":"[Subagent completion] run_id: 33333333-3333-4333-8333-333333333333; definition: reviewer; outcome: success; duration_ms: 1200\nFixture child result.","origin":"agent","timestamp":"2026-12-20T12:00:17Z"}

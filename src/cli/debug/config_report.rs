@@ -461,6 +461,7 @@ const CONFIG_BUILTIN_ORDER: &[&str] = &[
     "ReadImage",
     "Write",
     "Subagent",
+    "SubagentSession",
 ];
 
 /// The effective tool selection and the built-in registry subset.

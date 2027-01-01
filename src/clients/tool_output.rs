@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use crate::types::Timestamp;
 use sha2::{Digest, Sha256};
 
-use crate::clients::tools::SUBAGENT_NAME;
+use crate::clients::tools::{SUBAGENT_NAME, SUBAGENT_SESSION_NAME};
 use crate::config::blob_store::{
     TOOL_OUTPUT_EXTERNALIZATION_THRESHOLD_BYTES, TOOL_OUTPUT_RETENTION_CEILING_BYTES,
     TOOL_OUTPUT_SESSION_BUDGET_BYTES,
@@ -152,6 +152,7 @@ pub fn is_projectable_tool(name: &str) -> bool {
     name == "Bash"
         || name == "BashSession"
         || name == SUBAGENT_NAME
+        || name == SUBAGENT_SESSION_NAME
         || name.starts_with("mcp__")
         || name.starts_with("tb__")
 }

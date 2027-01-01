@@ -1,12 +1,15 @@
-//! The built-in `Subagent` tool for synchronous in-process child runs.
+//! The built-in `Subagent` tool for in-process child runs.
 //!
 //! The tool schema stays small and stable; the model-facing description
 //! carries a bounded catalog of the configured `[subagents.<name>]`
 //! definitions. Execution delegates to the session runtime through the
-//! dispatch scope, so the tool never owns session or child-run state.
+//! dispatch scope, so the tool never owns session or child-run state. A child
+//! that finishes within the yield window returns its final text; otherwise the
+//! tool returns the run ID that `SubagentSession` controls.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -16,11 +19,21 @@ use crate::clients::tools::{Tool, ToolContext, ToolEntry, ToolError, ToolResult}
 use crate::config::subagents::ResolvedSubagentsSettings;
 use crate::text::bounded_description;
 
-/// Registered name of the synchronous child-agent tool.
+/// Registered name of the child-agent tool.
 pub const SUBAGENT_NAME: &str = "Subagent";
 
-/// Registered name reserved for a future asynchronous child-session tool.
+/// Registered name of the child-session control tool.
 pub const SUBAGENT_SESSION_NAME: &str = "SubagentSession";
+
+/// Default foreground yield window in seconds.
+const YIELD_TIMEOUT_DEFAULT_SECS: u64 = 60;
+
+/// Floor for the model-supplied yield window; a zero window would always
+/// yield before a fresh child can finish.
+const YIELD_TIMEOUT_MIN_SECS: u64 = 1;
+
+/// Ceiling for the model-supplied yield window in seconds.
+const YIELD_TIMEOUT_MAX_SECS: u64 = 60;
 
 /// Maximum rendered definition catalog characters.
 const MAX_CATALOG_CHARS: usize = 4000;
@@ -60,6 +73,14 @@ pub(super) fn subagent_tool(settings: &ResolvedSubagentsSettings) -> Tool {
                 "prompt": {
                     "type": "string",
                     "description": "Task prompt for the child agent."
+                },
+                "timeout": {
+                    "type": "number",
+                    "description": "Seconds to wait before yielding a running child (default: 60; range 1-60)"
+                },
+                "background": {
+                    "type": "boolean",
+                    "description": "Return the run ID immediately while the child keeps running"
                 }
             },
             "required": ["prompt"]
@@ -82,6 +103,10 @@ struct Arguments {
     #[serde(default)]
     agent: Option<String>,
     prompt: String,
+    #[serde(default)]
+    background: bool,
+    #[serde(default)]
+    timeout: Option<u64>,
 }
 
 async fn execute(
@@ -96,7 +121,20 @@ async fn execute(
             "Invalid Subagent arguments: prompt must not be empty",
         ));
     }
-    let output = Box::pin(execute_tool(context, scope, args.agent, args.prompt)).await?;
+    let timeout = Duration::from_secs(
+        args.timeout
+            .unwrap_or(YIELD_TIMEOUT_DEFAULT_SECS)
+            .clamp(YIELD_TIMEOUT_MIN_SECS, YIELD_TIMEOUT_MAX_SECS),
+    );
+    let output = Box::pin(execute_tool(
+        context,
+        scope,
+        args.agent,
+        args.prompt,
+        args.background,
+        timeout,
+    ))
+    .await?;
     Ok(ToolResult {
         output,
         images: Vec::new(),

@@ -89,7 +89,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Additive capability names. Known names are prompt_queue, keep_queue, prompt_cancelled, mcp_reconnect, and image_attachments; image_attachments is present only when the selected model accepts image input. mcp_reconnect advertises explicit reconnect of one known failed visible enabled MCP server. Unknown names must be ignored."
+          "description": "Additive capability names. Known names are prompt_queue, keep_queue, prompt_cancelled, mcp_reconnect, subagent_lifecycle, and image_attachments; image_attachments is present only when the selected model accepts image input. mcp_reconnect advertises explicit reconnect of one known failed visible enabled MCP server. subagent_lifecycle advertises additive subagent_start and subagent_finish stream records, including finishes emitted while idle or during a later task. Unknown names must be ignored."
         }
       }
     },

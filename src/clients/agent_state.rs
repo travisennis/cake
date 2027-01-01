@@ -1008,6 +1008,30 @@ impl ConversationState {
         items
     }
 
+    /// Append a developer notification authored on behalf of a delegated
+    /// agent, such as a subagent completion notification.
+    pub(super) fn append_agent_notification(
+        &mut self,
+        content: String,
+        source_task: Option<&str>,
+    ) -> ConversationItem {
+        let item = ConversationItem::Message {
+            role: Role::Developer,
+            content,
+            id: None,
+            status: None,
+            timestamp: Some(Timestamp::now()),
+            images: Vec::new(),
+        };
+        self.records.append(
+            item.clone(),
+            RecordProvenance::consumed(source_task.map(str::to_owned))
+                .with_origin(MessageOrigin::Agent),
+            None,
+        );
+        item
+    }
+
     /// Restore a persisted conversation and its latest checkpoint.
     ///
     /// The checkpoint's positional boundary is translated into raw-history

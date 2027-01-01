@@ -2005,6 +2005,7 @@ impl CodingAssistant {
         hook_runner: Option<&Arc<HookRunner>>,
         lifecycle: &mut InvocationLifecycle,
         output: CliOutputSink,
+        subagent_runtime: &Arc<SubagentRuntime>,
         session_start_source: HookSource,
         content: &str,
         follow_ups_allowed: bool,
@@ -2049,30 +2050,22 @@ impl CodingAssistant {
             () = interrupts.wait() => None,
         };
         let Some(outcome) = prepared else {
+            subagent_runtime.cancel_all_and_wait().await;
             return Self::handle_interrupt(lifecycle, client, hook_runner, turn_start).await;
         };
 
-        let outcome = match outcome {
-            InvocationOutcome::Turn(mut turn) => {
-                let text_delivered = output.deliver_final_text(&mut turn);
-                if optional_compaction_allowed
-                    && text_delivered
-                    && turn.result.is_ok()
-                    && lifecycle.task_started()
-                {
-                    match Self::run_optional_task_end_compaction(client, &mut interrupts).await {
-                        Ok(()) => InvocationOutcome::Turn(turn),
-                        Err(error) => InvocationOutcome::SetupFailure {
-                            error,
-                            duration_ms: elapsed_ms(turn_start),
-                        },
-                    }
-                } else {
-                    InvocationOutcome::Turn(turn)
-                }
-            },
-            other => other,
-        };
+        let outcome = Self::finish_turn_outcome(
+            outcome,
+            output,
+            client,
+            &mut interrupts,
+            turn_start,
+            optional_compaction_allowed,
+            lifecycle,
+        )
+        .await;
+
+        subagent_runtime.cancel_all_and_wait().await;
 
         let finalized: Option<anyhow::Result<TurnResult>> = tokio::select! {
             biased;
@@ -2080,6 +2073,7 @@ impl CodingAssistant {
             () = interrupts.wait() => None,
         };
         let Some(finalized) = finalized else {
+            subagent_runtime.cancel_all_and_wait().await;
             return Self::handle_interrupt(lifecycle, client, hook_runner, turn_start).await;
         };
 
@@ -2106,6 +2100,37 @@ impl CodingAssistant {
             },
         };
         Self::optional_compaction_result(result)
+    }
+
+    /// Deliver final text and apply optional task-end compaction before
+    /// finalization, preserving a produced answer.
+    async fn finish_turn_outcome(
+        mut outcome: InvocationOutcome,
+        output: CliOutputSink,
+        client: &mut Agent,
+        interrupts: &mut InterruptListeners,
+        turn_start: Instant,
+        optional_compaction_allowed: bool,
+        lifecycle: &InvocationLifecycle,
+    ) -> InvocationOutcome {
+        let InvocationOutcome::Turn(turn) = &mut outcome else {
+            return outcome;
+        };
+        let text_delivered = output.deliver_final_text(turn);
+        if !(optional_compaction_allowed
+            && text_delivered
+            && turn.result.is_ok()
+            && lifecycle.task_started())
+        {
+            return outcome;
+        }
+        match Self::run_optional_task_end_compaction(client, interrupts).await {
+            Ok(()) => outcome,
+            Err(error) => InvocationOutcome::SetupFailure {
+                error,
+                duration_ms: elapsed_ms(turn_start),
+            },
+        }
     }
 
     fn optional_compaction_result(result: anyhow::Result<()>) -> anyhow::Result<()> {
@@ -3128,6 +3153,7 @@ impl SessionRuntime {
             self.hook_runner.as_ref(),
             &mut self.lifecycle,
             self.output,
+            &self.subagent_runtime,
             self.session_start_source.clone(),
             &content,
             self.follow_ups_allowed,
@@ -3284,6 +3310,7 @@ impl SessionRuntime {
 
     /// Close the active task after the serve loop cancels it.
     async fn finish_interrupted(&mut self) -> TaskRunState {
+        self.subagent_runtime.cancel_all_and_wait().await;
         let repair = self.agent.repair_unfinished_tool_calls();
         let task_started = self.lifecycle.task_started();
         let finished = self
@@ -3320,6 +3347,7 @@ impl SessionRuntime {
 
     /// Dispatch the process-scoped `SessionEnd` at most once.
     async fn shutdown(&mut self, reason: SessionEndReason) {
+        self.subagent_runtime.cancel_all_and_wait().await;
         if self.session_ended || !self.session_started {
             return;
         }
@@ -3389,6 +3417,8 @@ impl SessionRuntime {
             self.context_rebind.take(),
             self.prompt_prefix.clone(),
         );
+        self.subagent_runtime
+            .set_telemetry_handle(self.agent.telemetry_handle());
         self.lifecycle = InvocationLifecycle::new_for_task();
     }
 
@@ -4091,6 +4121,16 @@ impl CodingAssistant {
         let output = CliOutputSink::new(output_format, self.fail_on_error);
         client = output.attach_callbacks(client);
 
+        subagent_runtime.set_session_writer(session_writer.clone());
+        subagent_runtime.set_stream_emitter(client.stream_record_sink());
+        subagent_runtime.set_telemetry_handle(client.telemetry_handle());
+        Self::reconcile_resumed_subagents(
+            &subagent_runtime,
+            &invocation.run_mode,
+            &session,
+            data_dir,
+        );
+
         Self::clear_request_capture(data_dir, &invocation.run_mode, session.id);
 
         Ok(SessionRuntime {
@@ -4130,6 +4170,27 @@ impl CodingAssistant {
             client = client.with_hook_runner(Arc::clone(runner));
         }
         client
+    }
+
+    /// Rebuild retained child-run outcomes and undelivered notifications when
+    /// resuming a persisted parent session.
+    fn reconcile_resumed_subagents(
+        runtime: &Arc<SubagentRuntime>,
+        run_mode: &RunMode,
+        session: &Session,
+        data_dir: &DataDir,
+    ) {
+        if !matches!(run_mode, RunMode::Resume { .. }) {
+            return;
+        }
+        match crate::config::Session::load(&data_dir.session_path(session.id)) {
+            Ok(restored) => runtime.reconcile_resumed(session.id, &restored.records, data_dir),
+            Err(error) => tracing::warn!(
+                target: "cake",
+                error = %error,
+                "Skipping subagent run reconciliation for the resumed session"
+            ),
+        }
     }
 
     fn clear_request_capture(data_dir: &DataDir, run_mode: &RunMode, session_id: uuid::Uuid) {

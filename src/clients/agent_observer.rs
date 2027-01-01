@@ -12,7 +12,7 @@ type ProgressCallback = Box<dyn Fn(&str) + Send + Sync>;
 /// available for usage settlement. Transient records use it without entering
 /// the persistence fan-out.
 #[derive(Clone)]
-pub(super) struct StreamSink {
+pub struct StreamSink {
     callback: StreamingCallback,
 }
 
@@ -22,7 +22,7 @@ impl StreamSink {
     /// # Errors
     ///
     /// Returns a serialization or downstream sink error.
-    pub(super) fn emit(&self, record: &StreamRecord) -> anyhow::Result<()> {
+    pub fn emit(&self, record: &StreamRecord) -> anyhow::Result<()> {
         let json = serde_json::to_string(record)?;
         (self.callback)(&json)
     }

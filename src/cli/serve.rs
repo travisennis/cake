@@ -525,6 +525,7 @@ impl ServeLoop {
     ) -> anyhow::Result<bool> {
         match pending {
             PendingControl::Interrupt { keep_queue } => {
+                runtime.subagent_runtime.cancel_all_and_wait().await;
                 if !keep_queue {
                     drop(self.cancel_queue("interrupted"));
                 }
@@ -926,6 +927,7 @@ fn serve_features(supports_images: bool) -> Vec<&'static str> {
         "keep_queue",
         "prompt_cancelled",
         "mcp_reconnect",
+        "subagent_lifecycle",
     ];
     if supports_images {
         features.push("image_attachments");

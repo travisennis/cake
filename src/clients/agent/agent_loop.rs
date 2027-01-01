@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 
+use crate::clients::agent::compaction::InvocationCompactionState;
 use crate::clients::agent::invocation::{
     CorrectionOutcome, InvocationState, TurnMode, TurnRecovery,
 };
@@ -35,12 +36,16 @@ use crate::session_telemetry::{
     AgentRunnerTelemetryEvent, CompensationEventTelemetry, CompensationKind,
     RetryScheduledTelemetry, ToolCallTelemetry,
 };
-use crate::types::compaction::SkillRead;
+use crate::types::compaction::{MessageOrigin, SkillRead};
 use crate::types::session::MessageData;
 use crate::types::{
     ConversationItem, CutOffError, ImagePart, LimitExceededError, ReplaySafety, Role,
     SessionRecord, StreamRecord,
 };
+
+/// Maximum pending subagent completion notifications delivered before one
+/// provider request; the rest stay queued for the next request boundary.
+const MAX_COMPLETION_NOTIFICATIONS_PER_REQUEST: usize = 8;
 
 /// The `max_turns` settings key.
 const LIMIT_MAX_TURNS: &str = "max_turns";
@@ -222,9 +227,7 @@ impl Agent {
         loop {
             self.enforce_limits(0, invocation_start)?;
 
-            self.refresh_changed_mcp_tools().await;
-
-            self.maybe_compact_before_request(state.turn_mode(), &mut compaction)
+            self.prepare_next_request(state.turn_mode(), &mut compaction)
                 .await?;
 
             let provider_turn_start = self.conversation.history().len();
@@ -261,6 +264,63 @@ impl Agent {
                 return Ok(document);
             }
         }
+    }
+
+    /// Refresh MCP tools, deliver pending subagent completions, and compact
+    /// before the next provider request.
+    async fn prepare_next_request(
+        &mut self,
+        turn_mode: TurnMode,
+        compaction: &mut InvocationCompactionState,
+    ) -> anyhow::Result<()> {
+        self.refresh_changed_mcp_tools().await;
+        self.deliver_subagent_completions()?;
+        self.maybe_compact_before_request(turn_mode, compaction)
+            .await
+    }
+
+    /// Append pending subagent completion notifications before the next
+    /// provider request.
+    ///
+    /// Delivery is bounded per request boundary and consumes each notification
+    /// once; the full retained result stays available through
+    /// `SubagentSession wait`. Child agents never receive parent notifications.
+    fn deliver_subagent_completions(&mut self) -> anyhow::Result<()> {
+        if self.depth > 0 {
+            return Ok(());
+        }
+        let Some(supervisor) = self.subagent_supervisor.as_ref() else {
+            return Ok(());
+        };
+        let Some(runtime) = supervisor.runtime() else {
+            return Ok(());
+        };
+        let notifications = runtime.take_pending_notifications(
+            supervisor.parent_session_id(),
+            MAX_COMPLETION_NOTIFICATIONS_PER_REQUEST,
+        );
+        for notification in notifications {
+            let task_id = self.task_id.to_string();
+            let content = notification.render();
+            let item = self
+                .conversation
+                .append_agent_notification(content.clone(), Some(&task_id));
+            let timestamp = match &item {
+                ConversationItem::Message { timestamp, .. } => *timestamp,
+                _ => None,
+            };
+            self.stream_record(StreamRecord::Message(MessageData {
+                role: Role::Developer,
+                content,
+                id: None,
+                status: None,
+                timestamp,
+                images: Vec::new(),
+                undelivered: false,
+                origin: Some(MessageOrigin::Agent),
+            }))?;
+        }
+        Ok(())
     }
 
     /// Plan an incoming prompt before it enters conversation history.
@@ -331,6 +391,7 @@ impl Agent {
             timestamp: Some(crate::types::Timestamp::now()),
             images,
             undelivered: true,
+            origin: None,
         }))
     }
 

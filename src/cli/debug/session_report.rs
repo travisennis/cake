@@ -1271,6 +1271,8 @@ impl TranscriptScan {
             | "skill_activated"
             | "mcp_tools_activated"
             | "turn_usage"
+            | "subagent_start"
+            | "subagent_finish"
             | "compaction" => {},
             "init" | "result"
                 if self

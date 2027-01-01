@@ -6,18 +6,23 @@
 //! including in-process children, while [`SubagentRuntime`] owns the
 //! session's live-run bookkeeping and teardown.
 
-use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::OutputFormat;
 use crate::clients::Agent;
+use crate::clients::agent_observer::StreamSink;
 use crate::clients::mcp::{McpRuntime, McpServer};
-use crate::clients::tools::{SandboxPolicy, ToolContext, ToolError, is_delegation_tool};
+use crate::clients::tools::{
+    SUBAGENT_NAME, SUBAGENT_SESSION_NAME, SandboxPolicy, ToolContext, ToolError, is_delegation_tool,
+};
+use crate::config::blob_store::ContentId;
 use crate::config::session::SessionWriterState;
 use crate::config::settings::{
     CompactionPolicy, LoadedSettings, ResolvedImagePolicy, ResolvedLimits, SkillSettings,
@@ -35,8 +40,13 @@ use crate::config::{
 use crate::hooks::{HookContext, HookRunner};
 use crate::prompts::{SUBAGENT_PREAMBLE, build_initial_prompt_messages_with_mcp};
 use crate::session_telemetry::{
-    ProviderIdentityTelemetry, SessionTelemetryRecord, SessionTelemetryRunMode,
-    SessionTelemetryWriter,
+    ProviderIdentityTelemetry, SessionTelemetryHandle, SessionTelemetryRecord,
+    SessionTelemetryRunMode, SessionTelemetryWriter, SubagentFinishTelemetry, SubagentRunTelemetry,
+};
+use crate::text::utf8_head;
+use crate::types::compaction::MessageOrigin;
+use crate::types::session::{
+    FunctionCallOutputData, MessageData, SubagentFinishData, SubagentStartData, TaskCompleteSubtype,
 };
 use crate::types::{
     CutOffError, LimitExceededError, ProviderIdentity, Role, SessionLineage, SessionRecord,
@@ -530,50 +540,94 @@ pub async fn resolve_gated_tool_context(
     Arc::new((**tool_context).clone().with_gates(gates))
 }
 
+/// Maximum retained terminal runs per session runtime. Older terminal runs are
+/// evicted first; their child session `task_complete` and parent lifecycle
+/// records remain on disk for later inspection.
+const MAX_RETAINED_RUNS: usize = 256;
+
+/// Maximum bytes of completion detail in one automatic model notification.
+/// Longer results stay available through `SubagentSession wait`.
+const MAX_NOTIFICATION_BYTES: usize = 2048;
+
+/// How long an orderly teardown waits for cancelled children to record their
+/// own terminal state before force-finalizing the remainder.
+const CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long `SubagentSession cancel` waits for a cancelled child to finish
+/// before force-finalizing its parent-side terminal state.
+const CANCEL_FORCE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Session-scoped owner of the blueprint and live child-run state.
 pub struct SubagentRuntime {
     blueprint: Arc<AgentBlueprint>,
     state: Mutex<RuntimeState>,
+    sinks: Mutex<LifecycleSinks>,
+    revision: watch::Sender<u64>,
 }
 
 #[derive(Default)]
 struct RuntimeState {
-    live: HashMap<Uuid, LiveRun>,
-    completions: VecDeque<RunCompletion>,
+    runs: HashMap<Uuid, RunEntry>,
+    /// Creation order of retained runs; oldest entries are trimmed first.
+    order: Vec<Uuid>,
+    /// Terminal runs whose outcome has not been delivered to the model.
+    pending: VecDeque<Uuid>,
+}
+
+enum RunEntry {
+    Live(LiveRun),
+    Terminal(TerminalRun),
+}
+
+#[derive(Clone)]
+struct RunMeta {
+    parent_session_id: Uuid,
+    parent_task_id: Uuid,
+    parent_tool_call_id: String,
+    definition: Option<String>,
+    depth: u32,
+    started_at: Timestamp,
+    telemetry: Option<SessionTelemetryHandle>,
 }
 
 struct LiveRun {
-    parent_session_id: Uuid,
-    parent_task_id: Uuid,
-    depth: u32,
+    meta: RunMeta,
     cancel: watch::Sender<bool>,
+    started: Instant,
 }
 
-/// Terminal outcome recorded for a finished or cancelled child run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RunOutcome {
-    Completed,
-    Failed,
-    Cancelled,
+#[derive(Clone)]
+struct TerminalRun {
+    meta: RunMeta,
+    outcome: TaskOutcome,
+    duration_ms: u64,
+    finished_at: Timestamp,
 }
 
-struct RunCompletion {
-    run_id: Uuid,
-    parent_session_id: Uuid,
-    parent_task_id: Uuid,
-    depth: u32,
-    outcome: RunOutcome,
+#[derive(Default)]
+struct LifecycleSinks {
+    stream: Option<StreamSink>,
+    persist: Option<SessionWriter>,
+    telemetry: Option<SessionTelemetryHandle>,
 }
 
-const MAX_RECORDED_COMPLETIONS: usize = 256;
+#[derive(Clone, Default)]
+struct SinkSnapshot {
+    stream: Option<StreamSink>,
+    persist: Option<SessionWriter>,
+    telemetry: Option<SessionTelemetryHandle>,
+}
 
 impl SubagentRuntime {
     /// Build the runtime that owns one session's blueprint and run state.
     #[must_use]
     pub fn new(blueprint: Arc<AgentBlueprint>) -> Arc<Self> {
+        let (revision, _watcher) = watch::channel(0_u64);
         Arc::new(Self {
             blueprint,
             state: Mutex::new(RuntimeState::default()),
+            sinks: Mutex::new(LifecycleSinks::default()),
+            revision,
         })
     }
 
@@ -587,94 +641,989 @@ impl SubagentRuntime {
         }
     }
 
-    /// Register a live child run and return its cancellation receiver.
-    ///
-    /// The caller receives `(run_id, cancelled)`. Dropping the runtime or
-    /// calling [`Self::shutdown`] cancels every registered run.
-    pub fn begin_run(
-        &self,
-        parent_session_id: Uuid,
-        parent_task_id: Uuid,
-        depth: u32,
-    ) -> (Uuid, watch::Receiver<bool>) {
-        let run_id = Uuid::new_v4();
-        let (cancel, receiver) = watch::channel(false);
-        let run = LiveRun {
-            parent_session_id,
-            parent_task_id,
-            depth,
-            cancel,
-        };
+    /// Install the parent stream sink for lifecycle records.
+    pub fn set_stream_emitter(&self, stream: Option<StreamSink>) {
+        self.lock_sinks().stream = stream;
+    }
+
+    /// Install the parent session writer for persisted lifecycle records.
+    pub fn set_session_writer(&self, writer: Option<SessionWriter>) {
+        self.lock_sinks().persist = writer;
+    }
+
+    /// Install the current invocation's telemetry handle for newly spawned
+    /// runs.
+    pub fn set_telemetry_handle(&self, telemetry: Option<SessionTelemetryHandle>) {
+        self.lock_sinks().telemetry = telemetry;
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, RuntimeState> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .live
-            .insert(run_id, run);
+    }
+
+    fn lock_sinks(&self) -> std::sync::MutexGuard<'_, LifecycleSinks> {
+        self.sinks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn sink_snapshot(&self) -> SinkSnapshot {
+        let sinks = self.lock_sinks();
+        SinkSnapshot {
+            stream: sinks.stream.clone(),
+            persist: sinks.persist.clone(),
+            telemetry: sinks.telemetry.clone(),
+        }
+    }
+
+    fn bump_revision(&self) {
+        let next = self.revision.borrow().wrapping_add(1);
+        self.revision.send_replace(next);
+    }
+
+    /// Register a live child run and return its ID and cancellation receiver.
+    fn register_live(&self, meta: RunMeta) -> (Uuid, watch::Receiver<bool>) {
+        let run_id = Uuid::new_v4();
+        let (cancel, receiver) = watch::channel(false);
+        {
+            let mut state = self.lock_state();
+            state.order.push(run_id);
+            state.runs.insert(
+                run_id,
+                RunEntry::Live(LiveRun {
+                    meta,
+                    cancel,
+                    started: Instant::now(),
+                }),
+            );
+        }
+        self.bump_revision();
         (run_id, receiver)
     }
 
-    /// Record one finished child run and remove its live registration.
-    fn finish_run(&self, run_id: Uuid, outcome: RunOutcome) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(run) = state.live.remove(&run_id) else {
-            return;
+    /// Record one finished child run. The first terminal outcome wins; a late
+    /// finish after cancellation or forced teardown is ignored.
+    fn finish_run(&self, run_id: Uuid, outcome: TaskOutcome, duration_ms: u64) {
+        let terminal = {
+            let mut state = self.lock_state();
+            let Some(entry) = state.runs.remove(&run_id) else {
+                return;
+            };
+            let RunEntry::Live(live) = entry else {
+                state.runs.insert(run_id, entry);
+                return;
+            };
+            let terminal = TerminalRun {
+                meta: live.meta,
+                outcome,
+                duration_ms,
+                finished_at: Timestamp::now(),
+            };
+            state
+                .runs
+                .insert(run_id, RunEntry::Terminal(terminal.clone()));
+            if !state.pending.contains(&run_id) {
+                state.pending.push_back(run_id);
+            }
+            trim_retained_runs(&mut state);
+            drop(state);
+            terminal
         };
-        let completion = RunCompletion {
-            run_id,
-            parent_session_id: run.parent_session_id,
-            parent_task_id: run.parent_task_id,
-            depth: run.depth,
-            outcome,
-        };
+        self.bump_revision();
+        self.emit_finish(run_id, &terminal);
         tracing::debug!(
             target: "cake::subagent",
-            run_id = %completion.run_id,
-            parent_session_id = %completion.parent_session_id,
-            parent_task_id = %completion.parent_task_id,
-            depth = completion.depth,
-            outcome = ?completion.outcome,
+            run_id = %run_id,
+            parent_session_id = %terminal.meta.parent_session_id,
+            parent_task_id = %terminal.meta.parent_task_id,
+            depth = terminal.meta.depth,
+            outcome = terminal.outcome.status_label(),
             "recorded subagent run completion"
         );
-        if state.completions.len() >= MAX_RECORDED_COMPLETIONS {
-            state.completions.pop_front();
-        }
-        state.completions.push_back(completion);
     }
 
-    /// Cancel every live run and record its cancelled completion.
+    /// Cancel every live run and record its terminal state without waiting.
+    ///
+    /// Used only as the synchronous fallback when the owning runtime is
+    /// dropped; orderly teardown awaits [`Self::cancel_all_and_wait`].
     pub fn shutdown(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let live = std::mem::take(&mut state.live);
-        for (run_id, run) in live {
-            run.cancel.send_replace(true);
-            let completion = RunCompletion {
-                run_id,
-                parent_session_id: run.parent_session_id,
-                parent_task_id: run.parent_task_id,
-                depth: run.depth,
-                outcome: RunOutcome::Cancelled,
-            };
-            tracing::debug!(
-                target: "cake::subagent",
-                run_id = %completion.run_id,
-                parent_session_id = %completion.parent_session_id,
-                parent_task_id = %completion.parent_task_id,
-                depth = completion.depth,
-                outcome = ?completion.outcome,
-                "recorded cancelled subagent run at teardown"
-            );
-            if state.completions.len() >= MAX_RECORDED_COMPLETIONS {
-                state.completions.pop_front();
-            }
-            state.completions.push_back(completion);
+        for (run_id, started) in self.live_runs() {
+            self.signal_cancel(run_id);
+            self.finish_run(run_id, TaskOutcome::Interrupted, duration_ms(started));
         }
     }
+
+    /// Cancel every live child and wait for its terminal records.
+    ///
+    /// Children that do not stop within the drain window are force-finalized
+    /// as interrupted so teardown always terminates.
+    pub async fn cancel_all_and_wait(&self) {
+        let live = self.live_runs();
+        if live.is_empty() {
+            return;
+        }
+        let mut receiver = self.revision.subscribe();
+        for (run_id, _started) in &live {
+            self.signal_cancel(*run_id);
+        }
+        let deadline = Instant::now() + CANCEL_DRAIN_TIMEOUT;
+        loop {
+            if self.live_runs().is_empty() {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            if !matches!(
+                tokio::time::timeout(remaining, receiver.changed()).await,
+                Ok(Ok(()))
+            ) {
+                break;
+            }
+        }
+        for (run_id, started) in self.live_runs() {
+            self.finish_run(run_id, TaskOutcome::Interrupted, duration_ms(started));
+        }
+    }
+
+    fn signal_cancel(&self, run_id: Uuid) -> bool {
+        let state = self.lock_state();
+        match state.runs.get(&run_id) {
+            Some(RunEntry::Live(live)) => {
+                live.cancel.send_replace(true);
+                true
+            },
+            _ => false,
+        }
+    }
+
+    fn live_runs(&self) -> Vec<(Uuid, Instant)> {
+        let mut live: Vec<(Uuid, Instant)> = self
+            .lock_state()
+            .runs
+            .iter()
+            .filter_map(|(run_id, entry)| match entry {
+                RunEntry::Live(run) => Some((*run_id, run.started)),
+                RunEntry::Terminal(_) => None,
+            })
+            .collect();
+        live.sort_by_key(|(_, started)| *started);
+        live
+    }
+
+    fn live_started(&self, run_id: Uuid) -> Option<Instant> {
+        match self.lock_state().runs.get(&run_id) {
+            Some(RunEntry::Live(run)) => Some(run.started),
+            _ => None,
+        }
+    }
+
+    fn terminal_snapshot(&self, run_id: Uuid) -> Option<TerminalRun> {
+        match self.lock_state().runs.get(&run_id) {
+            Some(RunEntry::Terminal(terminal)) => Some(terminal.clone()),
+            _ => None,
+        }
+    }
+
+    fn run_status(&self, parent_session_id: Uuid, run_id: Uuid) -> Option<RunStatus> {
+        let state = self.lock_state();
+        match state.runs.get(&run_id)? {
+            RunEntry::Live(live) if live.meta.parent_session_id == parent_session_id => {
+                Some(RunStatus::Live {
+                    started: live.started,
+                    definition: live.meta.definition.clone(),
+                })
+            },
+            RunEntry::Terminal(terminal)
+                if terminal.meta.parent_session_id == parent_session_id =>
+            {
+                Some(RunStatus::Terminal(Box::new(terminal.clone())))
+            },
+            _ => None,
+        }
+    }
+
+    fn consume_pending(&self, run_id: Uuid) {
+        self.lock_state()
+            .pending
+            .retain(|pending| *pending != run_id);
+    }
+
+    /// Take up to `limit` undelivered completion notifications for one parent
+    /// session, consuming them as they are returned.
+    pub(super) fn take_pending_notifications(
+        &self,
+        parent_session_id: Uuid,
+        limit: usize,
+    ) -> Vec<CompletionNotification> {
+        let mut notifications = Vec::new();
+        let mut state = self.lock_state();
+        while notifications.len() < limit {
+            let Some(run_id) = state.pending.pop_front() else {
+                break;
+            };
+            let Some(RunEntry::Terminal(terminal)) = state.runs.get(&run_id) else {
+                continue;
+            };
+            if terminal.meta.parent_session_id != parent_session_id {
+                continue;
+            }
+            notifications.push(CompletionNotification::from_terminal(run_id, terminal));
+        }
+        drop(state);
+        notifications
+    }
+
+    async fn wait_for_terminal(&self, run_id: Uuid, timeout: Duration) -> bool {
+        let mut receiver = self.revision.subscribe();
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.terminal_snapshot(run_id).is_some() {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return self.terminal_snapshot(run_id).is_some();
+            }
+            if !matches!(
+                tokio::time::timeout(remaining, receiver.changed()).await,
+                Ok(Ok(()))
+            ) {
+                return self.terminal_snapshot(run_id).is_some();
+            }
+        }
+    }
+
+    fn emit_start(&self, run_id: Uuid, meta: &RunMeta) {
+        let record = StreamRecord::SubagentStart(SubagentStartData {
+            session_id: meta.parent_session_id.to_string(),
+            task_id: meta.parent_task_id.to_string(),
+            run_id: run_id.to_string(),
+            definition: meta.definition.clone(),
+            parent_tool_call_id: meta.parent_tool_call_id.clone(),
+            timestamp: meta.started_at,
+        });
+        self.emit_sinks(&record);
+        if let Some(telemetry) = &meta.telemetry {
+            telemetry.append(&SessionTelemetryRecord::SubagentStart {
+                session_id: telemetry.context.session_id.clone(),
+                invocation_id: telemetry.context.invocation_id.clone(),
+                timestamp: meta.started_at,
+                subagent: SubagentRunTelemetry {
+                    run_id: run_id.to_string(),
+                    task_id: meta.parent_task_id.to_string(),
+                    definition: meta.definition.clone(),
+                    parent_tool_call_id: Some(meta.parent_tool_call_id.clone()),
+                },
+            });
+        }
+    }
+
+    fn emit_finish(&self, run_id: Uuid, terminal: &TerminalRun) {
+        let meta = &terminal.meta;
+        let subtype = terminal.outcome.subtype();
+        let error = terminal.outcome.error_summary().map(str::to_owned);
+        let record = StreamRecord::SubagentFinish(SubagentFinishData {
+            session_id: meta.parent_session_id.to_string(),
+            task_id: meta.parent_task_id.to_string(),
+            run_id: run_id.to_string(),
+            definition: meta.definition.clone(),
+            parent_tool_call_id: meta.parent_tool_call_id.clone(),
+            outcome: subtype,
+            error: error.clone(),
+            duration_ms: terminal.duration_ms,
+            timestamp: terminal.finished_at,
+        });
+        self.emit_sinks(&record);
+        if let Some(telemetry) = &meta.telemetry {
+            telemetry.append(&SessionTelemetryRecord::SubagentFinish {
+                session_id: telemetry.context.session_id.clone(),
+                invocation_id: telemetry.context.invocation_id.clone(),
+                timestamp: terminal.finished_at,
+                subagent: SubagentFinishTelemetry {
+                    run: SubagentRunTelemetry {
+                        run_id: run_id.to_string(),
+                        task_id: meta.parent_task_id.to_string(),
+                        definition: meta.definition.clone(),
+                        parent_tool_call_id: Some(meta.parent_tool_call_id.clone()),
+                    },
+                    outcome: subtype,
+                    error,
+                    duration_ms: terminal.duration_ms,
+                },
+            });
+        }
+    }
+
+    fn emit_sinks(&self, record: &StreamRecord) {
+        let sinks = self.sink_snapshot();
+        if let Some(writer) = &sinks.persist {
+            let session_record = SessionRecord::from(record.clone());
+            if let Err(error) = writer.append_record(&session_record) {
+                tracing::warn!(
+                    target: "cake",
+                    error = %error,
+                    "Failed to append subagent lifecycle record"
+                );
+            }
+        }
+        if let Some(stream) = &sinks.stream
+            && let Err(error) = stream.emit(record)
+        {
+            tracing::warn!(
+                target: "cake",
+                error = %error,
+                "Failed to stream subagent lifecycle record"
+            );
+        }
+    }
+
+    fn status_run(&self, parent_session_id: Uuid, run_id: Uuid) -> Result<String, ToolError> {
+        let status = self
+            .run_status(parent_session_id, run_id)
+            .ok_or_else(|| unknown_run(run_id))?;
+        Ok(render_status(run_id, &status))
+    }
+
+    async fn wait_run(
+        &self,
+        parent_session_id: Uuid,
+        run_id: Uuid,
+        timeout: Duration,
+    ) -> Result<String, ToolError> {
+        self.run_status(parent_session_id, run_id)
+            .ok_or_else(|| unknown_run(run_id))?;
+        if !timeout.is_zero() && self.wait_for_terminal(run_id, timeout).await {
+            self.consume_pending(run_id);
+        }
+        self.status_run(parent_session_id, run_id)
+    }
+
+    async fn cancel_run(&self, parent_session_id: Uuid, run_id: Uuid) -> Result<String, ToolError> {
+        let status = self
+            .run_status(parent_session_id, run_id)
+            .ok_or_else(|| unknown_run(run_id))?;
+        if matches!(status, RunStatus::Terminal(_)) {
+            self.consume_pending(run_id);
+            return Ok(render_status(run_id, &status));
+        }
+        self.signal_cancel(run_id);
+        if !self.wait_for_terminal(run_id, CANCEL_FORCE_TIMEOUT).await {
+            let started = self.live_started(run_id).unwrap_or_else(Instant::now);
+            self.finish_run(run_id, TaskOutcome::Interrupted, duration_ms(started));
+        }
+        self.consume_pending(run_id);
+        let terminal = self
+            .terminal_snapshot(run_id)
+            .ok_or_else(|| unknown_run(run_id))?;
+        Ok(render_terminal_status(run_id, &terminal))
+    }
+
+    fn list_runs(&self, parent_session_id: Uuid) -> String {
+        let state = self.lock_state();
+        let lines: Vec<String> = state
+            .order
+            .iter()
+            .filter_map(|run_id| list_line(&state, parent_session_id, *run_id))
+            .collect();
+        drop(state);
+        if lines.is_empty() {
+            "No subagent runs in this session.".to_string()
+        } else {
+            lines.join("\n")
+        }
+    }
+
+    /// Reconcile recorded child runs when resuming a persisted parent session.
+    ///
+    /// Parent lifecycle records name every run, child sessions supply their
+    /// recorded `task_complete` outcome and result, and delivery markers in
+    /// the parent transcript suppress duplicate notifications. Runs without a
+    /// recorded outcome are surfaced as interrupted without being relaunched.
+    pub fn reconcile_resumed(
+        &self,
+        parent_session_id: Uuid,
+        records: &[SessionRecord],
+        data_dir: &DataDir,
+    ) {
+        if records.is_empty() {
+            return;
+        }
+        let children = discover_child_outcomes(parent_session_id, data_dir);
+        let delivered = scan_delivery_markers(records, data_dir, parent_session_id);
+        let recovered = collect_recovered_runs(parent_session_id, records, &children, &delivered);
+        {
+            let mut state = self.lock_state();
+            for run in recovered {
+                state.order.push(run.run_id);
+                state
+                    .runs
+                    .insert(run.run_id, RunEntry::Terminal(run.terminal));
+                if !run.delivered {
+                    state.pending.push_back(run.run_id);
+                }
+            }
+            trim_retained_runs(&mut state);
+            drop(state);
+        }
+        self.bump_revision();
+    }
+}
+
+fn trim_retained_runs(state: &mut RuntimeState) {
+    let mut terminal_count = state
+        .runs
+        .values()
+        .filter(|entry| matches!(entry, RunEntry::Terminal(_)))
+        .count();
+    if terminal_count <= MAX_RETAINED_RUNS {
+        return;
+    }
+    let mut index = 0;
+    while terminal_count > MAX_RETAINED_RUNS && index < state.order.len() {
+        let run_id = state.order[index];
+        if matches!(state.runs.get(&run_id), Some(RunEntry::Terminal(_))) {
+            state.order.remove(index);
+            state.runs.remove(&run_id);
+            state.pending.retain(|pending| *pending != run_id);
+            terminal_count -= 1;
+        } else {
+            index += 1;
+        }
+    }
+}
+
+fn list_line(state: &RuntimeState, parent_session_id: Uuid, run_id: Uuid) -> Option<String> {
+    let entry = state.runs.get(&run_id)?;
+    let (meta, status) = match entry {
+        RunEntry::Live(live) => (&live.meta, "running".to_string()),
+        RunEntry::Terminal(terminal) => {
+            (&terminal.meta, terminal.outcome.status_label().to_string())
+        },
+    };
+    if meta.parent_session_id != parent_session_id {
+        return None;
+    }
+    Some(format!(
+        "{run_id} | {} | {status}",
+        meta.definition.as_deref().unwrap_or("unnamed")
+    ))
+}
+
+/// One retained or terminal run view used by `SubagentSession` actions.
+enum RunStatus {
+    Live {
+        started: Instant,
+        definition: Option<String>,
+    },
+    Terminal(Box<TerminalRun>),
+}
+
+/// One queued completion notification ready for model delivery.
+pub(super) struct CompletionNotification {
+    run_id: Uuid,
+    definition: Option<String>,
+    outcome_label: &'static str,
+    duration_ms: u64,
+    detail: String,
+}
+
+impl CompletionNotification {
+    fn from_terminal(run_id: Uuid, terminal: &TerminalRun) -> Self {
+        Self {
+            run_id,
+            definition: terminal.meta.definition.clone(),
+            outcome_label: terminal.outcome.status_label(),
+            duration_ms: terminal.duration_ms,
+            detail: outcome_detail(&terminal.outcome),
+        }
+    }
+
+    /// Render the bounded developer notification appended before the next
+    /// model request.
+    #[must_use]
+    pub(super) fn render(&self) -> String {
+        let header = format!(
+            "[Subagent completion] run_id: {}; definition: {}; outcome: {}; duration_ms: {}",
+            self.run_id,
+            self.definition.as_deref().unwrap_or("unnamed"),
+            self.outcome_label,
+            self.duration_ms
+        );
+        let budget = MAX_NOTIFICATION_BYTES.saturating_sub(header.len() + 1);
+        let detail = self.bounded_detail(budget);
+        if detail.is_empty() {
+            header
+        } else {
+            format!("{header}\n{detail}")
+        }
+    }
+
+    fn bounded_detail(&self, budget: usize) -> String {
+        if self.detail.len() <= budget {
+            return self.detail.clone();
+        }
+        let hint = format!(
+            "... [truncated; call SubagentSession wait with run_id {} for the full result]",
+            self.run_id
+        );
+        let keep = budget.saturating_sub(hint.len() + 1);
+        if keep == 0 {
+            return String::new();
+        }
+        format!("{}\n{hint}", utf8_head(&self.detail, keep))
+    }
+}
+
+fn unknown_run(run_id: Uuid) -> ToolError {
+    ToolError::new(format!(
+        "Unknown subagent run '{run_id}'. Use SubagentSession list to see runs started in this session."
+    ))
+}
+
+fn run_header(run_id: Uuid, definition: Option<&str>, label: &str) -> String {
+    format!(
+        "Subagent run {run_id} (definition: {}): status {label}",
+        definition.unwrap_or("unnamed")
+    )
+}
+
+fn outcome_detail(outcome: &TaskOutcome) -> String {
+    match outcome {
+        TaskOutcome::Success { result } => result.clone().unwrap_or_default(),
+        TaskOutcome::LimitExceeded { detail, result, .. } => match result {
+            Some(result) if !result.is_empty() => format!("{detail}\n\nPartial result:\n{result}"),
+            _ => detail.clone(),
+        },
+        TaskOutcome::Interrupted => "Subagent run was cancelled.".to_string(),
+        other => other
+            .error_summary()
+            .unwrap_or("Subagent run ended without a result.")
+            .to_string(),
+    }
+}
+
+fn render_terminal_status(run_id: Uuid, terminal: &TerminalRun) -> String {
+    let header = format!(
+        "{} (duration_ms: {})",
+        run_header(
+            run_id,
+            terminal.meta.definition.as_deref(),
+            terminal.outcome.status_label()
+        ),
+        terminal.duration_ms
+    );
+    let detail = outcome_detail(&terminal.outcome);
+    if detail.is_empty() {
+        header
+    } else {
+        format!("{header}\n{detail}")
+    }
+}
+
+fn render_status(run_id: Uuid, status: &RunStatus) -> String {
+    match status {
+        RunStatus::Live {
+            started,
+            definition,
+        } => format!(
+            "{} (duration_ms: {})\nUse SubagentSession wait or cancel with run_id {run_id} to manage the run; completion notifications arrive automatically before the next model request.",
+            run_header(run_id, definition.as_deref(), "running"),
+            duration_ms(*started)
+        ),
+        RunStatus::Terminal(terminal) => render_terminal_status(run_id, terminal),
+    }
+}
+
+fn render_sync_result(terminal: &TerminalRun) -> Result<String, ToolError> {
+    match &terminal.outcome {
+        TaskOutcome::Success { result } => Ok(result.clone().unwrap_or_default()),
+        TaskOutcome::Interrupted => Err(ToolError::new("Subagent run was cancelled.")),
+        other => Err(ToolError::new(format!(
+            "Subagent run failed: {}",
+            outcome_detail(other)
+        ))),
+    }
+}
+
+fn running_handle(run_id: Uuid, definition: Option<&str>) -> String {
+    format!(
+        "Subagent run {run_id} (definition: {}) is running. Use SubagentSession with action \"status\", \"wait\", \"cancel\", or \"list\" and run_id {run_id} to manage it; its completion notification arrives before the next model request.",
+        definition.unwrap_or("unnamed")
+    )
+}
+
+struct RecoveredRun {
+    run_id: Uuid,
+    terminal: TerminalRun,
+    delivered: bool,
+}
+
+fn collect_recovered_runs(
+    parent_session_id: Uuid,
+    records: &[SessionRecord],
+    children: &HashMap<Uuid, ChildOutcome>,
+    delivered: &HashSet<Uuid>,
+) -> Vec<RecoveredRun> {
+    let (order, starts, finishes) = recorded_run_order(records);
+    let mut runs = Vec::new();
+    for run_id in order {
+        let start = starts.get(&run_id);
+        let finish = finishes.get(&run_id);
+        let child = children.get(&run_id);
+        let Some(meta) = recovered_meta(parent_session_id, start, finish, child) else {
+            continue;
+        };
+        let outcome = resolve_recovered_outcome(child, finish);
+        let duration_ms = finish
+            .map(|finish| finish.duration_ms)
+            .or_else(|| child.map(|child| child.duration_ms))
+            .unwrap_or(0);
+        let finished_at = finish.map_or(meta.started_at, |finish| finish.timestamp);
+        let delivered = delivered.contains(&run_id);
+        runs.push(RecoveredRun {
+            run_id,
+            terminal: TerminalRun {
+                meta,
+                outcome,
+                duration_ms,
+                finished_at,
+            },
+            delivered,
+        });
+    }
+    runs
+}
+
+fn recorded_run_order(
+    records: &[SessionRecord],
+) -> (
+    Vec<Uuid>,
+    HashMap<Uuid, SubagentStartData>,
+    HashMap<Uuid, SubagentFinishData>,
+) {
+    let mut order = Vec::new();
+    let mut starts = HashMap::new();
+    let mut finishes = HashMap::new();
+    for record in records {
+        match record {
+            SessionRecord::SubagentStart(data) => {
+                if let Ok(run_id) = Uuid::parse_str(&data.run_id)
+                    && let std::collections::hash_map::Entry::Vacant(entry) = starts.entry(run_id)
+                {
+                    order.push(run_id);
+                    entry.insert(data.clone());
+                }
+            },
+            SessionRecord::SubagentFinish(data) => {
+                let Ok(run_id) = Uuid::parse_str(&data.run_id) else {
+                    continue;
+                };
+                if !starts.contains_key(&run_id) && !order.contains(&run_id) {
+                    order.push(run_id);
+                }
+                finishes.insert(run_id, data.clone());
+            },
+            _ => {},
+        }
+    }
+    (order, starts, finishes)
+}
+
+fn recovered_meta(
+    parent_session_id: Uuid,
+    start: Option<&SubagentStartData>,
+    finish: Option<&SubagentFinishData>,
+    child: Option<&ChildOutcome>,
+) -> Option<RunMeta> {
+    let task_id = start
+        .map(|start| start.task_id.as_str())
+        .or_else(|| finish.map(|finish| finish.task_id.as_str()))?;
+    let parent_task_id = Uuid::parse_str(task_id).unwrap_or_else(|_| Uuid::nil());
+    let parent_tool_call_id = start
+        .map(|start| start.parent_tool_call_id.clone())
+        .or_else(|| finish.map(|finish| finish.parent_tool_call_id.clone()))
+        .or_else(|| child.and_then(|child| child.parent_tool_call_id.clone()))?;
+    let definition = start
+        .and_then(|start| start.definition.clone())
+        .or_else(|| finish.and_then(|finish| finish.definition.clone()))
+        .or_else(|| child.and_then(|child| child.definition.clone()));
+    let started_at = start
+        .map(|start| start.timestamp)
+        .or_else(|| finish.map(|finish| finish.timestamp))?;
+    Some(RunMeta {
+        parent_session_id,
+        parent_task_id,
+        parent_tool_call_id,
+        definition,
+        depth: 1,
+        started_at,
+        telemetry: None,
+    })
+}
+
+fn resolve_recovered_outcome(
+    child: Option<&ChildOutcome>,
+    finish: Option<&SubagentFinishData>,
+) -> TaskOutcome {
+    match (child, finish) {
+        (Some(child), None) => child.outcome.clone(),
+        (Some(child), Some(finish))
+            if finish.outcome == TaskCompleteSubtype::Success
+                && matches!(child.outcome, TaskOutcome::Success { .. }) =>
+        {
+            child.outcome.clone()
+        },
+        (_, Some(finish)) => {
+            TaskOutcome::from_status_and_error(finish.outcome, finish.error.clone())
+        },
+        (None, None) => TaskOutcome::Interrupted,
+    }
+}
+
+struct ChildOutcome {
+    outcome: TaskOutcome,
+    duration_ms: u64,
+    definition: Option<String>,
+    parent_tool_call_id: Option<String>,
+}
+
+struct ChildHeader {
+    parent_session_id: String,
+    parent_tool_call_id: Option<String>,
+    subagent: Option<String>,
+}
+
+fn discover_child_outcomes(parent_id: Uuid, data_dir: &DataDir) -> HashMap<Uuid, ChildOutcome> {
+    let mut outcomes = HashMap::new();
+    let parent = parent_id.to_string();
+    let Ok(entries) = std::fs::read_dir(data_dir.sessions_dir()) else {
+        return outcomes;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Some(run_id) = session_uuid_from_path(&path) else {
+            continue;
+        };
+        if run_id == parent_id {
+            continue;
+        }
+        let Some(header) = read_child_header(&path, &parent) else {
+            continue;
+        };
+        outcomes.insert(run_id, load_child_outcome(&path, &header));
+    }
+    outcomes
+}
+
+fn session_uuid_from_path(path: &Path) -> Option<Uuid> {
+    let stem = path.file_stem()?.to_str()?;
+    Uuid::parse_str(stem).ok()
+}
+
+fn read_child_header(path: &Path, parent_id: &str) -> Option<ChildHeader> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut line = String::new();
+    BufReader::new(file).read_line(&mut line).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&line).ok()?;
+    let header = ChildHeader {
+        parent_session_id: value
+            .get("parent_session_id")
+            .and_then(serde_json::Value::as_str)?
+            .to_string(),
+        parent_tool_call_id: value
+            .get("parent_tool_call_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        subagent: value
+            .get("subagent")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+    };
+    (header.parent_session_id == parent_id).then_some(header)
+}
+
+fn load_child_outcome(path: &Path, header: &ChildHeader) -> ChildOutcome {
+    let record = Session::load(path).ok().and_then(|session| {
+        session
+            .records
+            .into_iter()
+            .rev()
+            .find_map(|record| match record {
+                SessionRecord::TaskComplete(data) => Some((data.outcome, data.duration_ms)),
+                _ => None,
+            })
+    });
+    let (outcome, duration_ms) = record.unwrap_or((TaskOutcome::Interrupted, 0));
+    ChildOutcome {
+        outcome,
+        duration_ms,
+        definition: header.subagent.clone(),
+        parent_tool_call_id: header.parent_tool_call_id.clone(),
+    }
+}
+
+enum DeliveryCall {
+    SessionWaitOrCancel { run_id: Uuid },
+    Subagent,
+}
+
+fn scan_delivery_markers(
+    records: &[SessionRecord],
+    data_dir: &DataDir,
+    parent_id: Uuid,
+) -> HashSet<Uuid> {
+    let mut scan = DeliveryScan::default();
+    for record in records {
+        scan.observe(record, data_dir, parent_id);
+    }
+    scan.delivered
+}
+
+#[derive(Default)]
+struct DeliveryScan {
+    delivered: HashSet<Uuid>,
+    calls: HashMap<String, DeliveryCall>,
+    runs_by_call: HashMap<String, Uuid>,
+}
+
+impl DeliveryScan {
+    fn observe(&mut self, record: &SessionRecord, data_dir: &DataDir, parent_id: Uuid) {
+        match record {
+            SessionRecord::SubagentStart(data) => self.record_start(data),
+            SessionRecord::FunctionCall(call) => {
+                if let Some(info) = classify_delivery_call(call) {
+                    self.calls.insert(call.call_id.clone(), info);
+                }
+            },
+            SessionRecord::FunctionCallOutput(output) => record_delivered_output(
+                output,
+                self.calls.get(&output.call_id),
+                &self.runs_by_call,
+                data_dir,
+                parent_id,
+                &mut self.delivered,
+            ),
+            SessionRecord::Message(data) => self.record_message(data),
+            _ => {},
+        }
+    }
+
+    fn record_start(&mut self, data: &SubagentStartData) {
+        if let Ok(run_id) = Uuid::parse_str(&data.run_id) {
+            self.runs_by_call
+                .insert(data.parent_tool_call_id.clone(), run_id);
+        }
+    }
+
+    fn record_message(&mut self, data: &MessageData) {
+        if data.origin == Some(MessageOrigin::Agent)
+            && let Some(run_id) = parse_completion_marker(&data.content)
+        {
+            self.delivered.insert(run_id);
+        }
+    }
+}
+
+fn classify_delivery_call(call: &crate::types::session::FunctionCallData) -> Option<DeliveryCall> {
+    match call.name.as_str() {
+        SUBAGENT_NAME => Some(DeliveryCall::Subagent),
+        SUBAGENT_SESSION_NAME => classify_session_call(&call.arguments),
+        _ => None,
+    }
+}
+
+fn classify_session_call(arguments: &str) -> Option<DeliveryCall> {
+    let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    let action = value.get("action")?.as_str()?;
+    if !matches!(action, "wait" | "cancel") {
+        return None;
+    }
+    let run_id = Uuid::parse_str(value.get("run_id")?.as_str()?).ok()?;
+    Some(DeliveryCall::SessionWaitOrCancel { run_id })
+}
+
+fn record_delivered_output(
+    output: &FunctionCallOutputData,
+    call: Option<&DeliveryCall>,
+    runs_by_call: &HashMap<String, Uuid>,
+    data_dir: &DataDir,
+    parent_id: Uuid,
+    delivered: &mut HashSet<Uuid>,
+) {
+    let Some(call) = call else {
+        return;
+    };
+    let text = function_output_text(output, data_dir, parent_id);
+    if text.starts_with("result unknown:") {
+        return;
+    }
+    match call {
+        DeliveryCall::SessionWaitOrCancel { run_id } => {
+            if output_reports_terminal(&text) {
+                delivered.insert(*run_id);
+            }
+        },
+        DeliveryCall::Subagent => {
+            if let Some(run_id) = runs_by_call.get(&output.call_id)
+                && !text.contains(&run_id.to_string())
+            {
+                delivered.insert(*run_id);
+            }
+        },
+    }
+}
+
+fn function_output_text(
+    output: &FunctionCallOutputData,
+    data_dir: &DataDir,
+    parent_id: Uuid,
+) -> String {
+    if !output.output.is_empty() {
+        return output.output.clone();
+    }
+    let Some(content_id) = output.content_id.as_deref() else {
+        return String::new();
+    };
+    let Ok(id) = ContentId::parse(content_id) else {
+        return String::new();
+    };
+    data_dir
+        .session_blob_store(parent_id)
+        .read_verified(&id)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .unwrap_or_default()
+}
+
+fn output_reports_terminal(text: &str) -> bool {
+    const TERMINAL_LABELS: &[&str] = &[
+        "success",
+        "error_during_execution",
+        "error_output_schema",
+        "interrupted",
+        "cut_off",
+        "limit_exceeded",
+    ];
+    let Some((_, rest)) = text.split_once(": status ") else {
+        return false;
+    };
+    let label: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_lowercase() || *c == '_')
+        .collect();
+    label != "running" && TERMINAL_LABELS.contains(&label.as_str())
+}
+
+fn parse_completion_marker(content: &str) -> Option<Uuid> {
+    let rest = content.strip_prefix("[Subagent completion] run_id: ")?;
+    Uuid::parse_str(rest.split(';').next()?.trim()).ok()
 }
 
 /// Execute one `Subagent` tool call from the invoking agent's dispatch scope.
@@ -683,6 +1632,8 @@ pub async fn execute_tool(
     scope: SpawnScope,
     agent: Option<String>,
     prompt: String,
+    background: bool,
+    timeout: Duration,
 ) -> Result<String, ToolError> {
     if scope.depth() > 0 {
         return Err(ToolError::new(
@@ -699,7 +1650,48 @@ pub async fn execute_tool(
             "The subagent runtime is no longer available.",
         ));
     };
-    Box::pin(runtime.run_tool(context, scope, agent, prompt)).await
+    Box::pin(runtime.run_tool(context, scope, agent, prompt, background, timeout)).await
+}
+
+/// Action requested by one `SubagentSession` tool call.
+pub enum SubagentSessionAction {
+    Status { run_id: Uuid },
+    Wait { run_id: Uuid, timeout: Duration },
+    Cancel { run_id: Uuid },
+    List,
+}
+
+/// Execute one `SubagentSession` tool call from the invoking agent's scope.
+pub async fn execute_session_tool(
+    scope: SpawnScope,
+    action: SubagentSessionAction,
+) -> Result<String, ToolError> {
+    if scope.depth() > 0 {
+        return Err(ToolError::new(
+            "Subagent control is not available inside a subagent child.",
+        ));
+    }
+    let Some(supervisor) = scope.supervisor() else {
+        return Err(ToolError::new(
+            "Subagent control is not available without a live session runtime.",
+        ));
+    };
+    let Some(runtime) = supervisor.runtime() else {
+        return Err(ToolError::new(
+            "The subagent runtime is no longer available.",
+        ));
+    };
+    let parent_session_id = supervisor.parent_session_id();
+    match action {
+        SubagentSessionAction::Status { run_id } => runtime.status_run(parent_session_id, run_id),
+        SubagentSessionAction::Wait { run_id, timeout } => {
+            Box::pin(runtime.wait_run(parent_session_id, run_id, timeout)).await
+        },
+        SubagentSessionAction::Cancel { run_id } => {
+            Box::pin(runtime.cancel_run(parent_session_id, run_id)).await
+        },
+        SubagentSessionAction::List => Ok(runtime.list_runs(parent_session_id)),
+    }
 }
 
 enum ChildTurn {
@@ -707,34 +1699,42 @@ enum ChildTurn {
     Cancelled,
 }
 
-struct RunRegistration<'a> {
-    runtime: &'a SubagentRuntime,
+struct RunGuard {
+    runtime: Arc<SubagentRuntime>,
     run_id: Uuid,
     active: bool,
 }
 
-impl RunRegistration<'_> {
-    fn finish(mut self, outcome: RunOutcome) {
+impl RunGuard {
+    fn finish(mut self, outcome: TaskOutcome, duration_ms: u64) {
         self.active = false;
-        self.runtime.finish_run(self.run_id, outcome);
+        self.runtime.finish_run(self.run_id, outcome, duration_ms);
     }
 }
 
-impl Drop for RunRegistration<'_> {
+impl Drop for RunGuard {
     fn drop(&mut self) {
         if self.active {
-            self.runtime.finish_run(self.run_id, RunOutcome::Cancelled);
+            self.runtime.finish_run(
+                self.run_id,
+                TaskOutcome::ErrorDuringExecution {
+                    error: "Subagent run task ended unexpectedly.".to_string(),
+                },
+                0,
+            );
         }
     }
 }
 
 impl SubagentRuntime {
     async fn run_tool(
-        &self,
+        self: &Arc<Self>,
         parent_context: Arc<ToolContext>,
         scope: SpawnScope,
         agent: Option<String>,
         prompt: String,
+        background: bool,
+        timeout: Duration,
     ) -> Result<String, ToolError> {
         let selection = self
             .blueprint
@@ -742,42 +1742,95 @@ impl SubagentRuntime {
             .select(agent.as_deref())
             .map_err(|error| ToolError::new(error.to_string()))?;
         let target = self.blueprint.resolve_child_target(selection)?;
-        let Some((run_id, cancel)) = scope
-            .supervisor()
-            .and_then(|supervisor| supervisor.begin_child_run(scope.parent_task_id()))
-        else {
-            return Err(ToolError::new(
-                "The subagent runtime is no longer available.",
-            ));
+        let definition = target.definition_name.clone();
+        let run_id = self.spawn_child(parent_context, &scope, target, prompt);
+        if background || !self.wait_for_terminal(run_id, timeout).await {
+            return Ok(running_handle(run_id, definition.as_deref()));
+        }
+        self.consume_pending(run_id);
+        let Some(terminal) = self.terminal_snapshot(run_id) else {
+            return Ok(running_handle(run_id, definition.as_deref()));
         };
-        let registration = RunRegistration {
-            runtime: self,
+        render_sync_result(&terminal)
+    }
+
+    fn spawn_child(
+        self: &Arc<Self>,
+        parent_context: Arc<ToolContext>,
+        scope: &SpawnScope,
+        target: ChildTarget,
+        prompt: String,
+    ) -> Uuid {
+        let meta = RunMeta {
+            parent_session_id: scope.parent_session_id(),
+            parent_task_id: scope.parent_task_id(),
+            parent_tool_call_id: scope.tool_call_id().to_owned(),
+            definition: target.definition_name.clone(),
+            depth: scope.depth().saturating_add(1),
+            started_at: Timestamp::now(),
+            telemetry: self.sink_snapshot().telemetry,
+        };
+        let (run_id, cancel) = self.register_live(meta.clone());
+        self.emit_start(run_id, &meta);
+        let runtime = Arc::clone(self);
+        let scope = scope.clone();
+        tokio::spawn(async move {
+            runtime
+                .run_spawned_child(run_id, scope, target, prompt, parent_context, cancel)
+                .await;
+        });
+        run_id
+    }
+
+    async fn run_spawned_child(
+        self: Arc<Self>,
+        run_id: Uuid,
+        scope: SpawnScope,
+        target: ChildTarget,
+        prompt: String,
+        parent_context: Arc<ToolContext>,
+        cancel: watch::Receiver<bool>,
+    ) {
+        let guard = RunGuard {
+            runtime: Arc::clone(&self),
             run_id,
             active: true,
         };
-        let (result, outcome) = Box::pin(self.run_registered_child(
-            run_id,
-            cancel,
-            &scope,
-            &target,
-            &parent_context,
-            prompt,
-        ))
-        .await;
-        registration.finish(outcome);
-        result
+        let started = Instant::now();
+        let outcome = self
+            .execute_child(run_id, &scope, &target, &prompt, &parent_context, cancel)
+            .await;
+        guard.finish(outcome, duration_ms(started));
     }
 
-    async fn run_registered_child(
+    async fn execute_child(
         &self,
         run_id: Uuid,
+        scope: &SpawnScope,
+        target: &ChildTarget,
+        prompt: &str,
+        parent_context: &ToolContext,
         cancel: watch::Receiver<bool>,
+    ) -> TaskOutcome {
+        let task_id = Uuid::new_v4();
+        let mut agent = match self.build_ready_child(run_id, task_id, scope, target, parent_context)
+        {
+            Ok(agent) => agent,
+            Err(outcome) => return outcome,
+        };
+        let started = Instant::now();
+        let turn = run_child_turn(&mut agent, prompt.to_owned(), cancel).await;
+        finish_child_turn(&mut agent, turn, duration_ms(started))
+    }
+
+    fn build_ready_child(
+        &self,
+        run_id: Uuid,
+        task_id: Uuid,
         scope: &SpawnScope,
         target: &ChildTarget,
         parent_context: &ToolContext,
-        prompt: String,
-    ) -> (Result<String, ToolError>, RunOutcome) {
-        let task_id = Uuid::new_v4();
+    ) -> Result<Agent, TaskOutcome> {
         let built = self.blueprint.build_child_agent(&ChildAgentRequest {
             run_id,
             task_id,
@@ -786,40 +1839,33 @@ impl SubagentRuntime {
             parent_context,
             parent_tools: scope.available_tools(),
         });
-        let agent = match built {
-            Ok(agent) => agent,
-            Err(error) => {
-                return (Err(child_setup_error("build", &error)), RunOutcome::Failed);
-            },
-        };
+        let agent = built.map_err(|error| setup_failure("build", &error))?;
         let system_prompt = agent
             .leading_prompt_messages()
             .into_iter()
             .next()
             .map(|(_, content)| content);
         let session = self.child_session(run_id, scope, target, system_prompt);
-        let (mut agent, writer) = match self.attach_child_persistence(agent, &session) {
-            Ok(pair) => pair,
-            Err(error) => {
-                return (
-                    Err(child_setup_error("session setup", &error)),
-                    RunOutcome::Failed,
-                );
-            },
-        };
+        let (mut agent, writer) = self
+            .attach_child_persistence(agent, &session)
+            .map_err(|error| setup_failure("session setup", &error))?;
         self.attach_child_telemetry(&mut agent, &session);
-        let mut agent =
-            match self.attach_child_hooks(agent, &session, task_id, writer.as_ref(), target) {
-                Ok(agent) => agent,
-                Err(error) => {
-                    return (
-                        Err(child_setup_error("hook setup", &error)),
-                        RunOutcome::Failed,
-                    );
-                },
-            };
-        self.run_child_task(&mut agent, task_id, prompt, cancel)
-            .await
+        let mut agent = self
+            .attach_child_hooks(agent, &session, task_id, writer.as_ref(), target)
+            .map_err(|error| setup_failure("hook setup", &error))?;
+        agent.begin_task(task_id, None);
+        agent
+            .emit_stable_prompt_context_records()
+            .map_err(|error| setup_failure("prompt setup", &error))?;
+        let emit = agent.emit_task_start_record();
+        if !emit.recorded || emit.result.is_err() {
+            let error = emit
+                .result
+                .err()
+                .unwrap_or_else(|| anyhow::anyhow!("child task_start was not recorded"));
+            return Err(setup_failure("task start", &error));
+        }
+        Ok(agent)
     }
 
     fn child_session(
@@ -943,36 +1989,6 @@ impl SubagentRuntime {
         };
         Ok(agent.with_hook_runner(runner))
     }
-
-    async fn run_child_task(
-        &self,
-        agent: &mut Agent,
-        task_id: Uuid,
-        prompt: String,
-        mut cancel: watch::Receiver<bool>,
-    ) -> (Result<String, ToolError>, RunOutcome) {
-        let started = Instant::now();
-        agent.begin_task(task_id, None);
-        if let Err(error) = agent.emit_stable_prompt_context_records() {
-            return (
-                Err(child_setup_error("prompt setup", &error)),
-                RunOutcome::Failed,
-            );
-        }
-        let emit = agent.emit_task_start_record();
-        if !emit.recorded || emit.result.is_err() {
-            let error = emit
-                .result
-                .err()
-                .unwrap_or_else(|| anyhow::anyhow!("child task_start was not recorded"));
-            return (
-                Err(child_setup_error("task start", &error)),
-                RunOutcome::Failed,
-            );
-        }
-        let turn = run_child_turn(agent, prompt, &mut cancel).await;
-        finish_child_turn(agent, turn, duration_ms(started))
-    }
 }
 
 fn child_hook_sink(
@@ -995,7 +2011,7 @@ fn child_hook_sink(
 async fn run_child_turn(
     agent: &mut Agent,
     prompt: String,
-    cancel: &mut watch::Receiver<bool>,
+    mut cancel: watch::Receiver<bool>,
 ) -> ChildTurn {
     if *cancel.borrow() {
         return ChildTurn::Cancelled;
@@ -1007,11 +2023,7 @@ async fn run_child_turn(
     }
 }
 
-fn finish_child_turn(
-    agent: &mut Agent,
-    turn: ChildTurn,
-    duration_ms: u64,
-) -> (Result<String, ToolError>, RunOutcome) {
+fn finish_child_turn(agent: &mut Agent, turn: ChildTurn, duration_ms: u64) -> TaskOutcome {
     match turn {
         ChildTurn::Cancelled => {
             record_task_complete_best_effort(agent, TaskOutcome::Interrupted, duration_ms);
@@ -1020,10 +2032,7 @@ fn finish_child_turn(
                 duration_ms,
                 Some("Subagent run cancelled".to_string()),
             );
-            (
-                Err(ToolError::new("Subagent run was cancelled.")),
-                RunOutcome::Cancelled,
-            )
+            TaskOutcome::Interrupted
         },
         ChildTurn::Completed(Ok(text)) => match agent.emit_task_complete_record(
             TaskOutcome::Success {
@@ -1033,7 +2042,7 @@ fn finish_child_turn(
         ) {
             Ok(()) => {
                 agent.emit_session_summary_telemetry(true, duration_ms, None);
-                (Ok(text), RunOutcome::Completed)
+                TaskOutcome::Success { result: Some(text) }
             },
             Err(error) => {
                 agent.emit_session_summary_telemetry(
@@ -1041,23 +2050,17 @@ fn finish_child_turn(
                     duration_ms,
                     Some(child_summary_error(&error)),
                 );
-                (
-                    Err(ToolError::new(format!(
-                        "Subagent task completion failed: {error:#}"
-                    ))),
-                    RunOutcome::Failed,
-                )
+                TaskOutcome::ErrorDuringExecution {
+                    error: format!("Subagent task completion failed: {error:#}"),
+                }
             },
         },
         ChildTurn::Completed(Err(error)) => {
             let outcome = child_task_outcome(&error);
             let summary = child_summary_error(&error);
-            record_task_complete_best_effort(agent, outcome, duration_ms);
+            record_task_complete_best_effort(agent, outcome.clone(), duration_ms);
             agent.emit_session_summary_telemetry(false, duration_ms, Some(summary));
-            (
-                Err(ToolError::new(format!("Subagent run failed: {error:#}"))),
-                RunOutcome::Failed,
-            )
+            outcome
         },
     }
 }
@@ -1100,8 +2103,10 @@ fn child_summary_error(error: &anyhow::Error) -> String {
     error.to_string()
 }
 
-fn child_setup_error(phase: &str, error: &anyhow::Error) -> ToolError {
-    ToolError::new(format!("Subagent {phase} failed: {error:#}"))
+fn setup_failure(phase: &str, error: &anyhow::Error) -> TaskOutcome {
+    TaskOutcome::ErrorDuringExecution {
+        error: format!("Subagent {phase} failed: {error:#}"),
+    }
 }
 
 fn duration_ms(started: Instant) -> u64 {
@@ -1117,7 +2122,7 @@ pub struct SubagentSupervisor {
 }
 
 impl SubagentSupervisor {
-    const fn parent_session_id(&self) -> Uuid {
+    pub(super) const fn parent_session_id(&self) -> Uuid {
         self.parent_session_id
     }
 
@@ -1129,21 +2134,7 @@ impl SubagentSupervisor {
         self.runtime.strong_count() > 0
     }
 
-    /// Register a direct child run under this handle's bound session.
-    ///
-    /// Returns `None` once the owning runtime is gone, so a stale handle
-    /// cannot spawn work after session teardown.
-    #[must_use]
-    pub fn begin_child_run(&self, parent_task_id: Uuid) -> Option<(Uuid, watch::Receiver<bool>)> {
-        let runtime = self.runtime.upgrade()?;
-        Some(runtime.begin_run(
-            self.parent_session_id,
-            parent_task_id,
-            self.depth.saturating_add(1),
-        ))
-    }
-
-    fn runtime(&self) -> Option<Arc<SubagentRuntime>> {
+    pub(super) fn runtime(&self) -> Option<Arc<SubagentRuntime>> {
         self.runtime.upgrade()
     }
 }

@@ -706,7 +706,7 @@
         },
         "origin": {
           "type": "string",
-          "enum": ["user", "synthetic"]
+          "enum": ["user", "synthetic", "agent"]
         },
         "skill_read": {
           "$ref": "#/$defs/skill_read"
@@ -1042,6 +1042,11 @@
         "undelivered": {
           "type": "boolean",
           "description": "Audit-only flag for an accepted user prompt whose attachments never reached a provider request. Absent on every message that entered conversation history."
+        },
+        "origin": {
+          "type": "string",
+          "enum": ["user", "synthetic", "agent"],
+          "description": "Who authored a Cake-added message. Absent on ordinary messages and on records written before provenance existed; agent marks context added on behalf of a delegated agent, such as a subagent completion notification."
         }
       },
       "additionalProperties": true
@@ -1694,6 +1699,79 @@
       },
       "additionalProperties": true
     },
+    "subagent_start": {
+      "type": "object",
+      "description": "One child agent run dispatched from this parent session. Additive: emitted on the parent stream and persisted to the parent session; child conversation records stay in the child session.",
+      "required": ["type", "session_id", "task_id", "run_id", "parent_tool_call_id", "timestamp"],
+      "properties": {
+        "type": {
+          "const": "subagent_start"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "string",
+          "description": "Child session UUID identifying the run."
+        },
+        "definition": {
+          "type": "string",
+          "description": "Selected [subagents.<name>] definition; absent for an unnamed spawn."
+        },
+        "parent_tool_call_id": {
+          "type": "string"
+        },
+        "timestamp": {
+          "$ref": "#/$defs/timestamp"
+        }
+      },
+      "additionalProperties": true
+    },
+    "subagent_finish": {
+      "type": "object",
+      "description": "Terminal record for one child agent run, including completions during serve idle periods and cancelled runs drained at teardown. task_id names the originating parent task even after the active task changes.",
+      "required": ["type", "session_id", "task_id", "run_id", "parent_tool_call_id", "outcome", "duration_ms", "timestamp"],
+      "properties": {
+        "type": {
+          "const": "subagent_finish"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "string",
+          "description": "Child session UUID identifying the run."
+        },
+        "definition": {
+          "type": "string",
+          "description": "Selected [subagents.<name>] definition; absent for an unnamed spawn."
+        },
+        "parent_tool_call_id": {
+          "type": "string"
+        },
+        "outcome": {
+          "type": "string",
+          "enum": ["success", "error_during_execution", "error_output_schema", "interrupted", "cut_off", "limit_exceeded"]
+        },
+        "error": {
+          "type": "string"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "timestamp": {
+          "$ref": "#/$defs/timestamp"
+        }
+      },
+      "additionalProperties": true
+    },
     "replay_error": {
       "type": "object",
       "description": "Replay-only failure record emitted before cake replay exits non-zero. Never emitted by live streams or persisted.",
@@ -1746,6 +1824,8 @@
               "compaction_start",
               "compaction_end",
               "turn_usage",
+              "subagent_start",
+              "subagent_finish",
               "replay_error"
             ]
           }
@@ -1782,6 +1862,12 @@
         },
         {
           "$ref": "#/$defs/turn_usage"
+        },
+        {
+          "$ref": "#/$defs/subagent_start"
+        },
+        {
+          "$ref": "#/$defs/subagent_finish"
         },
         {
           "$ref": "#/$defs/compaction"
@@ -1849,6 +1935,12 @@
           "$ref": "#/$defs/turn_usage"
         },
         {
+          "$ref": "#/$defs/subagent_start"
+        },
+        {
+          "$ref": "#/$defs/subagent_finish"
+        },
+        {
           "$ref": "#/$defs/replay_error"
         },
         {
@@ -1909,6 +2001,12 @@
         },
         {
           "$ref": "#/$defs/turn_usage"
+        },
+        {
+          "$ref": "#/$defs/subagent_start"
+        },
+        {
+          "$ref": "#/$defs/subagent_finish"
         },
         {
           "$ref": "#/$defs/replay_error"

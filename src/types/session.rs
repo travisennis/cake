@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::types::compaction::{
     CompactionData, CompactionEndData, CompactionStartData, CompactionStatus, CompactionTrigger,
-    RetainedConversationRecord,
+    MessageOrigin, RetainedConversationRecord,
 };
 use crate::types::context_identity::ContextIdentity;
 use crate::types::conversation::{
@@ -292,7 +292,10 @@ pub enum TaskCompleteSubtype {
 }
 
 impl TaskCompleteSubtype {
-    const fn label(self) -> &'static str {
+    /// Stable `snake_case` label shared by `task_complete` records, lifecycle
+    /// records, and model-visible subagent status strings.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Success => "success",
             Self::ErrorDuringExecution => "error_during_execution",
@@ -360,6 +363,59 @@ pub enum TaskOutcome {
 impl TaskOutcome {
     pub const fn is_error(&self) -> bool {
         !matches!(self, Self::Success { .. })
+    }
+
+    /// Model-visible status string for this outcome, matching the
+    /// `task_complete` subtype vocabulary.
+    #[must_use]
+    pub const fn status_label(&self) -> &'static str {
+        self.subtype().label()
+    }
+
+    /// The `task_complete` subtype this outcome serializes as.
+    #[must_use]
+    pub const fn subtype(&self) -> TaskCompleteSubtype {
+        match self {
+            Self::Success { .. } => TaskCompleteSubtype::Success,
+            Self::ErrorDuringExecution { .. } => TaskCompleteSubtype::ErrorDuringExecution,
+            Self::ErrorOutputSchema { .. } => TaskCompleteSubtype::ErrorOutputSchema,
+            Self::Interrupted => TaskCompleteSubtype::Interrupted,
+            Self::CutOff { .. } => TaskCompleteSubtype::CutOff,
+            Self::LimitExceeded { .. } => TaskCompleteSubtype::LimitExceeded,
+        }
+    }
+
+    /// Retained error or detail text for a non-success outcome.
+    #[must_use]
+    pub fn error_summary(&self) -> Option<&str> {
+        match self {
+            Self::Success { .. } | Self::Interrupted => None,
+            Self::ErrorDuringExecution { error } | Self::ErrorOutputSchema { error } => Some(error),
+            Self::CutOff { detail } | Self::LimitExceeded { detail, .. } => Some(detail),
+        }
+    }
+
+    /// Reconstruct a minimal outcome from a recorded subtype and error detail.
+    #[must_use]
+    pub fn from_status_and_error(subtype: TaskCompleteSubtype, error: Option<String>) -> Self {
+        match subtype {
+            TaskCompleteSubtype::Success => Self::Success { result: None },
+            TaskCompleteSubtype::ErrorDuringExecution => Self::ErrorDuringExecution {
+                error: error.unwrap_or_default(),
+            },
+            TaskCompleteSubtype::ErrorOutputSchema => Self::ErrorOutputSchema {
+                error: error.unwrap_or_default(),
+            },
+            TaskCompleteSubtype::Interrupted => Self::Interrupted,
+            TaskCompleteSubtype::CutOff => Self::CutOff {
+                detail: error.unwrap_or_default(),
+            },
+            TaskCompleteSubtype::LimitExceeded => Self::LimitExceeded {
+                limit: "unknown".to_string(),
+                detail: error.unwrap_or_default(),
+                result: None,
+            },
+        }
     }
 }
 
@@ -683,6 +739,12 @@ pub struct MessageData {
     /// history.
     #[serde(default, skip_serializing_if = "is_false")]
     pub undelivered: bool,
+    /// Who authored a Cake-added message. Absent for ordinary user, assistant,
+    /// developer, and tool messages and on records written before provenance
+    /// existed; `agent` marks context added on behalf of a delegated agent,
+    /// such as a subagent completion notification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<MessageOrigin>,
 }
 
 /// Deserialization twin for [`MessageData`].
@@ -703,6 +765,8 @@ struct MessageDataWire {
     images: Vec<ImagePart>,
     #[serde(default)]
     undelivered: bool,
+    #[serde(default)]
+    origin: Option<MessageOrigin>,
 }
 
 impl<'de> Deserialize<'de> for MessageData {
@@ -724,6 +788,7 @@ impl<'de> Deserialize<'de> for MessageData {
             timestamp: wire.timestamp,
             images: wire.images,
             undelivered: wire.undelivered,
+            origin: wire.origin,
         })
     }
 }
@@ -866,6 +931,53 @@ pub struct ReasoningData {
     pub content: Option<Vec<ReasoningContent>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<Timestamp>,
+}
+
+/// Shared data for `SubagentStart` lifecycle records.
+///
+/// Emitted on the parent stream and persisted to the parent session when a
+/// child run starts; child conversation records stay in the child session.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SubagentStartData {
+    /// Parent session that owns the run.
+    pub session_id: String,
+    /// Parent task active when the child was dispatched.
+    pub task_id: String,
+    /// Child session UUID identifying the run.
+    pub run_id: String,
+    /// Selected `[subagents.<name>]` definition, absent for unnamed spawns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<String>,
+    /// Parent tool-call ID that requested the run.
+    pub parent_tool_call_id: String,
+    pub timestamp: Timestamp,
+}
+
+/// Shared data for `SubagentFinish` lifecycle records.
+///
+/// Emitted on the parent stream and persisted to the parent session when a
+/// child run reaches a terminal outcome, including completions during idle
+/// serve periods and cancelled runs drained at teardown.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SubagentFinishData {
+    /// Parent session that owns the run.
+    pub session_id: String,
+    /// Originating parent task UUID, retained even after another task starts.
+    pub task_id: String,
+    /// Child session UUID identifying the run.
+    pub run_id: String,
+    /// Selected `[subagents.<name>]` definition, absent for unnamed spawns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<String>,
+    /// Parent tool-call ID that requested the run.
+    pub parent_tool_call_id: String,
+    /// Terminal outcome mapped from the child's `TaskOutcome`.
+    pub outcome: TaskCompleteSubtype,
+    /// Bounded error or detail text for a non-success outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub duration_ms: u64,
+    pub timestamp: Timestamp,
 }
 
 /// Shared data for `TaskComplete` records in both `StreamRecord` and `SessionRecord`.
@@ -1310,6 +1422,12 @@ pub enum SessionRecord {
     /// Per-attempt token usage for a main-agent provider attempt.
     TurnUsage(TurnUsageData),
 
+    /// A child agent run started from this parent session.
+    SubagentStart(SubagentStartData),
+
+    /// A child agent run reached a terminal outcome.
+    SubagentFinish(SubagentFinishData),
+
     /// One automatic or explicit compaction started summary generation.
     CompactionStart(CompactionStartData),
 
@@ -1470,6 +1588,8 @@ impl SessionRecord {
             | Self::TaskStart(TaskStartData { session_id, .. })
             | Self::TaskComplete(TaskCompleteData { session_id, .. })
             | Self::TurnUsage(TurnUsageData { session_id, .. })
+            | Self::SubagentStart(SubagentStartData { session_id, .. })
+            | Self::SubagentFinish(SubagentFinishData { session_id, .. })
             | Self::CompactionStart(CompactionStartData { session_id, .. })
             | Self::CompactionEnd(CompactionEndData { session_id, .. })
             | Self::Compaction(CompactionData { session_id, .. }) => Some(session_id),
@@ -1527,7 +1647,9 @@ impl SessionRecord {
             | Self::McpToolsActivated { .. }
             | Self::HookEvent(_)
             | Self::Reasoning(_)
-            | Self::TurnUsage(_) => SessionRecordEvent::Other,
+            | Self::TurnUsage(_)
+            | Self::SubagentStart(_)
+            | Self::SubagentFinish(_) => SessionRecordEvent::Other,
         }
     }
 }
@@ -2150,6 +2272,17 @@ pub enum StreamRecord {
     /// fields existed.
     TurnUsage(TurnUsageData),
 
+    /// A child agent run started from this parent session. Emitted on the
+    /// parent stream and persisted to the parent session when a run is
+    /// dispatched; child conversation records stay in the child session.
+    SubagentStart(SubagentStartData),
+
+    /// A child agent run reached a terminal outcome, including completions
+    /// during serve idle periods and cancelled runs drained at teardown. The
+    /// record names the originating parent task ID even after the active task
+    /// changes.
+    SubagentFinish(SubagentFinishData),
+
     /// Structured failure emitted by `cake replay` before the process exits
     /// non-zero, so stream-json parsers can learn why replay failed without
     /// waiting for the exit code. Never emitted by live streams.
@@ -2282,6 +2415,8 @@ fn session_record_from_stream_metadata(record: StreamRecord) -> SessionRecord {
         StreamRecord::CompactionStart(d) => SessionRecord::CompactionStart(d),
         StreamRecord::CompactionEnd(d) => SessionRecord::CompactionEnd(d),
         StreamRecord::TurnUsage(d) => SessionRecord::TurnUsage(d),
+        StreamRecord::SubagentStart(d) => SessionRecord::SubagentStart(d),
+        StreamRecord::SubagentFinish(d) => SessionRecord::SubagentFinish(d),
         StreamRecord::MessageDelta(_) | StreamRecord::MessageAborted(_) => {
             unreachable!("transient message stream records are never persisted to a session file")
         },
@@ -2383,6 +2518,8 @@ fn session_record_to_compaction_stream(record: SessionRecord) -> StreamRecord {
         SessionRecord::CompactionStart(d) => StreamRecord::CompactionStart(d),
         SessionRecord::CompactionEnd(d) => StreamRecord::CompactionEnd(d),
         SessionRecord::TurnUsage(d) => StreamRecord::TurnUsage(d),
+        SessionRecord::SubagentStart(d) => StreamRecord::SubagentStart(d),
+        SessionRecord::SubagentFinish(d) => StreamRecord::SubagentFinish(d),
         _ => unreachable!("only checkpoint and usage records reach this conversion"),
     }
 }
@@ -2450,6 +2587,8 @@ impl StreamRecord {
             | Self::MessageDelta(_)
             | Self::MessageAborted(_)
             | Self::TurnUsage(_)
+            | Self::SubagentStart(_)
+            | Self::SubagentFinish(_)
             | Self::ReplayError { .. } => {},
         }
     }
@@ -2484,6 +2623,7 @@ impl StreamRecord {
                 timestamp: *timestamp,
                 images: images.clone(),
                 undelivered: false,
+                origin: None,
             }),
             ConversationItem::FunctionCall {
                 id,
@@ -2581,7 +2721,9 @@ impl SessionRecord {
             | Self::TaskComplete(_)
             | Self::CompactionStart(_)
             | Self::CompactionEnd(_)
-            | Self::TurnUsage(_) => Vec::new(),
+            | Self::TurnUsage(_)
+            | Self::SubagentStart(_)
+            | Self::SubagentFinish(_) => Vec::new(),
         }
     }
 
@@ -2625,7 +2767,9 @@ impl SessionRecord {
             | Self::TaskComplete(_)
             | Self::CompactionStart(_)
             | Self::CompactionEnd(_)
-            | Self::TurnUsage(_) => {},
+            | Self::TurnUsage(_)
+            | Self::SubagentStart(_)
+            | Self::SubagentFinish(_) => {},
         }
         self.image_parts()
             .into_iter()
@@ -2662,7 +2806,9 @@ impl SessionRecord {
             | Self::Compaction(_)
             | Self::CompactionStart(_)
             | Self::CompactionEnd(_)
-            | Self::TurnUsage(_) => {},
+            | Self::TurnUsage(_)
+            | Self::SubagentStart(_)
+            | Self::SubagentFinish(_) => {},
         }
     }
 
@@ -2693,6 +2839,7 @@ impl SessionRecord {
                 timestamp,
                 images,
                 undelivered: _,
+                origin: _,
             }) => Some(ConversationItem::Message {
                 role: *role,
                 content: content.clone(),
@@ -2754,7 +2901,9 @@ impl SessionRecord {
             | Self::Compaction(_)
             | Self::CompactionStart(_)
             | Self::CompactionEnd(_)
-            | Self::TurnUsage(_) => None,
+            | Self::TurnUsage(_)
+            | Self::SubagentStart(_)
+            | Self::SubagentFinish(_) => None,
         }
     }
 }

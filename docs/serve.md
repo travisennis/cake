@@ -13,7 +13,7 @@ Startup inputs are fixed for the owner's lifetime: the working directory, enviro
 
 ## Transport
 
-stdout carries exactly one JSON object per line: serve control frames and the same task-scoped stream-json records a one-shot run emits. stderr carries diagnostics. Control frames are wire-only and are never written to the session file. Consumers must process records by `type`, preserve order, tolerate unknown optional fields and unknown frame types, and use prompt and task IDs for correlation. MCP status and reconnect frames are control frames like any other and may appear while a task is running, so dispatch every line by `type` rather than assuming only stream-json records occur between `task_start` and `task_complete`.
+stdout carries exactly one JSON object per line: serve control frames and the same task-scoped stream-json records a one-shot run emits. stderr carries diagnostics. Control frames are wire-only and are never written to the session file. Consumers must process records by `type`, preserve order, tolerate unknown optional fields and unknown frame types, and use prompt and task IDs for correlation. MCP status and reconnect frames are control frames like any other and may appear while a task is running, so dispatch every line by `type` rather than assuming only stream-json records occur between `task_start` and `task_complete`. Subagent lifecycle stream records follow the same rule: a child owned by the session may start inside a task, and its `subagent_finish` may also arrive while the owner is idle or during a later task, outside any task record sequence.
 
 A single control frame is limited to 64 MiB (excluding its newline); a line that exceeds that ceiling is a fatal input error (`input_failed`). The owner also bounds raw stdin buffering. The frame being read, raw frames waiting to be parsed, and the raw frame currently being admitted share a 64 MiB raw-input budget and a limit of 64 live raw frames, plus the stdin reader's fixed-size read buffer. The budget is at least one maximum-size frame, so any valid frame can be read. When the byte budget or live-frame limit is full, the owner stops reading stdin and applies backpressure to the client's writes until it drains buffered input. Buffered raw frames are discarded when the owner shuts down or the transport closes.
 
@@ -24,14 +24,14 @@ The [cake-serve/1 schema](schemas/cake-serve-1.schema.json) defines the known co
 The owner emits one `ready` frame after it has resolved configuration, loaded tools, MCP servers, skills, and hooks, and acquired the session lock.
 
 ```json
-{"type":"ready","protocol":"cake-serve","version":1,"session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","resumed":false,"cwd":"/work/project","features":["prompt_queue","keep_queue","prompt_cancelled","mcp_reconnect"]}
+{"type":"ready","protocol":"cake-serve","version":1,"session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","resumed":false,"cwd":"/work/project","features":["prompt_queue","keep_queue","prompt_cancelled","mcp_reconnect","subagent_lifecycle"]}
 ```
 
 - `session_id` is the session the owner will write.
 - `resumed` is true for `--session <UUID>` and false for `--session new`.
 - `cwd` is the session's working directory, not necessarily the process's original directory.
-- `features` lists additive capabilities. A client must ignore features it does not know and must not send a frame that needs a feature the owner omits. Known features are `prompt_queue` (the owner accepts a prompt while another is outstanding and reports it with `queued`), `keep_queue` (`interrupt.keep_queue: true` preserves accepted queued prompts), `prompt_cancelled` (the owner reports `prompt_cancelled` for an accepted prompt that never starts, including `setup_failed`), `mcp_reconnect` (the owner accepts `mcp_reconnect` for one known failed visible enabled MCP server and always answers with one `mcp_reconnect_result`), and `image_attachments` (present only when the selected model accepts image input; required to send `prompt.images`). The baseline `cake-serve/1` single-turn lifecycle --- `ready`, `prompt_accepted`, `task_start`, `task_complete`, `idle`, `serve_error`, `interrupt`, and `shutdown` --- does not require `prompt_queue`, `keep_queue`, or `prompt_cancelled` to connect; a
-  client that does not queue prompts must not require those features to be present, but must still handle `prompt_cancelled` when the owner advertises it.
+- `features` lists additive capabilities. A client must ignore features it does not know and must not send a frame that needs a feature the owner omits. Known features are `prompt_queue` (the owner accepts a prompt while another is outstanding and reports it with `queued`), `keep_queue` (`interrupt.keep_queue: true` preserves accepted queued prompts), `prompt_cancelled` (the owner reports `prompt_cancelled` for an accepted prompt that never starts, including `setup_failed`), `mcp_reconnect` (the owner accepts `mcp_reconnect` for one known failed visible enabled MCP server and always answers with one `mcp_reconnect_result`), `subagent_lifecycle` (the owner emits additive `subagent_start` and `subagent_finish` stream records for children owned by the session, including finishes while idle or during a later task), and `image_attachments` (present only when the selected model accepts image input; required to send `prompt.images`). The baseline `cake-serve/1` single-turn lifecycle ---
+  `ready`, `prompt_accepted`, `task_start`, `task_complete`, `idle`, `serve_error`, `interrupt`, and `shutdown` --- does not require `prompt_queue`, `keep_queue`, or `prompt_cancelled` to connect; a client that does not queue prompts must not require those features to be present, but must still handle `prompt_cancelled` when the owner advertises it.
 
 After `ready`, the owner publishes one `mcp_server_status` frame for each visible enabled MCP server, then is idle. Publishing status never starts a deferred server. The owner does not emit an initial `idle` frame.
 
@@ -73,7 +73,7 @@ An invalid image is rejected before `prompt_accepted` with a nonfatal `serve_err
 {"type":"interrupt","keep_queue":false}
 ```
 
-`interrupt` cancels the active task and returns the owner to idle. It clears queued prompts unless `keep_queue` is true. Reserved admissions that were never accepted are always cancelled at the interrupt boundary; `keep_queue` applies only to already accepted queued prompts. The owner remains usable.
+`interrupt` cancels the active task and returns the owner to idle. It cancels every live subagent child owned by the session, waiting for each terminal `subagent_finish` record within a bounded drain window, then cancels the active task. It clears queued prompts unless `keep_queue` is true. Reserved admissions that were never accepted are always cancelled at the interrupt boundary; `keep_queue` applies only to already accepted queued prompts. The owner remains usable.
 
 ### `mcp_reconnect`
 
@@ -93,7 +93,7 @@ Every accepted request receives exactly one terminal `mcp_reconnect_result` on a
 {"type":"shutdown"}
 ```
 
-`shutdown` cancels active work, reserved admissions, and queued prompts, and exits cleanly. End of stdin is equivalent to `shutdown`; in a terminal, Ctrl-D sends EOF. Ctrl-C sends SIGINT: active work is interrupted with an interrupted `task_complete`, and the process exits `130`.
+`shutdown` cancels active work, live subagent children, reserved admissions, and queued prompts, and exits cleanly. End of stdin is equivalent to `shutdown`; in a terminal, Ctrl-D sends EOF. Ctrl-C sends SIGINT: active work is interrupted with an interrupted `task_complete`, and the process exits `130`.
 
 Unknown or malformed frames are nonfatal. The owner reports `serve_error` with `fatal: false` and keeps the connection open.
 
@@ -191,6 +191,8 @@ Between `task_start` and `task_complete`, the owner emits the existing stream-js
 
 An interrupted task, a limit failure, or another failed batch can leave a recorded tool call without its output. Before the task closes and the owner returns to idle, the owner appends one synthetic failed `function_call_output` for each open call. Existing outputs are preserved and no tool is rerun; the output states that the result is unknown and that the tool may have changed files or external state. Each repair is persisted once, so the next provider request and a later resume see a complete exchange.
 
+`subagent_start` and `subagent_finish` follow the stream-json contract. A start and a finish that occurs while the task is active are emitted between `task_start` and `task_complete`. A child owned by the session owner survives the end of the task that started it, so its `subagent_finish` may arrive while the owner is idle or during a later task; the record keeps the originating `task_id` and `parent_tool_call_id` and stays outside any task record sequence. Completing a child never synthesizes a task boundary, starts a model request, or emits usage. While idle it also leaves the run's pending completion notification queued; the next prompt's first model request receives it automatically as a developer `message` with `origin: "agent"`.
+
 ## Lifecycle
 
 - `SessionStart` runs once, on the first prompt, with the existing `source`.
@@ -199,14 +201,15 @@ An interrupted task, a limit failure, or another failed batch can leave a record
 - Task IDs, hook payload task IDs, telemetry invocation IDs, task counters, permission denials, and request captures reset per task. History, activated skills, MCP connections, the prompt prefix, and the last context measurement are session-scoped and persist across tasks. A measurement survives the task boundary only while its model, tool registry revision, tool availability, and output-schema attachment still match and every covered item is still projected; checkpoint activation or an incompatible change discards it.
 - Tools and MCP connections are built once per owner. A configured server performs one handshake for the process, not one per task; a deferred server connects on demand and a failed connection is reused rather than retried per task. An explicit `mcp_reconnect` retries one known failed visible enabled server with its preserved startup definition and updates tool inventory at the next safe turn boundary. Reconnect never rewrites the active or queued prompt, replays a tool call, or changes configuration, environment, trust, or tool selection; restart the owner to change those.
 - Hooks are loaded once. A changed hook file requires a restart.
+- Subagent children are owned by the session owner rather than by one task. A child started from a task keeps running after that task completes, across idle periods and later tasks, until it finishes, is cancelled through `SubagentSession`, or an interrupt, shutdown, signal, EOF, or transport close cancels every live child and waits for each terminal `subagent_finish` record. Completion notifications are delivered automatically inside the next task before its first model request; a completion while idle is recorded and retained without waking the model.
 
 ## Interrupt, shutdown, and failure ordering
 
 A normal task emits `task_complete` then `idle`.
 
-An `interrupt` emits the active task's interrupted `task_complete`, then a `prompt_cancelled` for every queued prompt it clears and every cancelled reservation, then `idle`. With `keep_queue: true` it emits no queue cancellations (reserved admissions are still cancelled) and starts the next queued prompt after `idle`.
+An `interrupt` cancels every live subagent child first --- emitting each terminal `subagent_finish` within a bounded drain window, with any remainder recorded as interrupted --- then emits the active task's interrupted `task_complete`, then a `prompt_cancelled` for every queued prompt it clears and every cancelled reservation, then `idle`. With `keep_queue: true` it emits no queue cancellations (reserved admissions are still cancelled) and starts the next queued prompt after `idle`.
 
-A `shutdown` frame or EOF with active work emits an interrupted `task_complete`, then `prompt_cancelled` for queued prompts and cancelled reservations, then `idle`, then any `SessionEnd` hook records, then exits `0`. A signal takes the same path with `SessionEnd(interrupted)` and exits `130`. A fatal failure emits a fatal `serve_error`, attempts `SessionEnd(error)`, and exits nonzero.
+A `shutdown` frame or EOF with active work cancels every live child and emits its terminal `subagent_finish`, emits an interrupted `task_complete`, then `prompt_cancelled` for queued prompts and cancelled reservations, then `idle`, then any `SessionEnd` hook records, then exits `0`. An idle shutdown or EOF cancels live children the same way, so their terminal records precede `SessionEnd`. A signal takes the same path with `SessionEnd(interrupted)` and exits `130`. A fatal failure emits a fatal `serve_error`, attempts `SessionEnd(error)`, and exits nonzero.
 
 Reserved admissions that were never accepted are cancelled with the boundary's reason on every interrupt, shutdown, EOF, signal, or read failure, regardless of `keep_queue`; only already accepted queued prompts observe `keep_queue: true`. Late admission results from an earlier cancellation epoch are discarded (see [Prompt admission](#prompt-admission)).
 
@@ -219,7 +222,7 @@ The process exit is the lock-release boundary. A crashed owner releases the lock
 Startup and one task:
 
 ```json
-{"type":"ready","protocol":"cake-serve","version":1,"session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","resumed":false,"cwd":"/work/project","features":["prompt_queue","keep_queue","prompt_cancelled","mcp_reconnect"]}
+{"type":"ready","protocol":"cake-serve","version":1,"session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","resumed":false,"cwd":"/work/project","features":["prompt_queue","keep_queue","prompt_cancelled","mcp_reconnect","subagent_lifecycle"]}
 {"type":"prompt","id":"p1","content":"Summarize the build failure."}
 {"type":"prompt_accepted","id":"p1"}
 {"type":"task_start","session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","task_id":"8a2b1c4d-6e7f-4a90-8b1c-2d3e4f5a6b7c","prompt_id":"p1","timestamp":"2026-12-12T12:00:00Z"}
@@ -231,7 +234,7 @@ Startup and one task:
 MCP status and reconnect:
 
 ```json
-{"type":"ready","protocol":"cake-serve","version":1,"session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","resumed":false,"cwd":"/work/project","features":["prompt_queue","keep_queue","prompt_cancelled","mcp_reconnect"]}
+{"type":"ready","protocol":"cake-serve","version":1,"session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","resumed":false,"cwd":"/work/project","features":["prompt_queue","keep_queue","prompt_cancelled","mcp_reconnect","subagent_lifecycle"]}
 {"type":"mcp_server_status","server":"fixture","state":"ready"}
 {"type":"mcp_server_status","server":"xapi","state":"unavailable","reason":"initialize_timeout","hint":"Run xurl auth login"}
 {"type":"mcp_reconnect","server":"xapi"}
@@ -244,7 +247,7 @@ A failed reconnect whose state, reason, and hint are unchanged emits only the te
 Image attachment (requires `image_attachments`):
 
 ```json
-{"type":"ready","protocol":"cake-serve","version":1,"session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","resumed":false,"cwd":"/work/project","features":["prompt_queue","keep_queue","prompt_cancelled","mcp_reconnect","image_attachments"]}
+{"type":"ready","protocol":"cake-serve","version":1,"session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","resumed":false,"cwd":"/work/project","features":["prompt_queue","keep_queue","prompt_cancelled","mcp_reconnect","subagent_lifecycle","image_attachments"]}
 {"type":"prompt","id":"p6","content":"What is wrong in this screenshot?","images":[{"type":"path","path":"/work/shot.png"}]}
 {"type":"prompt_accepted","id":"p6"}
 {"type":"task_start","session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","task_id":"8a2b1c4d-6e7f-4a90-8b1c-2d3e4f5a6b7c","prompt_id":"p6","timestamp":"2026-12-12T12:05:00Z"}
@@ -255,6 +258,22 @@ Image attachment (requires `image_attachments`):
 ```
 
 The user `message` record echoes the accepted images inline, as stream-json does for tool images. The session file stores the same images through the ordinary payload-blob path.
+
+Subagent lifecycle while idle (requires `subagent_lifecycle`):
+
+```json
+{"type":"ready","protocol":"cake-serve","version":1,"session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","resumed":false,"cwd":"/work/project","features":["prompt_queue","keep_queue","prompt_cancelled","mcp_reconnect","subagent_lifecycle"]}
+{"type":"prompt","id":"p8","content":"Start a review in the background."}
+{"type":"prompt_accepted","id":"p8"}
+{"type":"task_start","session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","task_id":"8a2b1c4d-6e7f-4a90-8b1c-2d3e4f5a6b7c","prompt_id":"p8","timestamp":"2026-12-12T12:00:00Z"}
+{"type":"subagent_start","session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","task_id":"8a2b1c4d-6e7f-4a90-8b1c-2d3e4f5a6b7c","run_id":"44444444-4444-4444-8444-444444444444","definition":"reviewer","parent_tool_call_id":"call-subagent-1","timestamp":"2026-12-12T12:00:02Z"}
+{"type":"message","role":"assistant","content":"Started a background review."}
+{"type":"task_complete","subtype":"success","duration_ms":900,"turn_count":2,"tool_call_count":1,"session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","task_id":"8a2b1c4d-6e7f-4a90-8b1c-2d3e4f5a6b7c","usage":{"input_tokens":200,"output_tokens":30,"total_tokens":230}}
+{"type":"idle","last_task_id":"8a2b1c4d-6e7f-4a90-8b1c-2d3e4f5a6b7c","outcome":"success"}
+{"type":"subagent_finish","session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","task_id":"8a2b1c4d-6e7f-4a90-8b1c-2d3e4f5a6b7c","run_id":"44444444-4444-4444-8444-444444444444","definition":"reviewer","parent_tool_call_id":"call-subagent-1","outcome":"success","duration_ms":5200,"timestamp":"2026-12-12T12:00:07Z"}
+```
+
+The finish arrives after `idle` with the originating `task_id`. No `task_start`, `task_complete`, model request, or usage record is emitted for the completion; the pending notification is delivered in the next task before its first provider request.
 
 Queueing while a task runs:
 
@@ -303,7 +322,7 @@ Shutdown:
 Resume:
 
 ```json
-{"type":"ready","protocol":"cake-serve","version":1,"session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","resumed":true,"cwd":"/work/project","features":["prompt_queue","keep_queue","prompt_cancelled","mcp_reconnect"]}
+{"type":"ready","protocol":"cake-serve","version":1,"session_id":"3d1f0a7e-0e5b-4f3f-9a5c-1f7e2c9d4b6a","resumed":true,"cwd":"/work/project","features":["prompt_queue","keep_queue","prompt_cancelled","mcp_reconnect","subagent_lifecycle"]}
 ```
 
 Fatal failure:
@@ -335,8 +354,8 @@ The owner's raw-input budget is finite: once it is full, `cake serve` stops read
 
 ## Compatibility
 
-One-shot invocations keep their text, JSON, and stream-json behavior. Serve forces NDJSON regardless of `--output-format`; control frames never enter the session file. `task_start.prompt_id` is additive and absent in one-shot runs. A text-only prompt frame is byte-identical to the earlier protocol, and a client that never sends `images` sees no change. Image support is additive: `image_attachments` advertises it, `prompt.images` is optional, and an accepted image joins the existing `message.images` record. MCP status and explicit reconnect are additive: `mcp_reconnect` is advertised in `ready.features`, the owner publishes `mcp_server_status` after `ready`, and an accepted `mcp_reconnect` receives one `mcp_reconnect_result`. A client that ignores unknown features and frame types sees no change to the earlier protocol, and one-shot runs are unchanged. The stream-json record vocabulary is versioned independently from this control protocol; see [Integrations](integrations.md#stream-json)
-and issue #197 for the public stream schema. Admission state rules, memory budgets, and the client backpressure contract are clarifications within `cake-serve/1`; no frame shapes change.
+One-shot invocations keep their text, JSON, and stream-json behavior. Serve forces NDJSON regardless of `--output-format`; control frames never enter the session file. `task_start.prompt_id` is additive and absent in one-shot runs. A text-only prompt frame is byte-identical to the earlier protocol, and a client that never sends `images` sees no change. Image support is additive: `image_attachments` advertises it, `prompt.images` is optional, and an accepted image joins the existing `message.images` record. MCP status and explicit reconnect are additive: `mcp_reconnect` is advertised in `ready.features`, the owner publishes `mcp_server_status` after `ready`, and an accepted `mcp_reconnect` receives one `mcp_reconnect_result`. Subagent lifecycle is additive: `subagent_lifecycle` is advertised in `ready.features`, and `subagent_start`/`subagent_finish` are stream-json records rather than new control frames. A completion while idle emits only the finish record and retains the pending
+notification, so a client without the feature sees the same task frames and no extra model request. A client that ignores unknown features and frame types sees no change to the earlier protocol, and one-shot runs are unchanged. The stream-json record vocabulary is versioned independently from this control protocol; see [Integrations](integrations.md#stream-json) and issue #197 for the public stream schema. Admission state rules, memory budgets, and the client backpressure contract are clarifications within `cake-serve/1`; no frame shapes change.
 
 ## See also
 

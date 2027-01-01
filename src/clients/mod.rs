@@ -10,7 +10,7 @@
 //! - `chat_completions` / `responses` - API-specific request handlers
 
 mod agent;
-mod agent_observer;
+pub mod agent_observer;
 mod agent_runner;
 mod agent_state;
 pub mod backend;
