@@ -988,6 +988,29 @@ impl SubagentRuntime {
         Ok(render_status(run_id, &status))
     }
 
+    fn observe_wait(&self, parent_session_id: Uuid, run_id: Uuid) -> Result<RunStatus, ToolError> {
+        let mut state = self.lock_state();
+        let status = match state.runs.get(&run_id) {
+            Some(RunEntry::Live(live)) if live.meta.parent_session_id == parent_session_id => {
+                RunStatus::Live {
+                    started: live.started,
+                    definition: live.meta.definition.clone(),
+                }
+            },
+            Some(RunEntry::Terminal(terminal))
+                if terminal.meta.parent_session_id == parent_session_id =>
+            {
+                RunStatus::Terminal(Box::new(terminal.clone()))
+            },
+            _ => return Err(unknown_run(run_id)),
+        };
+        if matches!(status, RunStatus::Terminal(_)) {
+            state.pending.retain(|pending| *pending != run_id);
+        }
+        drop(state);
+        Ok(status)
+    }
+
     async fn wait_run(
         &self,
         parent_session_id: Uuid,
@@ -996,10 +1019,11 @@ impl SubagentRuntime {
     ) -> Result<String, ToolError> {
         self.run_status(parent_session_id, run_id)
             .ok_or_else(|| unknown_run(run_id))?;
-        if !timeout.is_zero() && self.wait_for_terminal(run_id, timeout).await {
-            self.consume_pending(run_id);
+        if !timeout.is_zero() {
+            self.wait_for_terminal(run_id, timeout).await;
         }
-        self.status_run(parent_session_id, run_id)
+        let status = self.observe_wait(parent_session_id, run_id)?;
+        Ok(render_status(run_id, &status))
     }
 
     async fn cancel_run(&self, parent_session_id: Uuid, run_id: Uuid) -> Result<String, ToolError> {
@@ -2234,3 +2258,7 @@ impl SpawnScope {
         )
     }
 }
+
+#[cfg(test)]
+#[path = "subagent_tests.rs"]
+mod tests;

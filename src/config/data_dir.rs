@@ -248,6 +248,19 @@ impl DataDir {
         })
     }
 
+    /// Build an isolated data directory rooted at `root` for tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(root: &Path) -> anyhow::Result<Self> {
+        let data_dir = root.to_path_buf();
+        let sessions_dir = data_dir.join("sessions");
+        ensure_dir(&data_dir, "data directory", false)?;
+        ensure_dir(&sessions_dir, "sessions directory", true)?;
+        Ok(Self {
+            data_dir,
+            sessions_dir,
+        })
+    }
+
     /// Returns the path to the cache directory.
     ///
     /// The cache directory is typically `~/.cache/cake/`.
