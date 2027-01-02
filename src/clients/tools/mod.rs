@@ -1985,6 +1985,27 @@ fn record_removed_builtins(
     }
 }
 
+#[cfg(test)]
+pub(super) fn test_tool_entry<F, Fut>(name: &str, execute: F) -> ToolEntry
+where
+    F: Fn(Arc<ToolContext>, SpawnScope, String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<ToolResult, ToolError>> + Send + 'static,
+{
+    ToolEntry::new(
+        Tool {
+            type_: "function".to_string(),
+            name: name.to_string(),
+            description: "offline test tool".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "additionalProperties": true
+            }),
+        },
+        move |context, scope, arguments| Box::pin(execute(context, scope, arguments)),
+    )
+    .read_safe()
+}
+
 /// Returns the default tool registry.
 ///
 /// Each entry declares its capabilities here; scheduling, sandbox filtering,

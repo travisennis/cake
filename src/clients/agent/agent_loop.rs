@@ -2038,3 +2038,7 @@ fn context_pressure_error(session_id: uuid::Uuid, pressure: ContextPressure) -> 
 fn resume_hint(session_id: uuid::Uuid) -> String {
     format!(" To continue this session explicitly, run: cake --resume {session_id} \"try again\"")
 }
+
+#[cfg(test)]
+#[path = "agent_loop_tests.rs"]
+mod tests;
