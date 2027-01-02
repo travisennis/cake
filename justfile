@@ -94,6 +94,10 @@ clippy:
 _clippy-strict:
     cargo clippy --all-targets --all-features -- -D warnings
 
+# Run the behavioral test suite
+test:
+    cargo test --all-features --locked --quiet
+
 # Verify Rust toolchain pins stay synchronized
 rust-version-check:
     sh scripts/check-rust-toolchain.sh
@@ -147,8 +151,8 @@ lint-comments:
     @python3 scripts/lint-comments.py
 
 # Run the local gate for code changes: formatting, complexity, strict Clippy,
-# the layer, module-size, glossary, settings-docs, and comment lints.
-check: rust-version-check fmt-check cc-check _clippy-strict lint-layers lint-module-size lint-domain-glossary lint-settings-docs lint-comments
+# behavioral tests, the layer, module-size, glossary, settings-docs, and comment lints.
+check: rust-version-check fmt-check cc-check _clippy-strict test lint-layers lint-module-size lint-domain-glossary lint-settings-docs lint-comments
     echo "Local checks passed!"
 
 # Run the pre-push gate: the local code gate plus the documentation checks.

@@ -18,18 +18,20 @@ Cake ships a binary that executes model-generated commands on a user's machine. 
 
 Each version-bearing input belongs to one surface, and the owning surface determines where the pin lives.
 
-  | Input                            | Owning file               | Enforcement                          |
-  | -------------------------------- | ------------------------- | ------------------------------------ |
-  | Crate compatibility requirements | `Cargo.toml`              | `cargo deny check advisories`        |
-  | Concrete crate selections        | `Cargo.lock`, committed   | `just check` builds against it       |
-  | Rust toolchain version           | `rust-toolchain.toml`     | `scripts/check-rust-toolchain.sh`    |
-  | Local toolchain bootstrap        | `.mise.toml`              | none; see [Toolchains](#toolchains)  |
-  | Cargo-installed developer tools  | `justfile` `setup` recipe | none                                 |
-  | CI tool versions                 | `.github/workflows/`      | none                                 |
-  | GitHub Actions versions          | `.github/workflows/`      | Dependabot                           |
-  | License and advisory policy      | `deny.toml`               | `just check-deps`; CI `Licenses` job |
+  | Input                            | Owning file             | Enforcement                          |
+  | -------------------------------- | ----------------------- | ------------------------------------ |
+  | Crate compatibility requirements | `Cargo.toml`            | `cargo deny check advisories`        |
+  | Concrete crate selections        | `Cargo.lock`, committed | `just check` builds against it       |
+  | Rust toolchain version           | `rust-toolchain.toml`   | `scripts/check-rust-toolchain.sh`    |
+  | Local toolchain bootstrap        | `.mise.toml`            | none; see [Toolchains](#toolchains)  |
+  | Cargo-installed developer tools  | `scripts/dev-tools.sh`  | `scripts/doctor.py`                  |
+  | CI tool versions                 | `.github/workflows/`    | none                                 |
+  | GitHub Actions versions          | `.github/workflows/`    | Dependabot                           |
+  | License and advisory policy      | `deny.toml`             | `just check-deps`; CI `Licenses` job |
 
 `Cargo.lock` is committed because Cake is a binary crate: the lockfile is the record of what a released binary was built from, not an over-constraint on downstream users.
+
+Test-only crates are declared under `[dev-dependencies]` so they do not enter the release binary: `proptest`, `insta`, and Tokio's `test-util` feature. The [Tests policy](../CONTRIBUTING.md#tests) limits what may be added; `wiremock`, coverage tooling, and broad test-support crates are not part of the dependency surface.
 
 ## Toolchains
 
@@ -57,6 +59,8 @@ The `setup` recipe in the `justfile` and the tool installations in `.github/work
 
 Pin these tools to exact versions with `--locked`. Tools that gate the build --- the formatter, the linter, the complexity analyzer, the documentation linter --- change their own output across releases, so an unpinned upgrade can turn a green branch red with no source change, or hide a finding the pinned version reported.
 
+Test tooling follows the same rule: `scripts/dev-tools.sh` pins `cargo-insta` and `cargo-mutants`. Both are optional developer tools; mutation runs are advisory and time-boxed rather than PR gates, as defined in the [Tests policy](../CONTRIBUTING.md#tests).
+
 ## Reviewing a dependency update
 
 Dependabot's pull request shows what changed in this repository. That is not enough to classify an update as safe, because the repository-side diff of a version bump is a line in a manifest. The upstream change is the thing being reviewed.
@@ -76,6 +80,6 @@ Merge mechanically safe updates. Escalate an update that changes behavior, migra
 
 ## Enforcement
 
-`just check` runs the local gate. `just build` produces a release binary, `just check-deps` audits advisories and licenses, and `just docs-check` checks the Markdown corpus. The scheduled workflow runs advisories, outdated dependencies, unused dependencies, and MSRV weekly. Dependabot opens weekly Cargo and GitHub Actions updates, with a one-week cooldown on version updates for both. The manual review procedure for the remaining version surfaces is [Dependency sweep](automations/dependency-sweep.md).
+`just check` runs the local gate, including the behavioral tests. `just build` produces a release binary, `just check-deps` audits advisories and licenses, and `just docs-check` checks the Markdown corpus. The scheduled workflow runs advisories, outdated dependencies, unused dependencies, and MSRV weekly. Dependabot opens weekly Cargo and GitHub Actions updates, with a one-week cooldown on version updates for both. The manual review procedure for the remaining version surfaces is [Dependency sweep](automations/dependency-sweep.md).
 
 These mechanisms enforce parts of this posture, not all of it. Where a rule here has no check, it is a rule a reviewer applies.

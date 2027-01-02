@@ -51,11 +51,37 @@ Follow the [Auditing Binary Size runbook](docs/runbooks/auditing-binary-size.md)
 
 The crate has no library target.
 
-## No tests
+## Tests
 
-This repository has no test suite and does not accept new tests. Do not write tests, test fixtures, snapshot tests, or test-only helpers, and do not run `cargo test` or any test harness. If a change seems to need a test, verify the behavior with a manual `cake` invocation or `cake bash check` instead, and describe that verification in the handoff.
+Cake keeps a small, deterministic, offline behavioral test suite. Tests protect invariants and compatibility surfaces that type checking and lint cannot prove: ordering, cancellation, recovery, persistence, delivery, provider equivalence, and bounded serve shutdown. This is not a coverage program: do not add a coverage percentage, broad snapshots, helper-level mock suites, or restore the historical test suite.
 
-### Change size
+### Test kinds
+
+- **Property tests** use `proptest` with a deterministic case budget (default 64) and committed regression seeds. Use them for records, projections, replay and restore, conversation-state alignment, and provider mapping. Prefer domain generators and production interfaces, and assert invariants rather than private implementation details.
+- **Controlled-async tests** use Tokio `test-util` paused time, channels, barriers, or manual poll ordering for races, cancellation, notification delivery, tool-batch scheduling, and bounded serve shutdown. Do not use wall-clock sleeps or timing thresholds. Assert exactly one outcome or publication and no leaked tasks, permits, or post-terminal writes.
+- **Snapshot tests** use `insta` only where the exact serialized shape is the compatibility contract: small sanitized provider wire examples for Chat Completions and Responses, and persisted record shapes where justified. Normalize UUIDs, timestamps, temporary paths, and seeds; never include secrets or user data. Review and commit `.snap` files; CI never accepts snapshots. Do not add whole-prompt, whole-session, or broad render snapshots.
+- **Black-box CLI and serve tests** live under `tests/*.rs` and cover only process-observable contracts such as exit behavior, machine-readable output, session recovery, and serve shutdown. Run the built binary with an isolated temporary `HOME`, workspace, and `CAKE_DATA_DIR`, stripped ambient `GIT_*` and `CAKE_*`, and no network. Keep them few; do not recreate the old integration suite.
+- **Mutation testing** uses `cargo mutants` (the pinned `cargo-mutants` developer tool) on invariant modules. Run it manually or as a time-boxed scheduled advisory job after the initial suite establishes a baseline. It is not a PR gate, has no mutation-score target, and surviving mutants are evidence of missing invariants or backlog.
+
+### Test rules
+
+- No network, account, or live model: tests must not use HTTP clients or servers, including loopback and wiremock, or call a provider or read credentials. Exercise wire behavior through pure request builders and decoders and sanitized fixtures.
+- Every test must pass offline, repeatedly, and in parallel. Use unique temporary directories, fixed seeds and time, and no reads of the real home, session, or config state. Do not mask flakiness with retries.
+- Fixing an invariant-class defect should add or extend a regression test that fails without the fix when feasible.
+- Internal tests live in sibling `*_tests.rs` modules included under `#[cfg(test)]`; inline `#[cfg(test)] mod tests` is only for tiny cases. Integration tests live in `tests/*.rs`, shared helpers in `tests/support/`, sanitized fixtures in `tests/fixtures/`, and snapshots in a module `snapshots/` directory or `tests/snapshots/`. Test-only helpers stay behind `#[cfg(test)]` or in `tests/support/`; do not add test-only branches to production code.
+- Test code stays under rustfmt and strict Clippy (`--all-targets`). The production-only complexity and comment ratchets exclude test files and modules; gate scripts and baselines carry that narrow exclusion.
+
+### Commands and CI
+
+Run `just test` (`cargo test --all-features --locked --quiet`). It is part of `just check`, so `just pre-push` runs it. During development, run a focused filter with `cargo test <filter>`; for snapshot review, `cargo insta test --review` is optional locally. Snapshot drift fails `just test` and CI.
+
+The required `Rust Tests` CI job runs on `ubuntu-latest` for pushes to `master` and `main` and every pull request. Keep the warm local suite at or below 60 seconds and the CI job, including build, at or below 10 minutes. Mutation runs use `cargo mutants` with a 30-minute time box and are not triggered by pull requests.
+
+Test dependencies belong in `[dev-dependencies]`: `proptest`, `insta`, and Tokio's `test-util` feature. `cargo-insta` and `cargo-mutants` are pinned in `scripts/dev-tools.sh`. Do not add `wiremock`, coverage tooling, or other broad test-support dependencies. `just check-deps` must pass after a dependency change.
+
+Prioritize behavioral coverage on seven invariants: recoverable session prefixes (property); one result per dispatched tool (controlled async); projection and restore parity (property); cancellation and terminal publication (controlled async); child delivery, including zero-time waits and resume reconciliation, with regression coverage for `src/clients/subagent.rs` (controlled async/property); provider equivalence plus sanitized wire snapshots (property/snapshot); and bounded serve shutdown (controlled async, at most one process-level test).
+
+## Change size
 
 Keep a change within 800 changed lines unless it is mechanical, and within 500 when it changes complex logic. Past either limit, stop extending the diff and report a staging plan instead: the smallest coherent stage to land first, based on the actual diff, its dependencies, and the affected call sites. A change that cannot be staged at all is a scope problem to raise, not a budget to raise.
 
@@ -63,18 +89,20 @@ Keep a change within 800 changed lines unless it is mechanical, and within 500 w
 
 **Definition of done:** run the gate your change class routes to and report, in the handoff (or the pull request for an external contribution), which checks ran and which did not.
 
-  | Change class                 | Command                   | What it covers                                                                                                                                                                                   |
-  | ---------------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-  | Rust source or control flow  | `just check`              | Toolchain pin, `cargo fmt --check`, strict Clippy over all targets and features, the per-function complexity ratchet, and the layer, module, glossary, settings-documentation, and comment lints |
-  | Per-function complexity risk | `just cc-check`           | Cyclomatic complexity against `ci/complexity-baseline.json`; unlisted functions use the CC 10 target, listed grandfathers use `max(target, baseline CC)`. Inside `just check`                    |
-  | Markdown                     | `just docs-check`         | Formatting and lint over the Markdown git tracks                                                                                                                                                 |
-  | Dependencies                 | `just check-deps`         | `cargo deny` advisories, plus the license allowlist in `deny.toml`                                                                                                                               |
-  | Linux-only `cfg` paths       | `just clippy-linux`       | Clippy against `x86_64-unknown-linux-gnu`, when the target and cross compiler are installed                                                                                                      |
-  | Rust-version pin             | `just rust-version-check` | The toolchain pin stays synchronized across its files. Also inside `just check`                                                                                                                  |
+  | Change class                 | Command                   | What it covers                                                                                                                                                                                                         |
+  | ---------------------------- | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | Rust source or control flow  | `just check`              | Toolchain pin, `cargo fmt --check`, strict Clippy over all targets and features, the behavioral tests, the per-function complexity ratchet, and the layer, module, glossary, settings-documentation, and comment lints |
+  | Behavioral tests             | `just test`               | `cargo test --all-features --locked --quiet`; also inside `just check`                                                                                                                                                 |
+  | Per-function complexity risk | `just cc-check`           | Production cyclomatic complexity against `ci/complexity-baseline.json`; unlisted functions use the CC 10 target, listed grandfathers use `max(target, baseline CC)`. Inside `just check`                               |
+  | Markdown                     | `just docs-check`         | Formatting and lint over the Markdown git tracks                                                                                                                                                                       |
+  | Dependencies                 | `just check-deps`         | `cargo deny` advisories, plus the license allowlist in `deny.toml`                                                                                                                                                     |
+  | Linux-only `cfg` paths       | `just clippy-linux`       | Clippy against `x86_64-unknown-linux-gnu`, when the target and cross compiler are installed                                                                                                                            |
+  | Rust-version pin             | `just rust-version-check` | The toolchain pin stays synchronized across its files. Also inside `just check`                                                                                                                                        |
 
 Additional checks:
 
 - Dependency changes: `just check-deps`; [Dependency and supply chain posture](docs/dependencies.md) is the authority for pin ownership and update review.
+- Test or snapshot changes: the [Tests](#tests) section is the authority for permitted test kinds, isolation, snapshot review, commands, and mutation cadence. Run `just test` (also inside `just check`).
 - Report or diagnostic output changes: capture the same command before and after under one `CAKE_DATA_DIR`, and normalize only volatile paths, IDs, and timestamps; temporary paths change table widths.
 - Stream-json schema or fixture changes: `just schema-check` and `just release-check`.
 - Documentation-only changes: `just docs-check`, plus `git diff --check`.
@@ -91,7 +119,7 @@ If an applicable check cannot run, report the exact reason and the narrower chec
 - Use `#[expect(..., reason = "...")]` only for intentional, explained lint exceptions.
 - Keep imports at module scope unless conditional compilation makes that impossible.
 - Use absolute `crate::` imports in production code, and do not let a relative path cross a top-level module boundary; `just lint-layers` rejects relative module imports, cross-module relative paths, and enforces the declared top-level edge matrix in `ci/layer-edges.json`.
-- Do not add ordinary comments to Rust production sources. Put the rationale in the commit message, pull request body, or existing authority document for the surface; do not create an ADR or other new durable record. `just lint-comments` enforces the ban against `ci/comment-baseline.json`. Doc comments and `// SAFETY:` blocks are exempt because clap and clippy consume them. Lower the ratchet after a cleanup rather than raising it.
+- Do not add ordinary comments to Rust production sources. Put the rationale in the commit message, pull request body, or existing authority document for the surface; do not create an ADR or other new durable record. `just lint-comments` enforces the ban against `ci/comment-baseline.json`; `*_tests.rs` files are outside the production ratchet. Doc comments and `// SAFETY:` blocks are exempt because clap and clippy consume them. Lower the ratchet after a cleanup rather than raising it.
 - Preserve public behavior during refactors unless the task explicitly changes it.
 - Spawn `git` through `config::git::command`. Git exports `GIT_DIR` and its siblings into hooks and everything they spawn, so a command that inherits them operates on the exporting repository rather than the directory it was given.
 

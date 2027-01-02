@@ -47,6 +47,8 @@ PIN_GROUPS = {
     "cargo-edit": ("optional",),
     "cargo-deny": ("optional",),
     "cargo-crap": ("baseline",),
+    "cargo-insta": ("optional",),
+    "cargo-mutants": ("optional",),
     "panache": ("baseline", "hooks"),
     "prek": ("hooks",),
     "cocogitto": ("hooks",),

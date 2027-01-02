@@ -14,6 +14,6 @@
 
 - [ ] `just check` passes locally
 - [ ] GitHub CI passes
-- [ ] The change was verified by build and lint; no tests were added
+- [ ] Build, lint, and behavioral tests were verified (or the handoff explains why none apply)
 - [ ] The authoritative documentation was updated if its audience or contract changed
 - [ ] PR title and commit messages follow [Conventional Commits](https://www.conventionalcommits.org/)

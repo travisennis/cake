@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Enforce the ban on ordinary comments in `src/`.
+"""Enforce the ban on ordinary comments in production `src/` sources.
 
-Rationale belongs in the commit message, not beside the code. Two kinds of comment
-stay because tooling consumes them:
+Test files (`*_tests.rs`) are outside the production ratchet; integration tests
+under `tests/` are not scanned. Rationale belongs in the commit message, not
+beside the code. Two kinds of comment stay because tooling consumes them:
 
 - Doc comments (`///`, `//!`), which rustdoc and clap render. The CLI derives
   `--help` text from them, so they are a user-facing compatibility surface.
@@ -193,7 +194,7 @@ def rust_files(root: str) -> list[str]:
     paths = []
     for dirpath, _dirs, files in os.walk(os.path.join(root, SOURCE_DIR)):
         for name in files:
-            if name.endswith(".rs"):
+            if name.endswith(".rs") and not name.endswith("_tests.rs"):
                 paths.append(os.path.join(dirpath, name))
     return sorted(paths)
 

@@ -1,9 +1,10 @@
 # Primary CI workflow.
 #
 # macOS is the primary development platform for cake; Linux is supported. CI
-# compiles Linux, runs the optimized build, and checks SCM grant-policy
-# generation, but does not execute Landlock. macOS compilation and rustdoc run
-# on an Intel image because GitHub's arm64 macOS pool is capacity-constrained.
+# compiles Linux, runs the Rust tests and optimized build, and checks SCM
+# grant-policy generation, but does not execute Landlock. macOS compilation and
+# rustdoc run on an Intel image because GitHub's arm64 macOS pool is
+# capacity-constrained.
 # Platform-neutral checks stay on Linux. Pull request builds use Cargo's
 # optimized profile; pushes also verify the release profile on Linux, and tag
 # builds use the release workflow.
@@ -45,6 +46,22 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: cargo check --all-features
+
+  rust-tests:
+    name: Rust Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      INSTA_UPDATE: "no"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - run: cargo test --all-features --locked --quiet
 
   linux-build:
     name: Linux Build

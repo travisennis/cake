@@ -12,17 +12,17 @@ Users depend on CLI shape and exit behavior, machine-readable output, tool and s
 2. Decide whether the task edits repository files. Read-only audits, research, recommendations, and backlog inspection stay on the current branch with no branch, commit, GitHub, or pull-request side effects unless requested. If edits are needed, work on `master` for a small or single-task change; use `just branch <type>/<slug>`, or `just worktree <type>/<slug>` beside another agent, when the change needs isolation.
 3. Read the smallest relevant code. [ARCHITECTURE.md](ARCHITECTURE.md) names the code authority for each surface.
 4. Keep the diff narrow: no mixing behavior changes, dependency updates, formatting, or unrelated cleanup.
-5. Verify what you changed with the commands in [Verification: no tests](#verification-no-tests); never reintroduce a test suite.
+5. Verify what you changed with the commands in [Verification](#verification); add or update behavioral tests under the policy in [CONTRIBUTING.md](CONTRIBUTING.md#tests) when the change protects an invariant or compatibility surface.
 6. Integrate locally and push `master` when edits are complete; then hand off. See [Integration and pull requests](#integration-and-pull-requests) for the pull-request rules.
 
-## Verification: no tests
+## Verification
 
-This repository does not write, keep, or run tests. Do not create test files, test modules, test fixtures, snapshot tests, or test-only helpers. Do not run `cargo test`, `cargo nextest`, coverage, or any test harness. If you encounter a test while working in a file, delete it rather than updating it.
+Behavioral tests are permitted and expected under the policy in [CONTRIBUTING.md](CONTRIBUTING.md#tests). Add or update them when a change protects an invariant or compatibility surface; otherwise verify observed behavior with a manual `cake` invocation.
 
-Verify a change by building and linting:
+Verify a change by building, linting, and testing:
 
 - `cargo check --all-targets`
-- `just check` (format check, complexity gate, strict Clippy, and the layer, module-size, glossary, settings-docs, and comment lints)
+- `just check` (format check, complexity gate, strict Clippy, behavioral tests, and the layer, module-size, glossary, settings-docs, and comment lints)
 - `cargo build --profile optimized` when behavior changes (`target/optimized/cake`)
 - `just build` for release verification (`target/release/cake`)
 - `just docs-check` for Markdown changes
@@ -104,7 +104,7 @@ A workflow job name identifies the check in the GitHub UI and in `gh` output; ke
 Complexity targets, the cyclomatic-complexity ratchet, the module-size report, and the comment ban. Relevant when writing or modifying functions.
 
 - [Code complexity targets](docs/guardrails/complexity-targets.md), the authority; `just cc-check` is the gate.
-- `just lint-comments` bans ordinary comments and ratchets the baseline. Rationale belongs in the commit message.
+- `just lint-comments` bans ordinary comments in production sources and ratchets the baseline. Rationale belongs in the commit message.
 
 ## Repository rules
 

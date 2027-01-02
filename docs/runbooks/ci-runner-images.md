@@ -4,7 +4,7 @@ Use this runbook when changing a `runs-on` label, renaming a workflow job, chang
 
 ## Job names
 
-Job `name:` values are the check names GitHub reports. `Clippy (all-features)` comes from the Clippy job; renaming the job or changing its `name:` changes that string. `Format`, `Licenses`, `Complexity`, `Docs`, `Build`, `Static Checks`, `Linux Check`, `Linux Build`, and `Release Profile` are likewise stable names.
+Job `name:` values are the check names GitHub reports. `Clippy (all-features)` comes from the Clippy job; renaming the job or changing its `name:` changes that string. `Format`, `Licenses`, `Complexity`, `Docs`, `Build`, `Static Checks`, `Linux Check`, `Linux Build`, `Release Profile`, and `Rust Tests` are likewise stable names.
 
 `Conventional PR Title` comes from `.github/workflows/pr-title.yml`. It runs on pull request creation, pushes, reopening, and edits, so changing a title invalidates the previous result before squash merge. Keep the workflow unfiltered by base branch so stacked pull requests receive the check too.
 
@@ -18,7 +18,7 @@ These jobs deliberately target the Intel image. GitHub's macOS arm64 pool is cap
 
 A capacity cancellation happens before a job's first step, so rerunning the job is side-effect-free. The same is true for the release workflow before the release job starts; once a release exists, publish a new patch version instead of moving the tag.
 
-`Format`, `Complexity`, `Static Checks`, and `Licenses` are platform-neutral and run on `ubuntu-latest`; they do not compile or execute platform-specific code. `Static Checks` includes the layer, Rust-toolchain-pin, comment, glossary, settings-documentation, and Markdown format/lint gates, installing the checksum-pinned Panache release binary without compiling it. `Complexity` runs `cargo-crap` on source without a Rust target cache. The Linux side also runs `cargo check --all-features` (`Linux Check`) on `ubuntu-latest` and the optimized build plus inline SCM grant-policy check in `Linux Build` on `ubuntu-22.04`.
+`Format`, `Complexity`, `Static Checks`, and `Licenses` are platform-neutral and run on `ubuntu-latest`; they do not compile or execute platform-specific code. `Static Checks` includes the layer, Rust-toolchain-pin, comment, glossary, settings-documentation, and Markdown format/lint gates, installing the checksum-pinned Panache release binary without compiling it. `Complexity` runs `cargo-crap` on source without a Rust target cache. `Rust Tests` runs the behavioral suite with `cargo test --all-features --locked --quiet` on `ubuntu-latest` with a 10-minute timeout. The Linux side also runs `cargo check --all-features` (`Linux Check`) on `ubuntu-latest` and the optimized build plus inline SCM grant-policy check in `Linux Build` on `ubuntu-22.04`.
 
 `Build` and `Linux Build` use `cargo build --profile optimized` on pull requests and pushes. `Release Profile` runs on pushes (including `master`) on `ubuntu-22.04` to verify the full `--release` profile and fat LTO link; PRs skip it, and tagged releases build every shipped target with `--release` in `release.yml`. In `ci.yml`, `Swatinem/rust-cache` restores caches on PRs but saves only from `master`; Build and Linux Build use profile-specific cache keys so optimized and release artifacts do not mix.
 

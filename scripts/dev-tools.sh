@@ -57,6 +57,8 @@ bin_dir="$cargo_home/bin"
 pins='cargo install cargo-edit --version 0.13.13 --locked
 cargo install cargo-deny --version 0.20.2 --locked
 cargo install cargo-crap --version 0.2.2 --locked
+cargo install cargo-insta --version 1.49.0 --locked
+cargo install cargo-mutants --version 27.1.0 --locked
 cargo install panache --version 3.0.0 --locked
 cargo install prek --version 0.4.13 --locked
 cargo install cocogitto --version 7.0.0 --locked
