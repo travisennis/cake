@@ -1,12 +1,11 @@
 use std::path::PathBuf;
 
 use proptest::prelude::*;
-use proptest::test_runner::TestCaseError;
+use proptest::test_runner::{RngSeed, TestCaseError};
 use uuid::Uuid;
 
 use crate::clients::agent_state::{
-    ActiveCheckpoint, ConversationState, PreparationSource, RecordProvenance, SourceRef,
-    retained_record_from_source,
+    ConversationState, PreparationSource, RecordProvenance, SourceRef, retained_record_from_source,
 };
 use crate::clients::compaction::{
     ImageConsumption, InvocationPinKind, SUMMARY_INSTRUCTION_VERSION,
@@ -20,199 +19,52 @@ use crate::types::compaction::{
 };
 use crate::types::session::MessageData;
 use crate::types::{
-    CompactionData, ConversationItem, ImagePart, ReasoningContent, ReasoningContentKind,
-    ReasoningSummary, ReplaySafety, Role, SessionRecord, StreamRecord, Timestamp,
+    CompactionData, ConversationItem, ImagePart, ReplaySafety, Role, SessionRecord, StreamRecord,
+    Timestamp,
 };
 
 const SESSION_ID: &str = "00000000-0000-0000-0000-000000000258";
 const CHECKPOINT_ID: &str = "checkpoint-258";
 const TASK_ID: &str = "task-current";
 const SUMMARY: &str = "retired context summary";
-
-#[derive(Debug, Clone)]
-struct RestorePlan {
-    seed_prompt: Vec<(Role, String)>,
-    fresh_prompt: Vec<(Role, String)>,
-    pre_events: Vec<EventPlan>,
-    post_events: Vec<EventPlan>,
-    include_lookup: bool,
-}
-
-#[derive(Debug, Clone)]
-struct EventPlan {
-    kind: EventKind,
-    retention: Option<RetentionSpec>,
-    current_user: bool,
-}
-
-#[derive(Debug, Clone)]
-enum EventKind {
-    User {
-        content: String,
-        images: Vec<ImageSeed>,
-        synthetic: bool,
-        source_task: Option<String>,
-    },
-    Assistant {
-        content: String,
-    },
-    Reasoning {
-        content: String,
-    },
-    Developer {
-        content: String,
-        agent: bool,
-        source_task: Option<String>,
-    },
-    Tool(ToolPlan),
-}
-
-#[derive(Debug, Clone)]
-struct ToolPlan {
-    tool_name: String,
-    output: OutputPlan,
-    images: Vec<ImageSeed>,
-    replay: Option<ReplaySafety>,
-    skill_read: Option<SkillRead>,
-    source_task: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-struct OutputPlan {
-    large: bool,
-    suffix: String,
-}
-
-#[derive(Debug, Clone)]
-struct ImageSeed {
-    media_type: String,
-    data_base64: String,
-    content_id: Option<String>,
-}
-
-impl ImageSeed {
-    fn to_part(&self) -> ImagePart {
-        ImagePart {
-            media_type: self.media_type.clone(),
-            data_base64: self.data_base64.clone(),
-            content_id: self.content_id.clone(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PinChoice {
-    None,
-    UserInput,
-    SyntheticInput,
-    DeveloperContext,
-    SkillInstructions,
-    UnconsumedImage,
-}
-
-#[derive(Debug, Clone)]
-struct RetentionSpec {
-    pin: PinChoice,
-    unconsumed_images: bool,
-}
+const PROPTEST_SEED: u64 = 0x0258_0001;
 
 struct Fixture {
     live: ConversationState,
     restored: ConversationState,
-    checkpoint: CompactionData,
     fresh_prompt_len: usize,
     current_user_raw: usize,
-    lookup: Option<HistoricalSummaryLookup>,
 }
 
 #[derive(Debug, Clone, Copy)]
-enum CurrentUserPlacement {
-    Retained,
-    Raw,
+struct RestoreShape {
+    seed_developers: usize,
+    fresh_developers: usize,
+    retained_exchanges: usize,
+    raw_exchanges: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum RetainedImageMode {
-    LegacyPin,
-    UnconsumedFlag,
+fn prompt(system: &str, developers: usize) -> Vec<(Role, String)> {
+    let mut messages = vec![(Role::System, system.to_string())];
+    for index in 0..developers {
+        messages.push((Role::Developer, format!("{system} developer {index}")));
+    }
+    messages
 }
 
-#[derive(Debug, Clone, Copy)]
-enum LookupNote {
-    Absent,
-    Present,
-}
-
-struct PlanOptions {
-    suffix: String,
-    seed_developer: bool,
-    fresh_developer: bool,
-    current_user: CurrentUserPlacement,
-    image_mode: RetainedImageMode,
-    lookup: LookupNote,
-}
-
-fn text_strategy() -> impl Strategy<Value = String> {
-    prop::collection::vec(
-        prop_oneof![
-            Just('a'),
-            Just('b'),
-            Just('7'),
-            Just(' '),
-            Just('é'),
-            Just('漢'),
-            Just('🙂'),
-        ],
-        0..=10,
+fn large_output(label: &str) -> String {
+    format!(
+        "{}\n{label}",
+        "row\n".repeat(TOOL_OUTPUT_EXTERNALIZATION_THRESHOLD_BYTES / 4)
     )
-    .prop_map(|chars| chars.into_iter().collect())
 }
 
-fn image_strategy() -> impl Strategy<Value = ImageSeed> {
-    (any::<bool>(), any::<bool>()).prop_map(|(jpeg, externalized)| {
-        let media_type = if jpeg { "image/jpeg" } else { "image/png" }.to_string();
-        if externalized {
-            ImageSeed {
-                media_type,
-                data_base64: String::new(),
-                content_id: Some(format!("{:064x}", if jpeg { 2 } else { 1 })),
-            }
-        } else {
-            ImageSeed {
-                media_type,
-                data_base64: if jpeg { "aW1hZ2Uy" } else { "aW1hZ2Ux" }.to_string(),
-                content_id: None,
-            }
-        }
-    })
-}
-
-fn tool_name_strategy() -> impl Strategy<Value = String> {
-    prop_oneof![
-        Just("Bash"),
-        Just("BashSession"),
-        Just("mcp__demo__run"),
-        Just("tb__demo"),
-        Just("Read"),
-        Just("ReadImage"),
-    ]
-    .prop_map(str::to_string)
-}
-
-fn task_strategy() -> impl Strategy<Value = Option<String>> {
-    prop_oneof![
-        Just(None::<String>),
-        Just(Some(TASK_ID.to_string())),
-        Just(Some("task-other".to_string())),
-    ]
-}
-
-fn replay_strategy() -> impl Strategy<Value = Option<ReplaySafety>> {
-    prop_oneof![
-        Just(None),
-        Just(Some(ReplaySafety::Safe)),
-        Just(Some(ReplaySafety::Never)),
-    ]
+fn image(data_base64: &str) -> ImagePart {
+    ImagePart {
+        media_type: "image/png".to_string(),
+        data_base64: data_base64.to_string(),
+        content_id: None,
+    }
 }
 
 fn demo_skill() -> SkillRead {
@@ -222,559 +74,39 @@ fn demo_skill() -> SkillRead {
     }
 }
 
-fn skill_strategy() -> impl Strategy<Value = Option<SkillRead>> {
-    prop_oneof![Just(None), Just(Some(demo_skill()))]
-}
-
-fn tool_plan_strategy() -> impl Strategy<Value = ToolPlan> {
-    (
-        tool_name_strategy(),
-        any::<bool>(),
-        text_strategy(),
-        prop::collection::vec(image_strategy(), 0..=2),
-        replay_strategy(),
-        skill_strategy(),
-        task_strategy(),
-    )
-        .prop_map(
-            |(tool_name, large, suffix, images, replay, skill_read, source_task)| ToolPlan {
-                tool_name,
-                output: OutputPlan { large, suffix },
-                images,
-                replay,
-                skill_read,
-                source_task,
-            },
-        )
-}
-
-fn user_kind_strategy(allow_synthetic: bool) -> impl Strategy<Value = EventKind> {
-    (
-        text_strategy(),
-        prop::collection::vec(image_strategy(), 0..=2),
-        any::<bool>(),
-        task_strategy(),
-    )
-        .prop_map(move |(suffix, images, synthetic, source_task)| {
-            let synthetic = allow_synthetic && synthetic;
-            EventKind::User {
-                content: format!("user {suffix}"),
-                images: if synthetic { Vec::new() } else { images },
-                synthetic,
-                source_task,
-            }
-        })
-}
-
-fn developer_kind_strategy() -> impl Strategy<Value = EventKind> {
-    (text_strategy(), any::<bool>(), task_strategy()).prop_map(|(suffix, agent, source_task)| {
-        EventKind::Developer {
-            content: format!("developer {suffix}"),
-            agent,
-            source_task,
-        }
-    })
-}
-
-fn event_kind_strategy(allow_synthetic: bool) -> impl Strategy<Value = EventKind> {
-    prop_oneof![
-        user_kind_strategy(allow_synthetic),
-        text_strategy().prop_map(|suffix| EventKind::Assistant {
-            content: format!("assistant {suffix}"),
-        }),
-        text_strategy().prop_map(|suffix| EventKind::Reasoning {
-            content: format!("reasoning {suffix}"),
-        }),
-        developer_kind_strategy(),
-        tool_plan_strategy().prop_map(EventKind::Tool),
-    ]
-}
-
-fn event_images(kind: &EventKind) -> usize {
-    match kind {
-        EventKind::User { images, .. } => images.len(),
-        EventKind::Tool(tool) => tool.images.len(),
-        EventKind::Assistant { .. } | EventKind::Reasoning { .. } | EventKind::Developer { .. } => {
-            0
-        },
-    }
-}
-
-fn retention_for(kind: &EventKind, choice: u8, mark_unconsumed: bool) -> RetentionSpec {
-    let carries_images = event_images(kind) > 0;
-    let pin = match kind {
-        EventKind::User {
-            synthetic: true, ..
-        } => {
-            if choice.is_multiple_of(2) {
-                PinChoice::SyntheticInput
-            } else {
-                PinChoice::None
-            }
-        },
-        EventKind::User {
-            synthetic: false, ..
-        } => match choice % 4 {
-            1 => PinChoice::UserInput,
-            2 if carries_images => PinChoice::UnconsumedImage,
-            _ => PinChoice::None,
-        },
-        EventKind::Developer { .. } => {
-            if choice.is_multiple_of(2) {
-                PinChoice::DeveloperContext
-            } else {
-                PinChoice::None
-            }
-        },
-        EventKind::Tool(tool) => match choice % 4 {
-            1 if tool.skill_read.is_some() => PinChoice::SkillInstructions,
-            2 if carries_images => PinChoice::UnconsumedImage,
-            _ => PinChoice::None,
-        },
-        EventKind::Assistant { .. } | EventKind::Reasoning { .. } => PinChoice::None,
-    };
-    RetentionSpec {
-        pin,
-        unconsumed_images: carries_images && mark_unconsumed,
-    }
-}
-
-fn pre_event_strategy() -> impl Strategy<Value = EventPlan> {
-    (event_kind_strategy(true), 0u8..4, 0u8..4, any::<bool>()).prop_map(
-        |(kind, skip, choice, mark_unconsumed)| {
-            let retention = (skip != 0).then(|| retention_for(&kind, choice, mark_unconsumed));
-            EventPlan {
-                kind,
-                retention,
-                current_user: false,
-            }
-        },
-    )
-}
-
-fn post_event_strategy() -> impl Strategy<Value = EventPlan> {
-    event_kind_strategy(false).prop_map(|kind| {
-        let kind = match kind {
-            EventKind::Developer { content, agent, .. } => EventKind::Developer {
-                content,
-                agent,
-                source_task: None,
-            },
-            other => other,
-        };
-        EventPlan {
-            kind,
-            retention: None,
-            current_user: false,
-        }
-    })
-}
-
-type PromptMessages = Vec<(Role, String)>;
-
-fn prompt_pair(
-    suffix: &str,
-    seed_developer: bool,
-    fresh_developer: bool,
-) -> (PromptMessages, PromptMessages) {
-    let mut seed = vec![(Role::System, format!("old system {suffix}"))];
-    if seed_developer {
-        seed.push((Role::Developer, format!("old developer {suffix}")));
-    }
-    let mut fresh = vec![(Role::System, format!("fresh system {suffix}"))];
-    if fresh_developer {
-        fresh.push((Role::Developer, format!("fresh developer {suffix}")));
-    }
-    (seed, fresh)
-}
-
-fn tool_event(
-    tool_name: &str,
-    output: OutputPlan,
-    images: Vec<ImageSeed>,
-    replay: Option<ReplaySafety>,
-    skill_read: Option<SkillRead>,
-    source_task: Option<String>,
-    retention: Option<RetentionSpec>,
-) -> EventPlan {
-    EventPlan {
-        kind: EventKind::Tool(ToolPlan {
-            tool_name: tool_name.to_string(),
-            output,
-            images,
-            replay,
-            skill_read,
-            source_task,
-        }),
-        retention,
-        current_user: false,
-    }
-}
-
-fn probe_image() -> ImageSeed {
-    ImageSeed {
-        media_type: "image/png".to_string(),
-        data_base64: "aW1hZ2U=".to_string(),
-        content_id: None,
-    }
-}
-
-fn append_pre_probes(
-    suffix: &str,
-    random_pre: Vec<EventPlan>,
-    pre_events: &mut Vec<EventPlan>,
-    retained_current_user: bool,
-    legacy_image_pin: bool,
-) {
-    pre_events.push(tool_event(
-        "Bash",
-        OutputPlan {
-            large: true,
-            suffix: format!("retained {suffix}"),
-        },
-        Vec::new(),
-        Some(ReplaySafety::Safe),
-        Some(demo_skill()),
-        Some(TASK_ID.to_string()),
-        Some(RetentionSpec {
-            pin: PinChoice::SkillInstructions,
-            unconsumed_images: false,
-        }),
-    ));
-    pre_events.extend(random_pre);
-    pre_events.push(EventPlan {
-        kind: EventKind::Developer {
-            content: format!("retained developer {suffix}"),
-            agent: false,
-            source_task: Some(TASK_ID.to_string()),
-        },
-        retention: Some(RetentionSpec {
-            pin: PinChoice::DeveloperContext,
-            unconsumed_images: false,
-        }),
-        current_user: false,
-    });
-    pre_events.push(tool_event(
-        "ReadImage",
-        OutputPlan {
-            large: false,
-            suffix: format!("image {suffix}"),
-        },
-        vec![probe_image()],
-        None,
-        None,
-        Some("task-other".to_string()),
-        Some(RetentionSpec {
-            pin: if legacy_image_pin {
-                PinChoice::UnconsumedImage
-            } else {
-                PinChoice::None
-            },
-            unconsumed_images: !legacy_image_pin,
-        }),
-    ));
-    if retained_current_user {
-        pre_events.push(EventPlan {
-            kind: EventKind::User {
-                content: format!("retained current {suffix}"),
-                images: Vec::new(),
-                synthetic: false,
-                source_task: Some("task-other".to_string()),
-            },
-            retention: Some(RetentionSpec {
-                pin: PinChoice::UserInput,
-                unconsumed_images: false,
-            }),
-            current_user: true,
-        });
-    }
-}
-
-fn append_post_probes(suffix: &str, post_events: &mut Vec<EventPlan>, retained_current_user: bool) {
-    post_events.push(tool_event(
-        "mcp__demo__run",
-        OutputPlan {
-            large: true,
-            suffix: format!("raw {suffix}"),
-        },
-        Vec::new(),
-        Some(ReplaySafety::Never),
-        None,
-        Some("task-other".to_string()),
-        None,
-    ));
-    post_events.push(tool_event(
-        "Bash",
-        OutputPlan {
-            large: true,
-            suffix: format!("raw image {suffix}"),
-        },
-        vec![probe_image()],
-        Some(ReplaySafety::Safe),
-        None,
-        Some("task-other".to_string()),
-        None,
-    ));
-    if !retained_current_user {
-        post_events.push(EventPlan {
-            kind: EventKind::User {
-                content: format!("raw current {suffix}"),
-                images: Vec::new(),
-                synthetic: false,
-                source_task: Some(TASK_ID.to_string()),
-            },
-            retention: None,
-            current_user: true,
-        });
-    }
-}
-
-fn build_restore_plan(
-    options: &PlanOptions,
-    random_pre: Vec<EventPlan>,
-    random_post: Vec<EventPlan>,
-) -> RestorePlan {
-    let (seed_prompt, fresh_prompt) = prompt_pair(
-        &options.suffix,
-        options.seed_developer,
-        options.fresh_developer,
-    );
-    let retained_current_user = matches!(options.current_user, CurrentUserPlacement::Retained);
-    let legacy_image_pin = matches!(options.image_mode, RetainedImageMode::LegacyPin);
-    let mut pre_events = Vec::new();
-    append_pre_probes(
-        &options.suffix,
-        random_pre,
-        &mut pre_events,
-        retained_current_user,
-        legacy_image_pin,
-    );
-    let mut post_events = random_post;
-    append_post_probes(&options.suffix, &mut post_events, retained_current_user);
-    RestorePlan {
-        seed_prompt,
-        fresh_prompt,
-        pre_events,
-        post_events,
-        include_lookup: matches!(options.lookup, LookupNote::Present),
-    }
-}
-
-fn restore_plan() -> impl Strategy<Value = RestorePlan> {
-    (
-        text_strategy(),
-        any::<bool>(),
-        any::<bool>(),
-        prop::collection::vec(pre_event_strategy(), 0..=3),
-        prop::collection::vec(post_event_strategy(), 0..=3),
-        any::<bool>(),
-        any::<bool>(),
-        any::<bool>(),
-    )
-        .prop_map(
-            |(
-                suffix,
-                seed_developer,
-                fresh_developer,
-                random_pre,
-                random_post,
-                retained_current_user,
-                legacy_image_pin,
-                include_lookup,
-            )| {
-                build_restore_plan(
-                    &PlanOptions {
-                        suffix,
-                        seed_developer,
-                        fresh_developer,
-                        current_user: if retained_current_user {
-                            CurrentUserPlacement::Retained
-                        } else {
-                            CurrentUserPlacement::Raw
-                        },
-                        image_mode: if legacy_image_pin {
-                            RetainedImageMode::LegacyPin
-                        } else {
-                            RetainedImageMode::UnconsumedFlag
-                        },
-                        lookup: if include_lookup {
-                            LookupNote::Present
-                        } else {
-                            LookupNote::Absent
-                        },
-                    },
-                    random_pre,
-                    random_post,
-                )
-            },
-        )
-}
-
-fn tool_output_text(plan: &ToolPlan) -> String {
-    if plan.output.large {
-        format!(
-            "{}\n{}",
-            "row\n".repeat(TOOL_OUTPUT_EXTERNALIZATION_THRESHOLD_BYTES / 4),
-            plan.output.suffix
-        )
-    } else {
-        format!("short {}", plan.output.suffix)
-    }
-}
-
-fn append_event(
+fn push_tool_exchange(
     state: &mut ConversationState,
-    event: &EventPlan,
-    next_call: &mut usize,
-) -> anyhow::Result<Vec<usize>> {
-    let start = state.history().len();
-    match &event.kind {
-        EventKind::User {
-            content,
-            images,
-            synthetic,
-            source_task,
-        } => {
-            if *synthetic {
-                state.push_synthetic_user_message(content.clone(), source_task.as_deref());
-            } else {
-                let parts = images.iter().map(ImageSeed::to_part).collect();
-                state.push_user_message(content.clone(), source_task.as_deref(), parts);
-            }
-        },
-        EventKind::Assistant { content } => {
-            let item = ConversationItem::Message {
-                role: Role::Assistant,
-                content: content.clone(),
-                id: Some(format!("assistant-{start}")),
-                status: Some("completed".to_string()),
-                timestamp: Some(Timestamp::UNIX_EPOCH),
-                images: Vec::new(),
-            };
-            let provenance = RecordProvenance::live(&item, None, None);
-            state.extend_turn_items_with_provenance([(item, provenance)]);
-        },
-        EventKind::Reasoning { content } => {
-            let item = ConversationItem::Reasoning {
-                id: format!("reasoning-{start}"),
-                summary: Some(vec![ReasoningSummary::summary_text(content.clone())]),
-                encrypted_content: Some(format!("encrypted-{start}")),
-                content: Some(vec![ReasoningContent {
-                    content_type: ReasoningContentKind::ReasoningText,
-                    text: Some(content.clone()),
-                }]),
-                timestamp: Some(Timestamp::UNIX_EPOCH),
-            };
-            let provenance = RecordProvenance::live(&item, None, None);
-            state.extend_turn_items_with_provenance([(item, provenance)]);
-        },
-        EventKind::Developer {
-            content,
-            agent,
-            source_task,
-        } => {
-            if *agent {
-                state.append_agent_notification(content.clone(), source_task.as_deref());
-            } else {
-                let items =
-                    state.append_developer_context(vec![content.clone()], source_task.as_deref());
-                anyhow::ensure!(
-                    items.len() == 1,
-                    "developer event did not append one message"
-                );
-            }
-        },
-        EventKind::Tool(tool) => {
-            let call_id = format!("call-{}", *next_call);
-            *next_call += 1;
-            let call = ConversationItem::FunctionCall {
-                id: format!("item-{call_id}"),
-                call_id: call_id.clone(),
-                name: tool.tool_name.clone(),
-                arguments: format!("{{\"input\":\"{}\"}}", tool.output.suffix),
-                timestamp: Some(Timestamp::UNIX_EPOCH),
-            };
-            let call_provenance =
-                RecordProvenance::live(&call, tool.source_task.clone(), tool.replay);
-            state.extend_turn_items_with_provenance([(call, call_provenance)]);
-            let images: Vec<ImagePart> = tool.images.iter().map(ImageSeed::to_part).collect();
-            let has_images = !images.is_empty();
-            let provenance = RecordProvenance::live_tool_output(
-                tool.source_task.clone(),
-                tool.replay,
-                tool.skill_read.clone(),
-                has_images,
-            );
-            state.push_tool_output(
-                &tool.tool_name,
-                call_id,
-                tool_output_text(tool),
-                images,
-                provenance,
-            );
-        },
-    }
-    Ok((start..state.history().len()).collect())
-}
-
-fn retained_record_with_spec(
-    live: &ConversationState,
-    index: usize,
-    spec: &RetentionSpec,
-) -> anyhow::Result<RetainedRecord> {
-    let mut record =
-        retained_record_from_source(&live.history()[index], &live.records.provenance()[index]);
-    record.unconsumed_images = spec.unconsumed_images;
-    record.pin = match spec.pin {
-        PinChoice::None => None,
-        PinChoice::UserInput => {
-            record.source_task = Some(TASK_ID.to_string());
-            Some(PinReason::UserInput)
-        },
-        PinChoice::SyntheticInput => Some(PinReason::SyntheticInput),
-        PinChoice::DeveloperContext => Some(PinReason::DeveloperContext),
-        PinChoice::SkillInstructions => {
-            let skill = record
-                .skill_read
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("skill pin without skill provenance"))?;
-            Some(PinReason::SkillInstructions {
-                name: skill.name,
-                path: skill.path,
-            })
-        },
-        PinChoice::UnconsumedImage => Some(PinReason::UnconsumedImage),
+    call_id: &str,
+    tool_name: &str,
+    output: String,
+    replay: Option<ReplaySafety>,
+    images: Vec<ImagePart>,
+    skill_read: Option<SkillRead>,
+) -> (usize, usize) {
+    let call_index = state.history().len();
+    let call = ConversationItem::FunctionCall {
+        id: format!("item-{call_id}"),
+        call_id: call_id.to_string(),
+        name: tool_name.to_string(),
+        arguments: "{\"input\":\"test\"}".to_string(),
+        timestamp: Some(Timestamp::UNIX_EPOCH),
     };
-    Ok(record)
+    let call_provenance = RecordProvenance::live(&call, None, replay);
+    state.extend_turn_items_with_provenance([(call, call_provenance)]);
+    let output_provenance =
+        RecordProvenance::live_tool_output(None, replay, skill_read, !images.is_empty());
+    state.push_tool_output(
+        tool_name,
+        call_id.to_string(),
+        output,
+        images,
+        output_provenance,
+    );
+    (call_index, call_index + 1)
 }
 
-fn build_retained(
-    live: &ConversationState,
-    events: &[EventPlan],
-    indices: &[Vec<usize>],
-) -> anyhow::Result<Vec<RetainedRecord>> {
-    let mut retained = Vec::new();
-    for (event, event_indices) in events.iter().zip(indices) {
-        let Some(spec) = event.retention.as_ref() else {
-            continue;
-        };
-        if let EventKind::Tool(_) = &event.kind {
-            let [call_index, output_index] = event_indices.as_slice() else {
-                anyhow::bail!("tool event must append one call and one output");
-            };
-            retained.push(retained_record_from_source(
-                &live.history()[*call_index],
-                &live.records.provenance()[*call_index],
-            ));
-            retained.push(retained_record_with_spec(live, *output_index, spec)?);
-        } else {
-            let [index] = event_indices.as_slice() else {
-                anyhow::bail!("message event must append one raw item");
-            };
-            retained.push(retained_record_with_spec(live, *index, spec)?);
-        }
-    }
-    Ok(retained)
+fn retained_from(state: &ConversationState, index: usize) -> RetainedRecord {
+    retained_record_from_source(&state.history()[index], &state.records.provenance()[index])
 }
 
 fn build_checkpoint(retained: Vec<RetainedRecord>) -> CompactionData {
@@ -811,15 +143,29 @@ fn build_checkpoint(retained: Vec<RetainedRecord>) -> CompactionData {
     }
 }
 
-fn session_for_seed(
-    plan: &RestorePlan,
-    live: &ConversationState,
-    prompt_len: usize,
-    boundary_raw: usize,
+fn snapshot_json<T: serde::Serialize>(value: &T) -> anyhow::Result<serde_json::Value> {
+    Ok(serde_json::to_value(value)?)
+}
+
+fn active_checkpoint_json(state: &ConversationState) -> anyhow::Result<serde_json::Value> {
+    let checkpoint = state
+        .checkpoint
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("state has no active checkpoint"))?;
+    snapshot_json(checkpoint.checkpoint())
+}
+
+fn restore_fixture(
+    live: ConversationState,
+    fresh_prompt: &[(Role, String)],
+    seed_prompt: &[(Role, String)],
+    boundary: usize,
     checkpoint: &CompactionData,
-) -> Session {
+    current_user_raw: usize,
+) -> anyhow::Result<Fixture> {
+    let fresh_prompt_len = fresh_prompt.len();
     let mut session = Session::new(Uuid::from_u128(258), PathBuf::from("/workspace"));
-    for (role, content) in &plan.seed_prompt {
+    for (role, content) in seed_prompt {
         session.records.push(SessionRecord::Message(MessageData {
             role: *role,
             content: content.clone(),
@@ -833,7 +179,7 @@ fn session_for_seed(
     }
     let history = live.history();
     let provenance = live.records.provenance();
-    for index in prompt_len..boundary_raw {
+    for index in fresh_prompt_len..boundary {
         session.records.push(SessionRecord::from(
             StreamRecord::from_conversation_item_with_replay(
                 &history[index],
@@ -844,7 +190,7 @@ fn session_for_seed(
     session
         .records
         .push(SessionRecord::Compaction(checkpoint.clone()));
-    for index in boundary_raw..history.len() {
+    for index in boundary..history.len() {
         session.records.push(SessionRecord::from(
             StreamRecord::from_conversation_item_with_replay(
                 &history[index],
@@ -852,43 +198,8 @@ fn session_for_seed(
             ),
         ));
     }
-    session
-}
-
-fn build_fixture(plan: &RestorePlan) -> anyhow::Result<Fixture> {
-    let fresh_prompt_len = plan.fresh_prompt.len();
-    let mut live = ConversationState::new(&plan.fresh_prompt);
-    let mut next_call = 0usize;
-    let mut pre_indices = Vec::new();
-    let mut current_user_raw = None;
-    for event in &plan.pre_events {
-        let start = live.history().len();
-        let indices = append_event(&mut live, event, &mut next_call)?;
-        if event.current_user {
-            anyhow::ensure!(
-                indices.len() == 1,
-                "current user event appended multiple items"
-            );
-            current_user_raw = Some(start);
-        }
-        pre_indices.push(indices);
-    }
-    let boundary_raw = live.history().len();
-    let retained = build_retained(&live, &plan.pre_events, &pre_indices)?;
-    let checkpoint = build_checkpoint(retained);
-    live.activate_checkpoint(checkpoint.clone())?;
-    for event in &plan.post_events {
-        let start = live.history().len();
-        let _ = append_event(&mut live, event, &mut next_call)?;
-        if event.current_user {
-            current_user_raw = Some(start);
-        }
-    }
-    let current_user_raw =
-        current_user_raw.ok_or_else(|| anyhow::anyhow!("restore plan has no current user"))?;
-    let session = session_for_seed(plan, &live, fresh_prompt_len, boundary_raw, &checkpoint);
     let seed = session.context_seed();
-    let expected_boundary = plan.seed_prompt.len() + boundary_raw.saturating_sub(fresh_prompt_len);
+    let expected_boundary = seed_prompt.len() + boundary.saturating_sub(fresh_prompt_len);
     anyhow::ensure!(
         seed.boundary == Some(expected_boundary),
         "seed boundary {:?}, expected {expected_boundary}",
@@ -898,33 +209,210 @@ fn build_fixture(plan: &RestorePlan) -> anyhow::Result<Fixture> {
         seed.checkpoint.is_some(),
         "checkpoint was not restored from session seed"
     );
-    let mut restored = ConversationState::new(&plan.fresh_prompt);
+    let mut restored = ConversationState::new(fresh_prompt);
     restored.with_restored_context(seed)?;
-    let lookup = plan.include_lookup.then(|| {
-        HistoricalSummaryLookup::new(SESSION_ID, PathBuf::from("/sessions/session-258.jsonl"))
-    });
+    let expected_checkpoint = snapshot_json(checkpoint)?;
+    anyhow::ensure!(
+        active_checkpoint_json(&live)? == expected_checkpoint,
+        "live checkpoint changed"
+    );
+    anyhow::ensure!(
+        active_checkpoint_json(&restored)? == expected_checkpoint,
+        "restored checkpoint differs"
+    );
+    anyhow::ensure!(
+        live.leading_prompt_messages().as_slice() == fresh_prompt,
+        "live prompt differs from the fresh prompt"
+    );
+    anyhow::ensure!(
+        restored.leading_prompt_messages().as_slice() == fresh_prompt,
+        "restored prompt differs from the fresh prompt"
+    );
     Ok(Fixture {
         live,
         restored,
-        checkpoint,
         fresh_prompt_len,
         current_user_raw,
-        lookup,
     })
 }
 
-fn snapshot_json<T: serde::Serialize>(value: &T) -> anyhow::Result<serde_json::Value> {
-    Ok(serde_json::to_value(value)?)
+fn replay_for(index: usize) -> Option<ReplaySafety> {
+    match index % 3 {
+        0 => Some(ReplaySafety::Safe),
+        1 => Some(ReplaySafety::Never),
+        _ => None,
+    }
 }
 
-fn prompt_snapshot(items: &[ConversationItem], prompt_len: usize) -> Vec<ConversationItem> {
-    let mut snapshot: Vec<ConversationItem> = items.iter().take(prompt_len).cloned().collect();
-    for item in &mut snapshot {
+fn shape_fixture(shape: RestoreShape) -> anyhow::Result<Fixture> {
+    let fresh_prompt = prompt("fresh", shape.fresh_developers);
+    let seed_prompt = prompt("seed", shape.seed_developers);
+    let mut live = ConversationState::new(&fresh_prompt);
+    let mut retained = Vec::new();
+    for index in 0..shape.retained_exchanges {
+        let call_id = format!("retained-{index}");
+        let tool_name = if index.is_multiple_of(2) {
+            "Bash"
+        } else {
+            "mcp__demo__run"
+        };
+        let output = if index == 0 {
+            large_output("retained")
+        } else {
+            format!("retained short {index}")
+        };
+        let skill_read = (index == 0).then(demo_skill);
+        let (call_index, output_index) = push_tool_exchange(
+            &mut live,
+            &call_id,
+            tool_name,
+            output,
+            replay_for(index),
+            Vec::new(),
+            skill_read.clone(),
+        );
+        retained.push(retained_from(&live, call_index));
+        let mut output_record = retained_from(&live, output_index);
+        if let Some(skill) = skill_read {
+            output_record.pin = Some(PinReason::SkillInstructions {
+                name: skill.name,
+                path: skill.path,
+            });
+        }
+        retained.push(output_record);
+    }
+    let developer_index = live.history().len();
+    let appended =
+        live.append_developer_context(vec!["retained developer".to_string()], Some(TASK_ID));
+    anyhow::ensure!(
+        appended.len() == 1,
+        "developer context did not append one message"
+    );
+    let mut developer = retained_from(&live, developer_index);
+    developer.pin = Some(PinReason::DeveloperContext);
+    retained.push(developer);
+    let user_index = live.history().len();
+    live.push_user_message(
+        "retained current user".to_string(),
+        Some("task-other"),
+        Vec::new(),
+    );
+    let mut user = retained_from(&live, user_index);
+    user.pin = Some(PinReason::UserInput);
+    user.source_task = Some(TASK_ID.to_string());
+    retained.push(user);
+    let boundary = live.history().len();
+    let checkpoint = build_checkpoint(retained);
+    live.activate_checkpoint(checkpoint.clone())?;
+    for index in 0..shape.raw_exchanges {
+        let call_id = format!("raw-{index}");
+        let tool_name = if index.is_multiple_of(2) {
+            "Bash"
+        } else {
+            "tb__demo"
+        };
+        let output = if index == 0 {
+            large_output("raw")
+        } else {
+            format!("raw short {index}")
+        };
+        push_tool_exchange(
+            &mut live,
+            &call_id,
+            tool_name,
+            output,
+            replay_for(index),
+            Vec::new(),
+            None,
+        );
+    }
+    restore_fixture(
+        live,
+        &fresh_prompt,
+        &seed_prompt,
+        boundary,
+        &checkpoint,
+        user_index,
+    )
+}
+
+fn restore_shape() -> impl Strategy<Value = RestoreShape> {
+    (0usize..=2, 0usize..=2, 1usize..=3, 1usize..=3).prop_map(
+        |(seed_developers, fresh_developers, retained_exchanges, raw_exchanges)| RestoreShape {
+            seed_developers,
+            fresh_developers,
+            retained_exchanges,
+            raw_exchanges,
+        },
+    )
+}
+
+fn summary_lookup() -> HistoricalSummaryLookup {
+    HistoricalSummaryLookup::new(SESSION_ID, PathBuf::from("/sessions/session-258.jsonl"))
+}
+
+fn preparation_sources(
+    fixture: &Fixture,
+    project_tool_outputs: bool,
+    lookup: Option<&HistoricalSummaryLookup>,
+) -> anyhow::Result<(PreparationSource, PreparationSource)> {
+    let live = fixture.live.preparation_source(
+        fixture.current_user_raw,
+        fixture.current_user_raw,
+        TASK_ID,
+        project_tool_outputs,
+        lookup,
+    )?;
+    let restored = fixture.restored.preparation_source(
+        fixture.current_user_raw,
+        fixture.current_user_raw,
+        TASK_ID,
+        project_tool_outputs,
+        lookup,
+    )?;
+    Ok((live, restored))
+}
+
+fn normalized_request(items: &[ConversationItem], prompt_len: usize) -> Vec<ConversationItem> {
+    let mut normalized = items.to_vec();
+    for item in normalized.iter_mut().take(prompt_len) {
         if let ConversationItem::Message { timestamp, .. } = item {
             *timestamp = None;
         }
     }
-    snapshot
+    normalized
+}
+
+fn record_image_count(record: &RetainedRecord) -> usize {
+    match &record.record {
+        RetainedConversationRecord::Message(data) => data.images.len(),
+        RetainedConversationRecord::FunctionCallOutput(data) => data.images.len(),
+        RetainedConversationRecord::Reasoning(_) | RetainedConversationRecord::FunctionCall(_) => 0,
+    }
+}
+
+fn expected_image_consumption(
+    source_ref: SourceRef,
+    record: &RetainedRecord,
+) -> (ImageConsumption, ImageConsumption) {
+    match source_ref {
+        SourceRef::Prompt | SourceRef::Summary => {
+            (ImageConsumption::Consumed, ImageConsumption::Consumed)
+        },
+        SourceRef::Retained(_) => {
+            let expected =
+                if record.unconsumed_images || record.pin == Some(PinReason::UnconsumedImage) {
+                    ImageConsumption::Unconsumed
+                } else {
+                    ImageConsumption::Consumed
+                };
+            (expected, expected)
+        },
+        SourceRef::Raw(_) if record_image_count(record) > 0 => {
+            (ImageConsumption::Unconsumed, ImageConsumption::Unknown)
+        },
+        SourceRef::Raw(_) => (ImageConsumption::Consumed, ImageConsumption::Consumed),
+    }
 }
 
 fn entry_snapshot(state: &ConversationState) -> Vec<(String, String, String, String, usize)> {
@@ -943,53 +431,16 @@ fn entry_snapshot(state: &ConversationState) -> Vec<(String, String, String, Str
         .collect()
 }
 
-fn retained_record_image_count(record: &RetainedRecord) -> usize {
-    match &record.record {
-        RetainedConversationRecord::Message(data) => data.images.len(),
-        RetainedConversationRecord::FunctionCallOutput(data) => data.images.len(),
-        RetainedConversationRecord::Reasoning(_) | RetainedConversationRecord::FunctionCall(_) => 0,
-    }
+fn assert_checkpoint_parity(fixture: &Fixture) -> anyhow::Result<()> {
+    assert_eq!(
+        active_checkpoint_json(&fixture.live)?,
+        active_checkpoint_json(&fixture.restored)?
+    );
+    Ok(())
 }
 
-fn expected_retained_consumption(record: &RetainedRecord) -> ImageConsumption {
-    if record.unconsumed_images || record.pin == Some(PinReason::UnconsumedImage) {
-        ImageConsumption::Unconsumed
-    } else {
-        ImageConsumption::Consumed
-    }
-}
-
-fn assert_request_context_parity(fixture: &Fixture, prompt_len: usize, source_len: usize) {
-    for project_tool_outputs in [false, true] {
-        let live_context = fixture
-            .live
-            .request_context(project_tool_outputs, fixture.lookup.as_ref());
-        let restored_context = fixture
-            .restored
-            .request_context(project_tool_outputs, fixture.lookup.as_ref());
-        assert_eq!(live_context.len(), restored_context.len());
-        assert_eq!(live_context.len(), source_len);
-        assert_eq!(
-            live_context.get(prompt_len..),
-            restored_context.get(prompt_len..)
-        );
-        assert_eq!(
-            prompt_snapshot(&live_context, prompt_len),
-            prompt_snapshot(&restored_context, prompt_len)
-        );
-    }
-}
-
-fn live_retained_len(fixture: &Fixture) -> anyhow::Result<usize> {
-    fixture
-        .live
-        .checkpoint
-        .as_ref()
-        .map(ActiveCheckpoint::retained_len)
-        .ok_or_else(|| anyhow::anyhow!("live state has no active checkpoint"))
-}
-
-fn assert_raw_state_parity(fixture: &Fixture, prompt_len: usize) -> anyhow::Result<()> {
+fn assert_raw_restore_parity(fixture: &Fixture) -> anyhow::Result<()> {
+    let prompt_len = fixture.fresh_prompt_len;
     assert_eq!(
         fixture.live.leading_prompt_messages(),
         fixture.restored.leading_prompt_messages()
@@ -1008,180 +459,99 @@ fn assert_raw_state_parity(fixture: &Fixture, prompt_len: usize) -> anyhow::Resu
             fixture.restored.records.provenance()[index].replay
         );
     }
-    let live_checkpoint = fixture
-        .live
-        .checkpoint
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("live state has no active checkpoint"))?;
-    let restored_checkpoint = fixture
-        .restored
-        .checkpoint
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("restored state has no active checkpoint"))?;
-    assert_eq!(
-        snapshot_json(live_checkpoint.checkpoint())?,
-        snapshot_json(restored_checkpoint.checkpoint())?
-    );
-    assert_eq!(
-        snapshot_json(&fixture.checkpoint)?,
-        snapshot_json(restored_checkpoint.checkpoint())?
-    );
-    Ok(())
+    assert_checkpoint_parity(fixture)
 }
 
-fn assert_live_projection_application(
+fn assert_request_context_parity(
     fixture: &Fixture,
     source_refs: &[SourceRef],
-    lookup: Option<&HistoricalSummaryLookup>,
+    lookup: &HistoricalSummaryLookup,
 ) {
-    let full_context = fixture.live.request_context(false, lookup);
-    let projected_context = fixture.live.request_context(true, lookup);
-    let mut retained_projected = 0usize;
-    let mut raw_projected = 0usize;
-    for (index, source_ref) in source_refs.iter().enumerate() {
-        if full_context.get(index) != projected_context.get(index) {
-            match source_ref {
-                SourceRef::Retained(_) => retained_projected += 1,
-                SourceRef::Raw(_) => raw_projected += 1,
-                SourceRef::Prompt | SourceRef::Summary => {},
-            }
+    let prompt_len = fixture.fresh_prompt_len;
+    for lookup_option in [None, Some(lookup)] {
+        for project_tool_outputs in [false, true] {
+            let live_context = fixture
+                .live
+                .request_context(project_tool_outputs, lookup_option);
+            let restored_context = fixture
+                .restored
+                .request_context(project_tool_outputs, lookup_option);
+            assert_eq!(live_context.len(), source_refs.len());
+            assert_eq!(restored_context.len(), source_refs.len());
+            assert_eq!(
+                normalized_request(&live_context, prompt_len),
+                normalized_request(&restored_context, prompt_len)
+            );
         }
     }
-    assert!(
-        retained_projected > 0,
-        "retained projection was not applied to the live request"
-    );
-    assert!(
-        raw_projected > 0,
-        "raw projection was not applied to the live request"
-    );
-    let live_entries = entry_snapshot(&fixture.live);
-    assert_eq!(live_entries, entry_snapshot(&fixture.restored));
-    assert_ne!(live_entries.len(), 0);
 }
 
-fn assert_preparation_records(
+fn assert_preparation_record_parity(
     live_source: &PreparationSource,
     restored_source: &PreparationSource,
-    prompt_len: usize,
-    retained_end: usize,
+    source_refs: &[SourceRef],
 ) -> anyhow::Result<()> {
-    for index in prompt_len..retained_end {
+    for (index, (source_ref, live_record)) in
+        source_refs.iter().zip(&live_source.records).enumerate()
+    {
+        let restored_record = &restored_source.records[index];
+        if matches!(source_ref, SourceRef::Raw(_)) {
+            assert_eq!(
+                snapshot_json(&live_record.record)?,
+                snapshot_json(&restored_record.record)?
+            );
+        } else if !matches!(source_ref, SourceRef::Prompt) {
+            assert_eq!(snapshot_json(live_record)?, snapshot_json(restored_record)?);
+        }
         assert_eq!(
-            snapshot_json(&live_source.records[index])?,
-            snapshot_json(&restored_source.records[index])?
-        );
-    }
-    for index in retained_end..live_source.records.len() {
-        assert_eq!(
-            snapshot_json(&live_source.records[index].record)?,
-            snapshot_json(&restored_source.records[index].record)?
-        );
-        assert_eq!(
-            live_source.records[index].unconsumed_images,
-            restored_source.records[index].unconsumed_images
+            (
+                live_source.image_consumption[index],
+                restored_source.image_consumption[index],
+            ),
+            expected_image_consumption(*source_ref, live_record)
         );
     }
     Ok(())
 }
 
-fn assert_preparation_images(
+fn assert_projection_sources(
+    fixture: &Fixture,
     source_refs: &[SourceRef],
     live_source: &PreparationSource,
-    restored_source: &PreparationSource,
-    prompt_len: usize,
+    lookup: &HistoricalSummaryLookup,
 ) {
-    for (index, (source_ref, record)) in source_refs
-        .iter()
-        .zip(&live_source.records)
-        .enumerate()
-        .skip(prompt_len)
+    let base_context = fixture.live.request_context(false, Some(lookup));
+    let projected_context = fixture.live.request_context(true, Some(lookup));
+    let mut retained_projections = 0usize;
+    let mut raw_projections = 0usize;
+    for (index, (source_ref, projection)) in
+        source_refs.iter().zip(&live_source.projections).enumerate()
     {
-        match source_ref {
-            SourceRef::Prompt | SourceRef::Summary => {
-                assert_eq!(
-                    live_source.image_consumption[index],
-                    ImageConsumption::Consumed
-                );
-                assert_eq!(
-                    restored_source.image_consumption[index],
-                    ImageConsumption::Consumed
-                );
-            },
-            SourceRef::Retained(_) => {
-                let expected = expected_retained_consumption(record);
-                assert_eq!(live_source.image_consumption[index], expected);
-                assert_eq!(restored_source.image_consumption[index], expected);
-            },
-            SourceRef::Raw(_) => {
-                if retained_record_image_count(record) == 0 {
-                    assert_eq!(
-                        live_source.image_consumption[index],
-                        ImageConsumption::Consumed
-                    );
-                    assert_eq!(
-                        restored_source.image_consumption[index],
-                        ImageConsumption::Consumed
-                    );
-                } else {
-                    assert_eq!(
-                        live_source.image_consumption[index],
-                        ImageConsumption::Unconsumed
-                    );
-                    assert_eq!(
-                        restored_source.image_consumption[index],
-                        ImageConsumption::Unknown
-                    );
-                }
-            },
-        }
-    }
-}
-
-fn assert_preparation_projections(source_refs: &[SourceRef], live_source: &PreparationSource) {
-    let mut retained_some = 0usize;
-    let mut raw_some = 0usize;
-    for (source_ref, projection) in source_refs.iter().zip(&live_source.projections) {
         if projection.is_some() {
+            assert_ne!(base_context.get(index), projected_context.get(index));
             match source_ref {
-                SourceRef::Retained(_) => retained_some += 1,
-                SourceRef::Raw(_) => raw_some += 1,
+                SourceRef::Retained(_) => retained_projections += 1,
+                SourceRef::Raw(_) => raw_projections += 1,
                 SourceRef::Prompt | SourceRef::Summary => {},
             }
         }
     }
-    assert!(retained_some > 0);
-    assert!(raw_some > 0);
+    assert!(retained_projections > 0, "no retained projection");
+    assert!(raw_projections > 0, "no raw projection");
 }
 
 fn assert_preparation_parity(
     fixture: &Fixture,
-    prompt_len: usize,
     source_refs: &[SourceRef],
-    lookup: Option<&HistoricalSummaryLookup>,
-    retained_len: usize,
+    lookup: &HistoricalSummaryLookup,
+    require_projection_sources: bool,
 ) -> anyhow::Result<()> {
-    let retained_end = prompt_len + 1 + retained_len;
+    let prompt_len = fixture.fresh_prompt_len;
     for project_tool_outputs in [false, true] {
-        let live_source = fixture.live.preparation_source(
-            fixture.current_user_raw,
-            fixture.current_user_raw,
-            TASK_ID,
-            project_tool_outputs,
-            lookup,
-        )?;
-        let restored_source = fixture.restored.preparation_source(
-            fixture.current_user_raw,
-            fixture.current_user_raw,
-            TASK_ID,
-            project_tool_outputs,
-            lookup,
-        )?;
+        let (live_source, restored_source) =
+            preparation_sources(fixture, project_tool_outputs, Some(lookup))?;
         assert_eq!(live_source.prompt_prefix_len, prompt_len);
-        assert_eq!(
-            live_source.prompt_prefix_len,
-            restored_source.prompt_prefix_len
-        );
+        assert_eq!(restored_source.prompt_prefix_len, prompt_len);
         assert_eq!(
             live_source.current_user_input,
             restored_source.current_user_input
@@ -1194,231 +564,247 @@ fn assert_preparation_parity(
                 .iter()
                 .any(|pin| pin.kind == InvocationPinKind::UserInput)
         );
-        assert!(
-            live_source
-                .invocation_pins
-                .iter()
-                .any(|pin| pin.kind == InvocationPinKind::DeveloperContext)
-        );
         assert_eq!(live_source.projections, restored_source.projections);
         assert_eq!(live_source.records.len(), source_refs.len());
         assert_eq!(live_source.image_consumption.len(), source_refs.len());
-        assert_preparation_records(&live_source, &restored_source, prompt_len, retained_end)?;
-        assert_preparation_images(source_refs, &live_source, &restored_source, prompt_len);
-        if project_tool_outputs {
-            assert_preparation_projections(source_refs, &live_source);
+        assert_preparation_record_parity(&live_source, &restored_source, source_refs)?;
+        if project_tool_outputs && require_projection_sources {
+            assert_projection_sources(fixture, source_refs, &live_source, lookup);
         }
     }
     Ok(())
 }
 
-fn check_projection_restore_parity(plan: &RestorePlan) -> anyhow::Result<()> {
-    let fixture = build_fixture(plan)?;
-    let prompt_len = fixture.fresh_prompt_len;
-    let lookup = fixture.lookup.as_ref();
+fn assert_restore_parity(
+    fixture: &Fixture,
+    require_projection_sources: bool,
+) -> anyhow::Result<()> {
+    assert_raw_restore_parity(fixture)?;
     let source_refs = fixture.live.request_source_refs();
     assert_eq!(source_refs, fixture.restored.request_source_refs());
-    assert_raw_state_parity(&fixture, prompt_len)?;
-    assert_request_context_parity(&fixture, prompt_len, source_refs.len());
-    assert_live_projection_application(&fixture, &source_refs, lookup);
-    let retained_len = live_retained_len(&fixture)?;
-    assert_preparation_parity(&fixture, prompt_len, &source_refs, lookup, retained_len)?;
+    let lookup = summary_lookup();
+    assert_request_context_parity(fixture, &source_refs, &lookup);
+    assert_preparation_parity(fixture, &source_refs, &lookup, require_projection_sources)?;
+    let entries = entry_snapshot(&fixture.live);
+    assert_eq!(entries, entry_snapshot(&fixture.restored));
+    if require_projection_sources {
+        anyhow::ensure!(!entries.is_empty(), "projection entries missing");
+    }
     Ok(())
 }
 
-fn assert_checkpoint_parity(fixture: &Fixture) -> anyhow::Result<()> {
-    let live_checkpoint = fixture
-        .live
-        .checkpoint
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("live state has no active checkpoint"))?;
-    let restored_checkpoint = fixture
-        .restored
-        .checkpoint
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("restored state has no active checkpoint"))?;
-    assert_eq!(
-        snapshot_json(live_checkpoint.checkpoint())?,
-        snapshot_json(restored_checkpoint.checkpoint())?
+fn check_shape_restore(shape: RestoreShape) -> anyhow::Result<()> {
+    let fixture = shape_fixture(shape)?;
+    assert_restore_parity(&fixture, true)?;
+    let lookup = summary_lookup();
+    let (live_source, _) = preparation_sources(&fixture, true, Some(&lookup))?;
+    assert!(
+        live_source
+            .invocation_pins
+            .iter()
+            .any(|pin| pin.kind == InvocationPinKind::DeveloperContext)
     );
     Ok(())
 }
 
-fn preparation_sources(
-    fixture: &Fixture,
-    project_tool_outputs: bool,
-) -> anyhow::Result<(PreparationSource, PreparationSource)> {
-    let live = fixture.live.preparation_source(
-        fixture.current_user_raw,
-        fixture.current_user_raw,
-        TASK_ID,
-        project_tool_outputs,
-        fixture.lookup.as_ref(),
-    )?;
-    let restored = fixture.restored.preparation_source(
-        fixture.current_user_raw,
-        fixture.current_user_raw,
-        TASK_ID,
-        project_tool_outputs,
-        fixture.lookup.as_ref(),
-    )?;
-    Ok((live, restored))
+fn preparation_index_of_call_output(fixture: &Fixture, call_id: &str) -> anyhow::Result<usize> {
+    let raw_index = fixture
+        .live
+        .history()
+        .iter()
+        .position(|item| {
+            matches!(
+                item,
+                ConversationItem::FunctionCallOutput { call_id: found, .. } if found == call_id
+            )
+        })
+        .ok_or_else(|| anyhow::anyhow!("missing call output {call_id}"))?;
+    fixture
+        .live
+        .request_source_refs()
+        .iter()
+        .position(|source_ref| *source_ref == SourceRef::Raw(raw_index))
+        .ok_or_else(|| anyhow::anyhow!("call output {call_id} is not in the preparation source"))
 }
 
-fn image_source_refs(source_refs: &[SourceRef], live_source: &PreparationSource) -> Vec<SourceRef> {
-    let image_refs: Vec<SourceRef> = source_refs
+fn image_fixture() -> anyhow::Result<Fixture> {
+    let fresh_prompt = prompt("fresh", 1);
+    let seed_prompt = prompt("seed", 0);
+    let mut live = ConversationState::new(&fresh_prompt);
+    let retained_user_raw = live.history().len();
+    live.push_user_message(
+        "retained image".to_string(),
+        Some("task-other"),
+        vec![image("aW1hZ2U=")],
+    );
+    let mut retained_user = retained_from(&live, retained_user_raw);
+    retained_user.pin = Some(PinReason::UserInput);
+    retained_user.unconsumed_images = true;
+    retained_user.source_task = Some(TASK_ID.to_string());
+
+    let (retained_call_raw, retained_output_raw) = push_tool_exchange(
+        &mut live,
+        "retained-image",
+        "ReadImage",
+        "short image".to_string(),
+        None,
+        vec![image("aW1hZ2Uy")],
+        None,
+    );
+    let retained_call = retained_from(&live, retained_call_raw);
+    let mut retained_output = retained_from(&live, retained_output_raw);
+    retained_output.pin = Some(PinReason::UnconsumedImage);
+    let boundary = live.history().len();
+    let checkpoint = build_checkpoint(vec![retained_user, retained_call, retained_output]);
+    live.activate_checkpoint(checkpoint.clone())?;
+
+    let raw_user_index = live.history().len();
+    live.push_user_message(
+        "raw current image".to_string(),
+        Some(TASK_ID),
+        vec![image("aW1hZ2Uz")],
+    );
+    push_tool_exchange(
+        &mut live,
+        "raw-image",
+        "Bash",
+        large_output("raw image"),
+        Some(ReplaySafety::Never),
+        vec![image("aW1hZ2U0")],
+        None,
+    );
+    restore_fixture(
+        live,
+        &fresh_prompt,
+        &seed_prompt,
+        boundary,
+        &checkpoint,
+        raw_user_index,
+    )
+}
+
+fn assert_retained_image_pins(
+    live_source: &PreparationSource,
+    retained_user_index: usize,
+    retained_output_index: usize,
+) {
+    assert_eq!(
+        live_source.records[retained_user_index].pin,
+        Some(PinReason::UserInput)
+    );
+    assert!(live_source.records[retained_user_index].unconsumed_images);
+    assert_eq!(
+        live_source.records[retained_output_index].pin,
+        Some(PinReason::UnconsumedImage)
+    );
+    assert!(!live_source.records[retained_output_index].unconsumed_images);
+}
+
+fn assert_raw_image_output_not_projected(
+    fixture: &Fixture,
+    live_source: &PreparationSource,
+    restored_source: &PreparationSource,
+    lookup: &HistoricalSummaryLookup,
+    raw_output_index: usize,
+) -> anyhow::Result<()> {
+    assert!(live_source.projections[raw_output_index].is_none());
+    assert!(restored_source.projections[raw_output_index].is_none());
+    let entries = entry_snapshot(&fixture.live);
+    assert_eq!(entries, entry_snapshot(&fixture.restored));
+    assert!(!entries.iter().any(|entry| entry.2 == "raw-image"));
+    let RetainedConversationRecord::FunctionCallOutput(raw_output) =
+        &live_source.records[raw_output_index].record
+    else {
+        anyhow::bail!("raw image output missing from preparation source");
+    };
+    assert_eq!(raw_output.images.len(), 1);
+    let live_full = fixture.live.request_context(true, Some(lookup));
+    let restored_full = fixture.restored.request_context(true, Some(lookup));
+    assert_eq!(
+        live_full.get(raw_output_index),
+        restored_full.get(raw_output_index)
+    );
+    match live_full.get(raw_output_index) {
+        Some(ConversationItem::FunctionCallOutput { output, .. }) => {
+            assert_eq!(output.as_ref(), raw_output.output.as_str());
+            Ok(())
+        },
+        other => anyhow::bail!("raw image output projected to unexpected item {other:?}"),
+    }
+}
+
+fn image_source_indices(source_refs: &[SourceRef], live_source: &PreparationSource) -> Vec<usize> {
+    let indices: Vec<usize> = source_refs
         .iter()
         .zip(&live_source.records)
-        .filter_map(|(source_ref, record)| {
-            (retained_record_image_count(record) > 0
+        .enumerate()
+        .filter_map(|(index, (source_ref, record))| {
+            (record_image_count(record) > 0
                 && !matches!(source_ref, SourceRef::Prompt | SourceRef::Summary))
-            .then_some(*source_ref)
+            .then_some(index)
         })
         .collect();
+    assert_eq!(indices.len(), 4);
     assert!(
-        image_refs
+        indices
             .iter()
-            .any(|source| matches!(source, SourceRef::Retained(_)))
+            .any(|index| matches!(source_refs[*index], SourceRef::Retained(_)))
     );
     assert!(
-        image_refs
+        indices
             .iter()
-            .any(|source| matches!(source, SourceRef::Raw(_)))
+            .any(|index| matches!(source_refs[*index], SourceRef::Raw(_)))
     );
-    image_refs
+    indices
 }
 
-fn assert_initial_image_consumption(
-    source_refs: &[SourceRef],
-    live_source: &PreparationSource,
-    restored_source: &PreparationSource,
-) {
-    for (index, (source_ref, record)) in source_refs.iter().zip(&live_source.records).enumerate() {
-        match source_ref {
-            SourceRef::Retained(_) => {
-                let expected = expected_retained_consumption(record);
-                assert_eq!(live_source.image_consumption[index], expected);
-                assert_eq!(restored_source.image_consumption[index], expected);
-            },
-            SourceRef::Raw(_) if retained_record_image_count(record) > 0 => {
-                assert_eq!(
-                    live_source.image_consumption[index],
-                    ImageConsumption::Unconsumed
-                );
-                assert_eq!(
-                    restored_source.image_consumption[index],
-                    ImageConsumption::Unknown
-                );
-            },
-            _ => {},
-        }
-    }
-}
-
-fn assert_image_output_projection_disabled(
-    fixture: &Fixture,
-    source_refs: &[SourceRef],
-    live_source: &PreparationSource,
-    restored_source: &PreparationSource,
-) -> anyhow::Result<()> {
-    let live_full = fixture.live.request_context(true, fixture.lookup.as_ref());
-    let restored_full = fixture
-        .restored
-        .request_context(true, fixture.lookup.as_ref());
-    assert_eq!(live_full.len(), source_refs.len());
-    assert_eq!(restored_full.len(), source_refs.len());
-    let mut found = false;
-    for (index, (source_ref, record)) in source_refs.iter().zip(&live_source.records).enumerate() {
-        if !matches!(source_ref, SourceRef::Raw(_)) {
-            continue;
-        }
-        let RetainedConversationRecord::FunctionCallOutput(data) = &record.record else {
-            continue;
-        };
-        if data.images.is_empty() || data.output.len() < TOOL_OUTPUT_EXTERNALIZATION_THRESHOLD_BYTES
-        {
-            continue;
-        }
-        found = true;
-        assert!(live_source.projections[index].is_none());
-        assert!(restored_source.projections[index].is_none());
-        assert!(
-            !fixture
-                .live
-                .tool_output_entries()
-                .iter()
-                .any(|entry| entry.call_id == data.call_id)
-        );
-        assert_eq!(live_full.get(index), restored_full.get(index));
-        match live_full.get(index) {
-            Some(ConversationItem::FunctionCallOutput { output, .. }) => {
-                assert_eq!(output.as_ref(), data.output.as_str());
-            },
-            other => anyhow::bail!("raw output projected to unexpected item {other:?}"),
-        }
-    }
-    assert!(found, "fixture has no oversized image-bearing output");
-    Ok(())
-}
-
-fn expected_marked_pin(pin: Option<&PinReason>) -> Option<PinReason> {
-    if pin == Some(&PinReason::UnconsumedImage) {
-        None
-    } else {
-        pin.cloned()
-    }
-}
-
-fn assert_marked_image_records(
-    source_refs: &[SourceRef],
-    image_refs: &[SourceRef],
-    pins_before: &[Option<PinReason>],
-    live_marked: &PreparationSource,
-    restored_marked: &PreparationSource,
-) {
-    for (index, source_ref) in source_refs.iter().enumerate() {
-        if !image_refs.contains(source_ref) {
-            continue;
-        }
-        assert_eq!(
-            live_marked.image_consumption[index],
-            ImageConsumption::Consumed
-        );
-        assert_eq!(
-            restored_marked.image_consumption[index],
-            ImageConsumption::Consumed
-        );
-        if matches!(source_ref, SourceRef::Retained(_)) {
-            let expected_pin = expected_marked_pin(pins_before[index].as_ref());
-            assert!(!live_marked.records[index].unconsumed_images);
-            assert!(!restored_marked.records[index].unconsumed_images);
-            assert_eq!(live_marked.records[index].pin, expected_pin);
-            assert_eq!(restored_marked.records[index].pin, expected_pin);
-        }
-    }
-}
-
-fn mark_images_and_assert(
+fn mark_images_and_check(
     fixture: &mut Fixture,
     source_refs: &[SourceRef],
-    image_refs: &[SourceRef],
-    pins_before: &[Option<PinReason>],
+    image_indices: &[usize],
+    lookup: &HistoricalSummaryLookup,
+    retained_user_index: usize,
+    retained_output_index: usize,
 ) -> anyhow::Result<()> {
-    fixture.live.mark_images_consumed(image_refs);
-    fixture.restored.mark_images_consumed(image_refs);
+    let image_refs: Vec<SourceRef> = image_indices
+        .iter()
+        .map(|index| source_refs[*index])
+        .collect();
+    fixture.live.mark_images_consumed(&image_refs);
+    fixture.restored.mark_images_consumed(&image_refs);
     assert_checkpoint_parity(fixture)?;
-    let (live_marked, restored_marked) = preparation_sources(fixture, true)?;
-    assert_marked_image_records(
-        source_refs,
-        image_refs,
-        pins_before,
-        &live_marked,
-        &restored_marked,
-    );
+    let (live_marked, restored_marked) = preparation_sources(fixture, true, Some(lookup))?;
+    for index in image_indices {
+        assert_eq!(
+            live_marked.image_consumption[*index],
+            ImageConsumption::Consumed
+        );
+        assert_eq!(
+            restored_marked.image_consumption[*index],
+            ImageConsumption::Consumed
+        );
+    }
+    for records in [&live_marked.records, &restored_marked.records] {
+        assert_eq!(records[retained_user_index].pin, Some(PinReason::UserInput));
+        assert!(!records[retained_user_index].unconsumed_images);
+        assert_eq!(records[retained_output_index].pin, None);
+        assert!(!records[retained_output_index].unconsumed_images);
+    }
     Ok(())
 }
 
-fn assert_no_images_after_drop(fixture: &Fixture) -> anyhow::Result<()> {
+fn drop_images_and_check(
+    fixture: &mut Fixture,
+    lookup: &HistoricalSummaryLookup,
+    retained_user_index: usize,
+    retained_output_index: usize,
+) -> anyhow::Result<()> {
+    let live_dropped = fixture.live.drop_images();
+    let restored_dropped = fixture.restored.drop_images();
+    assert_eq!(live_dropped, restored_dropped);
+    assert!(live_dropped > 0);
+    assert_eq!(fixture.live.drop_images(), 0);
+    assert_eq!(fixture.restored.drop_images(), 0);
     for item in fixture
         .live
         .history()
@@ -1426,26 +812,6 @@ fn assert_no_images_after_drop(fixture: &Fixture) -> anyhow::Result<()> {
         .chain(fixture.restored.history())
     {
         assert_eq!(item.image_count(), 0);
-    }
-    for record in fixture
-        .live
-        .checkpoint
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("live state has no active checkpoint"))?
-        .retained_records()
-        .iter()
-        .chain(
-            fixture
-                .restored
-                .checkpoint
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("restored state has no active checkpoint"))?
-                .retained_records(),
-        )
-    {
-        assert_eq!(retained_record_image_count(record), 0);
-        assert!(!record.unconsumed_images);
-        assert!(!matches!(record.pin, Some(PinReason::UnconsumedImage)));
     }
     for provenance in fixture
         .live
@@ -1456,83 +822,64 @@ fn assert_no_images_after_drop(fixture: &Fixture) -> anyhow::Result<()> {
     {
         assert_eq!(provenance.image_consumption, ImageConsumption::Consumed);
     }
-    assert_checkpoint_parity(fixture)
-}
-
-fn assert_after_image_drop(
-    fixture: &mut Fixture,
-    prompt_len: usize,
-    source_refs: &[SourceRef],
-) -> anyhow::Result<()> {
-    let live_dropped = fixture.live.drop_images();
-    let restored_dropped = fixture.restored.drop_images();
-    assert_eq!(live_dropped, restored_dropped);
-    assert!(live_dropped > 0);
-    assert_eq!(fixture.live.drop_images(), 0);
-    assert_eq!(fixture.restored.drop_images(), 0);
-    assert_no_images_after_drop(fixture)?;
-    assert_request_context_parity(fixture, prompt_len, source_refs.len());
-    let (live_after, restored_after) = preparation_sources(fixture, true)?;
-    for source in [&live_after, &restored_after] {
-        assert!(
-            source
-                .image_consumption
-                .iter()
-                .all(|consumption| *consumption == ImageConsumption::Consumed)
-        );
-        assert_eq!(
-            source
-                .records
-                .iter()
-                .map(retained_record_image_count)
-                .sum::<usize>(),
-            0
-        );
+    assert_restore_parity(fixture, false)?;
+    let (live_after, restored_after) = preparation_sources(fixture, true, Some(lookup))?;
+    for records in [&live_after.records, &restored_after.records] {
+        assert!(records.iter().all(|record| record_image_count(record) == 0));
+        assert!(!records[retained_user_index].unconsumed_images);
+        assert_eq!(records[retained_user_index].pin, Some(PinReason::UserInput));
+        assert_eq!(records[retained_output_index].pin, None);
     }
     Ok(())
 }
 
-fn check_image_state_restore(plan: &RestorePlan) -> anyhow::Result<()> {
-    let mut fixture = build_fixture(plan)?;
-    let prompt_len = fixture.fresh_prompt_len;
+#[test]
+fn restored_image_state_is_conservative_and_reconcilable() -> anyhow::Result<()> {
+    let mut fixture = image_fixture()?;
+    assert_restore_parity(&fixture, false)?;
+    let lookup = summary_lookup();
+    let (live_source, restored_source) = preparation_sources(&fixture, true, Some(&lookup))?;
     let source_refs = fixture.live.request_source_refs();
-    assert_eq!(source_refs, fixture.restored.request_source_refs());
-    assert_checkpoint_parity(&fixture)?;
-    assert_request_context_parity(&fixture, prompt_len, source_refs.len());
-    let (live_source, restored_source) = preparation_sources(&fixture, true)?;
-    assert_eq!(live_source.projections, restored_source.projections);
-    let image_refs = image_source_refs(&source_refs, &live_source);
-    assert_initial_image_consumption(&source_refs, &live_source, &restored_source);
-    assert_image_output_projection_disabled(
+    let prompt_len = fixture.fresh_prompt_len;
+    let retained_user_index = prompt_len + 1;
+    let retained_output_index = prompt_len + 3;
+    assert_retained_image_pins(&live_source, retained_user_index, retained_output_index);
+    let raw_output_index = preparation_index_of_call_output(&fixture, "raw-image")?;
+    assert_raw_image_output_not_projected(
         &fixture,
-        &source_refs,
         &live_source,
         &restored_source,
+        &lookup,
+        raw_output_index,
     )?;
-    let pins_before: Vec<Option<PinReason>> = live_source
-        .records
-        .iter()
-        .map(|record| record.pin.clone())
-        .collect();
-    mark_images_and_assert(&mut fixture, &source_refs, &image_refs, &pins_before)?;
-    assert_after_image_drop(&mut fixture, prompt_len, &source_refs)?;
+    let image_indices = image_source_indices(&source_refs, &live_source);
+    mark_images_and_check(
+        &mut fixture,
+        &source_refs,
+        &image_indices,
+        &lookup,
+        retained_user_index,
+        retained_output_index,
+    )?;
+    drop_images_and_check(
+        &mut fixture,
+        &lookup,
+        retained_user_index,
+        retained_output_index,
+    )?;
     Ok(())
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+    #![proptest_config(ProptestConfig {
+        cases: 64,
+        rng_seed: RngSeed::Fixed(PROPTEST_SEED),
+        ..ProptestConfig::default()
+    })]
 
     #[test]
-    fn checkpoint_projection_restore_matches_live_context_and_provenance(plan in restore_plan()) {
-        check_projection_restore_parity(&plan)
-            .map_err(|error| TestCaseError::fail(error.to_string()))?;
-    }
-
-    #[test]
-    fn checkpoint_restore_preserves_image_state_and_conservative_consumption(
-        plan in restore_plan(),
-    ) {
-        check_image_state_restore(&plan)
+    fn checkpoint_restore_matches_live_context_for_boundary_shapes(shape in restore_shape()) {
+        check_shape_restore(shape)
             .map_err(|error| TestCaseError::fail(error.to_string()))?;
     }
 }

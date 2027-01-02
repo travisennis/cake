@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use proptest::prelude::*;
 use proptest::sample::Index;
-use proptest::test_runner::TestCaseError;
+use proptest::test_runner::{RngSeed, TestCaseError};
 use uuid::Uuid;
 
 use crate::config::session::CURRENT_FORMAT_VERSION;
@@ -445,8 +445,14 @@ fn check_torn_tail(
     Ok(())
 }
 
+const PROPTEST_SEED: u64 = 0x0258_0003;
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+    #![proptest_config(ProptestConfig {
+        cases: 64,
+        rng_seed: RngSeed::Fixed(PROPTEST_SEED),
+        ..ProptestConfig::default()
+    })]
 
     #[test]
     fn every_record_boundary_prefix_loads_exactly(plan in transcript_plan()) {

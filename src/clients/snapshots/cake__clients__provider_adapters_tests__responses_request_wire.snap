@@ -77,6 +77,18 @@ expression: responses
         }
       ],
       "type": "function_call_output"
+    },
+    {
+      "arguments": "{\"command\":\"pwd\"}",
+      "call_id": "call-0-1",
+      "id": "function-0-1",
+      "name": "Bash",
+      "type": "function_call"
+    },
+    {
+      "call_id": "call-0-1",
+      "output": "output-0-1-workspace",
+      "type": "function_call_output"
     }
   ],
   "instructions": "System prompt",
