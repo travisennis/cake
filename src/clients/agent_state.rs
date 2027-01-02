@@ -1455,3 +1455,7 @@ fn resolve_assistant_message(items: &[ConversationItem]) -> Option<String> {
         }
     })
 }
+
+#[cfg(test)]
+#[path = "agent_state_tests.rs"]
+mod tests;
