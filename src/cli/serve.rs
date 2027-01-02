@@ -35,6 +35,10 @@ mod admission;
 mod ingress;
 mod mcp;
 
+#[cfg(test)]
+#[path = "serve_tests.rs"]
+mod tests;
+
 const PROTOCOL: &str = "cake-serve";
 const VERSION: u32 = 1;
 const MAX_PROMPT_BYTES: usize = 10 * 1024 * 1024;
@@ -240,6 +244,40 @@ enum IdleAction {
     TransportClosed,
 }
 
+type ServeSink = Arc<dyn Fn(&str) -> anyhow::Result<()> + Send + Sync>;
+
+struct ServeOutput {
+    sink: ServeSink,
+}
+
+impl ServeOutput {
+    fn stdout() -> Self {
+        Self {
+            sink: Arc::new(CliOutputSink::write_stream_record),
+        }
+    }
+
+    fn write(&self, frame: &ServeFrame) -> anyhow::Result<()> {
+        let json = serde_json::to_string(frame).context("failed to serialize serve frame")?;
+        (self.sink)(&json)
+    }
+
+    fn emit(&self, frame: &ServeFrame) -> anyhow::Result<bool> {
+        match self.write(frame) {
+            Ok(()) => Ok(true),
+            Err(error) if CliOutputSink::is_closed_output(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn emit_idle(&self, last_task_id: Option<&str>, outcome: &'static str) -> anyhow::Result<bool> {
+        self.emit(&ServeFrame::Idle {
+            last_task_id: last_task_id.map(ToOwned::to_owned),
+            outcome,
+        })
+    }
+}
+
 struct ServeLoop {
     inbound: InputReceiver,
     signals: InterruptListeners,
@@ -252,6 +290,7 @@ struct ServeLoop {
     prepared_events: Receiver<PrepareOutcome>,
     mcp: ServeMcp,
     mcp_events: UnboundedReceiver<ReconnectEvent>,
+    output: ServeOutput,
 }
 
 impl ServeLoop {
@@ -274,6 +313,7 @@ impl ServeLoop {
             prepared_events,
             mcp,
             mcp_events,
+            output: ServeOutput::stdout(),
         })
     }
 
@@ -512,7 +552,7 @@ impl ServeLoop {
     fn emit_pending_idle(&self, outcome: Option<&'static str>) -> anyhow::Result<bool> {
         outcome.map_or_else(
             || Ok(true),
-            |outcome| emit_idle(self.last_task_id.as_deref(), outcome),
+            |outcome| self.output.emit_idle(self.last_task_id.as_deref(), outcome),
         )
     }
 
@@ -614,7 +654,10 @@ impl ServeLoop {
             runtime.shutdown_success().await;
             return Ok(false);
         }
-        if !emit_idle(self.last_task_id.as_deref(), "interrupted")? {
+        if !self
+            .output
+            .emit_idle(self.last_task_id.as_deref(), "interrupted")?
+        {
             runtime.shutdown_success().await;
             return Ok(false);
         }
@@ -635,7 +678,10 @@ impl ServeLoop {
         {
             drop(self.cancel_queue(reason));
             drop(self.cancel_reservations(reason));
-            drop(emit_idle(self.last_task_id.as_deref(), "interrupted"));
+            drop(
+                self.output
+                    .emit_idle(self.last_task_id.as_deref(), "interrupted"),
+            );
         }
         runtime.shutdown_success().await;
         Ok(())
@@ -819,7 +865,7 @@ impl ServeLoop {
     fn cancel_reservations(&mut self, reason: &str) -> anyhow::Result<bool> {
         let ids = self.admission.cancel_all(&mut self.outstanding);
         for id in ids {
-            if !emit(&ServeFrame::PromptCancelled {
+            if !self.output.emit(&ServeFrame::PromptCancelled {
                 id,
                 reason: reason.to_string(),
             })? {
@@ -850,7 +896,7 @@ impl ServeLoop {
     fn cancel_queue(&mut self, reason: &str) -> anyhow::Result<()> {
         for prompt in self.queue.drain() {
             self.outstanding.remove(&prompt.id);
-            write_frame(&ServeFrame::PromptCancelled {
+            self.output.write(&ServeFrame::PromptCancelled {
                 id: prompt.id,
                 reason: reason.to_string(),
             })?;
@@ -871,7 +917,7 @@ impl ServeLoop {
                 Ok(true)
             },
             TaskRunState::NeverStarted(_) => {
-                if !emit(&ServeFrame::PromptCancelled {
+                if !self.output.emit(&ServeFrame::PromptCancelled {
                     id: prompt_id.to_string(),
                     reason: reason.to_string(),
                 })? {
@@ -880,7 +926,7 @@ impl ServeLoop {
                 Ok(true)
             },
             TaskRunState::Fatal(error) => {
-                drop(emit(&fatal_error(prompt_id, &error)));
+                drop(self.output.emit(&fatal_error(prompt_id, &error)));
                 runtime.shutdown_error().await;
                 Err(error)
             },

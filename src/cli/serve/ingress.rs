@@ -51,6 +51,13 @@ impl InputReceiver {
         receiver
     }
 
+    #[cfg(test)]
+    pub(super) fn detached() -> Self {
+        Self {
+            shared: Arc::new(InputShared::new()),
+        }
+    }
+
     pub(super) async fn recv(&self) -> Inbound {
         loop {
             let notified = self.shared.ready.notified();
