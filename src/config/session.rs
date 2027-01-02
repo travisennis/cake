@@ -1348,3 +1348,7 @@ fn try_lock_session_file(file: &File, path: &Path) -> anyhow::Result<bool> {
         },
     }
 }
+
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod tests;
