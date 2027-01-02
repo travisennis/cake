@@ -1,0 +1,97 @@
+---
+source: src/clients/provider_adapters_tests.rs
+expression: chat
+---
+{
+  "max_completion_tokens": 512,
+  "messages": [
+    {
+      "content": "System prompt",
+      "role": "system"
+    },
+    {
+      "content": "Project context",
+      "role": "user"
+    },
+    {
+      "content": [
+        {
+          "text": "Inspect the image",
+          "type": "text"
+        },
+        {
+          "image_url": {
+            "url": "data:image/png;base64,aW1hZ2U="
+          },
+          "type": "image_url"
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "content": "Checking.",
+      "reasoning_content": "Look closely.",
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "function": {
+            "arguments": "{\"path\":\"shot.png\"}",
+            "name": "Read"
+          },
+          "id": "call-0-0",
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "content": "output-0-0-shot.png",
+      "role": "tool",
+      "tool_call_id": "call-0-0"
+    },
+    {
+      "content": [
+        {
+          "text": "output-0-0-shot.png",
+          "type": "text"
+        },
+        {
+          "image_url": {
+            "url": "data:image/png;base64,aW1hZ2U="
+          },
+          "type": "image_url"
+        }
+      ],
+      "role": "user"
+    }
+  ],
+  "model": "test/model",
+  "reasoning_effort": "medium",
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  },
+  "temperature": 0.2,
+  "tool_choice": "auto",
+  "tools": [
+    {
+      "function": {
+        "description": "Read a file",
+        "name": "Read",
+        "parameters": {
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    }
+  ],
+  "top_k": 40,
+  "top_p": 0.9
+}

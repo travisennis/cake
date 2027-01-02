@@ -111,3 +111,6 @@ pub fn telemetry_safe_provider_error_detail(error: &anyhow::Error) -> Option<Str
     }
     None
 }
+
+#[cfg(test)]
+mod provider_adapters_tests;

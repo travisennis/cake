@@ -138,6 +138,10 @@ pub(super) async fn parse_response(
     }
 
     let chat_response = read_chat_response(response, model, stall_window).await?;
+    turn_result_from_response(chat_response)
+}
+
+pub(super) fn turn_result_from_response(chat_response: ChatResponse) -> anyhow::Result<TurnResult> {
     trace!(target: "cake", "{chat_response:?}");
 
     let response_id = chat_response.id.as_deref().unwrap_or("<missing id>");

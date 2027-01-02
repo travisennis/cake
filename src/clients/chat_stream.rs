@@ -305,6 +305,20 @@ pub(super) async fn parse_streaming_response(
     }
 }
 
+#[cfg(test)]
+pub(super) fn parse_complete_body(body: &str, tools: &[Tool]) -> anyhow::Result<TurnResult> {
+    let mut accumulator = ChatStreamAccumulator::default();
+    let mut sink: Option<&mut dyn ProviderStreamSink> = None;
+    let mut decoder = SseDecoder::default();
+
+    decoder.push(body.as_bytes(), &mut |data| {
+        accumulator.apply(data, &mut sink)
+    })?;
+    decoder.finish(&mut |data| accumulator.apply(data, &mut sink))?;
+
+    finish(accumulator, tools)
+}
+
 fn finish(mut accumulator: ChatStreamAccumulator, tools: &[Tool]) -> anyhow::Result<TurnResult> {
     let usage = accumulator.usage();
     for call in accumulator.tool_calls.values_mut() {

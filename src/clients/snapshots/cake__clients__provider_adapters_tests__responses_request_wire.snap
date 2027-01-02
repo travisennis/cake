@@ -1,0 +1,111 @@
+---
+source: src/clients/provider_adapters_tests.rs
+expression: responses
+---
+{
+  "input": [
+    {
+      "content": [
+        {
+          "text": "Project context",
+          "type": "input_text"
+        }
+      ],
+      "role": "developer",
+      "type": "message"
+    },
+    {
+      "content": [
+        {
+          "text": "Inspect the image",
+          "type": "input_text"
+        },
+        {
+          "image_url": "data:image/png;base64,aW1hZ2U=",
+          "type": "input_image"
+        }
+      ],
+      "role": "user",
+      "type": "message"
+    },
+    {
+      "content": [
+        {
+          "text": "Look closely.",
+          "type": "reasoning_text"
+        }
+      ],
+      "id": "reasoning-0",
+      "summary": [
+        {
+          "text": "Look closely.",
+          "type": "summary_text"
+        }
+      ],
+      "type": "reasoning"
+    },
+    {
+      "content": [
+        {
+          "annotations": [],
+          "text": "Checking.",
+          "type": "output_text"
+        }
+      ],
+      "id": "message-0",
+      "role": "assistant",
+      "status": "completed",
+      "type": "message"
+    },
+    {
+      "arguments": "{\"path\":\"shot.png\"}",
+      "call_id": "call-0-0",
+      "id": "function-0-0",
+      "name": "Read",
+      "type": "function_call"
+    },
+    {
+      "call_id": "call-0-0",
+      "output": [
+        {
+          "text": "output-0-0-shot.png",
+          "type": "input_text"
+        },
+        {
+          "image_url": "data:image/png;base64,aW1hZ2U=",
+          "type": "input_image"
+        }
+      ],
+      "type": "function_call_output"
+    }
+  ],
+  "instructions": "System prompt",
+  "max_output_tokens": 512,
+  "model": "test/model",
+  "reasoning": {
+    "effort": "medium"
+  },
+  "stream": true,
+  "temperature": 0.2,
+  "tool_choice": "auto",
+  "tools": [
+    {
+      "description": "Read a file",
+      "name": "Read",
+      "parameters": {
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "type": "function"
+    }
+  ],
+  "top_k": 40,
+  "top_p": 0.9
+}

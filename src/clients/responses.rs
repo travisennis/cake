@@ -153,7 +153,7 @@ pub(super) async fn parse_response(
     }
 }
 
-fn parse_body_bytes(bytes: &[u8], is_event_stream: bool) -> anyhow::Result<TurnResult> {
+pub(super) fn parse_body_bytes(bytes: &[u8], is_event_stream: bool) -> anyhow::Result<TurnResult> {
     if is_event_stream {
         let body = String::from_utf8_lossy(bytes);
         return parse_streaming_response(&body);
@@ -408,7 +408,7 @@ async fn parse_streaming_http_response(
     }
 }
 
-fn parse_streaming_response(body: &str) -> anyhow::Result<TurnResult> {
+pub(super) fn parse_streaming_response(body: &str) -> anyhow::Result<TurnResult> {
     let mut accumulator = StreamAccumulator::default();
     let mut sink = None;
     let mut decoder = SseDecoder::default();
