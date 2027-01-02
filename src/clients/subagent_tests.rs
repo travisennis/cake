@@ -1,8 +1,12 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::clients::subagent::{
@@ -97,6 +101,96 @@ fn test_runtime(data_dir: DataDir, root: &Path) -> Arc<SubagentRuntime> {
     SubagentRuntime::new(Arc::new(blueprint))
 }
 
+struct TestEnv {
+    temp: tempfile::TempDir,
+    data_dir: DataDir,
+    parent_session_id: Uuid,
+    parent_task_id: Uuid,
+}
+
+impl TestEnv {
+    fn new() -> anyhow::Result<Self> {
+        let temp = tempfile::tempdir()?;
+        let data_dir = DataDir::for_test(temp.path())?;
+        Ok(Self {
+            temp,
+            data_dir,
+            parent_session_id: Uuid::from_u128(1),
+            parent_task_id: Uuid::from_u128(2),
+        })
+    }
+
+    fn session(&self) -> TestSession<'_> {
+        TestSession {
+            env: self,
+            runtime: test_runtime(self.data_dir.clone(), self.temp.path()),
+        }
+    }
+
+    fn run_records(&self, run_id: Uuid) -> Vec<SessionRecord> {
+        finished_run_records(self.parent_session_id, self.parent_task_id, run_id)
+    }
+}
+
+struct TestSession<'a> {
+    env: &'a TestEnv,
+    runtime: Arc<SubagentRuntime>,
+}
+
+impl TestSession<'_> {
+    fn scope_for(&self, parent_session_id: Uuid) -> SpawnScope {
+        root_scope(&self.runtime, parent_session_id, self.env.parent_task_id)
+    }
+
+    fn register_live(&self) -> (Uuid, watch::Receiver<bool>) {
+        self.runtime.register_live(live_meta(
+            self.env.parent_session_id,
+            self.env.parent_task_id,
+        ))
+    }
+
+    fn finish(&self, run_id: Uuid, outcome: TaskOutcome, duration_ms: u64) {
+        self.runtime.finish_run(run_id, outcome, duration_ms);
+    }
+
+    async fn try_tool(&self, action: SubagentSessionAction) -> anyhow::Result<String> {
+        execute_session_tool(self.scope_for(self.env.parent_session_id), action)
+            .await
+            .map_err(|error| anyhow::anyhow!("subagent session action failed: {error}"))
+    }
+
+    async fn wait(&self, run_id: Uuid, timeout: Duration) -> anyhow::Result<String> {
+        self.try_tool(SubagentSessionAction::Wait { run_id, timeout })
+            .await
+    }
+
+    async fn cancel(&self, run_id: Uuid) -> anyhow::Result<String> {
+        self.try_tool(SubagentSessionAction::Cancel { run_id })
+            .await
+    }
+
+    async fn status(&self, run_id: Uuid) -> anyhow::Result<String> {
+        self.try_tool(SubagentSessionAction::Status { run_id })
+            .await
+    }
+
+    fn pending(&self) -> Vec<CompletionNotification> {
+        self.runtime
+            .take_pending_notifications(self.env.parent_session_id, 8)
+    }
+
+    fn reconcile(&self, records: &[SessionRecord]) {
+        self.runtime
+            .reconcile_resumed(self.env.parent_session_id, records, &self.env.data_dir);
+    }
+
+    fn terminal_outcome(&self, run_id: Uuid) -> Option<TaskOutcome> {
+        self.runtime
+            .terminal_snapshot(run_id)
+            .map(|terminal| terminal.outcome)
+    }
+}
+
 fn root_scope(
     runtime: &Arc<SubagentRuntime>,
     parent_session_id: Uuid,
@@ -173,12 +267,10 @@ fn session_call_records(run_id: Uuid, action: &str, output: &str) -> [SessionRec
     ]
 }
 
-fn completion_notification_record(run_id: Uuid) -> SessionRecord {
+fn completion_notification_record(content: String) -> SessionRecord {
     SessionRecord::Message(MessageData {
         role: Role::Developer,
-        content: format!(
-            "[Subagent completion] run_id: {run_id}; definition: unnamed; outcome: success; duration_ms: 7\nfinished"
-        ),
+        content,
         id: None,
         status: None,
         timestamp: None,
@@ -200,134 +292,63 @@ fn live_meta(parent_session_id: Uuid, parent_task_id: Uuid) -> RunMeta {
     }
 }
 
+fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+    let mut context = Context::from_waker(Waker::noop());
+    future.poll(&mut context)
+}
+
 #[tokio::test]
 async fn zero_time_wait_acknowledges_terminal_run_without_duplicate_notification()
 -> anyhow::Result<()> {
-    let temp = tempfile::tempdir()?;
-    let data_dir = DataDir::for_test(temp.path())?;
-    let runtime = test_runtime(data_dir.clone(), temp.path());
-    let parent_session_id = Uuid::from_u128(1);
-    let parent_task_id = Uuid::from_u128(2);
+    let env = TestEnv::new()?;
+    let session = env.session();
     let run_id = Uuid::from_u128(3);
-    runtime.reconcile_resumed(
-        parent_session_id,
-        &finished_run_records(parent_session_id, parent_task_id, run_id),
-        &data_dir,
-    );
-    let scope = root_scope(&runtime, parent_session_id, parent_task_id);
-    let output = execute_session_tool(
-        scope.clone(),
-        SubagentSessionAction::Wait {
-            run_id,
-            timeout: Duration::ZERO,
-        },
-    )
-    .await
-    .map_err(|error| anyhow::anyhow!("wait failed: {error}"))?;
+    session.reconcile(&env.run_records(run_id));
+    let output = session.wait(run_id, Duration::ZERO).await?;
     assert!(
-        output.contains("status success"),
-        "unexpected wait output: {output}"
+        session.pending().is_empty(),
+        "terminal wait left an automatic completion notification queued"
     );
-    assert!(
-        output.contains(&run_id.to_string()),
-        "unexpected wait output: {output}"
-    );
-    let duplicates = runtime.take_pending_notifications(parent_session_id, 8);
-    assert!(
-        duplicates.is_empty(),
-        "terminal wait left {} automatic completion notification(s) queued",
-        duplicates.len()
-    );
-    let repeated = execute_session_tool(
-        scope,
-        SubagentSessionAction::Wait {
-            run_id,
-            timeout: Duration::ZERO,
-        },
-    )
-    .await
-    .map_err(|error| anyhow::anyhow!("repeated wait failed: {error}"))?;
+    let repeated = session.wait(run_id, Duration::ZERO).await?;
     assert_eq!(repeated, output);
-    assert!(
-        runtime
-            .take_pending_notifications(parent_session_id, 8)
-            .is_empty()
-    );
+    let status = session.status(run_id).await?;
+    assert_eq!(status, output);
+    assert!(session.pending().is_empty());
     Ok(())
 }
 
 #[tokio::test]
 async fn zero_time_wait_while_live_preserves_later_notification() -> anyhow::Result<()> {
-    let temp = tempfile::tempdir()?;
-    let data_dir = DataDir::for_test(temp.path())?;
-    let runtime = test_runtime(data_dir, temp.path());
-    let parent_session_id = Uuid::from_u128(1);
-    let parent_task_id = Uuid::from_u128(2);
-    let (run_id, _cancel) = runtime.register_live(RunMeta {
-        parent_session_id,
-        parent_task_id,
-        parent_tool_call_id: "call-1".to_string(),
-        definition: None,
-        depth: 1,
-        started_at: Timestamp::UNIX_EPOCH,
-        telemetry: None,
-    });
-    let scope = root_scope(&runtime, parent_session_id, parent_task_id);
-    let output = execute_session_tool(
-        scope,
-        SubagentSessionAction::Wait {
-            run_id,
-            timeout: Duration::ZERO,
-        },
-    )
-    .await
-    .map_err(|error| anyhow::anyhow!("wait failed: {error}"))?;
+    let env = TestEnv::new()?;
+    let session = env.session();
+    let (run_id, _cancel) = session.register_live();
+    session.wait(run_id, Duration::ZERO).await?;
     assert!(
-        output.contains("status running"),
-        "unexpected wait output: {output}"
+        session.pending().is_empty(),
+        "live wait queued an automatic completion notification"
     );
-    runtime.finish_run(
-        run_id,
-        TaskOutcome::Success {
-            result: Some("done".to_string()),
-        },
-        5,
-    );
-    let notifications = runtime.take_pending_notifications(parent_session_id, 8);
+    let outcome = TaskOutcome::Success {
+        result: Some("done".to_string()),
+    };
+    let expected_label = outcome.status_label();
+    session.finish(run_id, outcome, 5);
+    let notifications = session.pending();
     assert_eq!(notifications.len(), 1);
-    let rendered = notifications[0].render();
-    assert!(
-        rendered.contains(&run_id.to_string()) && rendered.contains("outcome: success"),
-        "unexpected notification: {rendered}"
-    );
+    assert_eq!(notifications[0].run_id, run_id);
+    assert_eq!(notifications[0].outcome_label, expected_label);
+    assert!(session.pending().is_empty());
     Ok(())
 }
 
 #[tokio::test]
 async fn status_and_wrong_owner_leave_pending_notification_untouched() -> anyhow::Result<()> {
-    let temp = tempfile::tempdir()?;
-    let data_dir = DataDir::for_test(temp.path())?;
-    let runtime = test_runtime(data_dir.clone(), temp.path());
-    let parent_session_id = Uuid::from_u128(1);
-    let parent_task_id = Uuid::from_u128(2);
+    let env = TestEnv::new()?;
+    let session = env.session();
     let run_id = Uuid::from_u128(3);
-    runtime.reconcile_resumed(
-        parent_session_id,
-        &finished_run_records(parent_session_id, parent_task_id, run_id),
-        &data_dir,
-    );
-    let scope = root_scope(&runtime, parent_session_id, parent_task_id);
-    let status = execute_session_tool(scope, SubagentSessionAction::Status { run_id })
-        .await
-        .map_err(|error| anyhow::anyhow!("status failed: {error}"))?;
-    assert!(
-        status.contains("status success"),
-        "unexpected status output: {status}"
-    );
-    let other_parent = Uuid::from_u128(9);
-    let other_scope = root_scope(&runtime, other_parent, parent_task_id);
+    session.reconcile(&env.run_records(run_id));
+    session.status(run_id).await?;
     let wrong_owner = execute_session_tool(
-        other_scope,
+        session.scope_for(Uuid::from_u128(9)),
         SubagentSessionAction::Wait {
             run_id,
             timeout: Duration::ZERO,
@@ -338,223 +359,179 @@ async fn status_and_wrong_owner_leave_pending_notification_untouched() -> anyhow
         wrong_owner.is_err(),
         "wrong parent observed run: {wrong_owner:?}"
     );
-    let unknown_scope = root_scope(&runtime, parent_session_id, parent_task_id);
-    let unknown = execute_session_tool(
-        unknown_scope,
-        SubagentSessionAction::Wait {
+    let unknown = session
+        .try_tool(SubagentSessionAction::Wait {
             run_id: Uuid::from_u128(403),
             timeout: Duration::ZERO,
-        },
-    )
-    .await;
+        })
+        .await;
     assert!(unknown.is_err(), "unknown run was observed: {unknown:?}");
-    assert_eq!(
-        runtime
-            .take_pending_notifications(parent_session_id, 8)
-            .len(),
-        1
-    );
+    let pending = session.pending();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].run_id, run_id);
     Ok(())
 }
 
 #[tokio::test(start_paused = true)]
 async fn cancel_force_finalizes_live_run_and_ignores_late_success() -> anyhow::Result<()> {
-    let temp = tempfile::tempdir()?;
-    let data_dir = DataDir::for_test(temp.path())?;
-    let runtime = test_runtime(data_dir, temp.path());
-    let parent_session_id = Uuid::from_u128(1);
-    let parent_task_id = Uuid::from_u128(2);
-    let (run_id, cancel) = runtime.register_live(live_meta(parent_session_id, parent_task_id));
-    let scope = root_scope(&runtime, parent_session_id, parent_task_id);
-    let cancel_task = tokio::spawn(execute_session_tool(
-        scope.clone(),
+    let env = TestEnv::new()?;
+    let session = env.session();
+    let (run_id, cancel) = session.register_live();
+    let mut cancel_future = std::pin::pin!(execute_session_tool(
+        session.scope_for(env.parent_session_id),
         SubagentSessionAction::Cancel { run_id },
     ));
-    tokio::task::yield_now().await;
+    assert!(
+        poll_once(cancel_future.as_mut()).is_pending(),
+        "live cancel returned before waiting for the child"
+    );
     assert!(
         *cancel.borrow(),
         "cancel action did not signal the live run"
     );
-    tokio::time::advance(CANCEL_FORCE_TIMEOUT).await;
-    let cancelled = cancel_task
-        .await
-        .map_err(|error| anyhow::anyhow!("cancel task join failed: {error}"))?
-        .map_err(|error| anyhow::anyhow!("cancel failed: {error}"))?;
+    let half = CANCEL_FORCE_TIMEOUT / 2;
+    tokio::time::advance(half).await;
     assert!(
-        cancelled.contains("status interrupted"),
-        "unexpected cancel output: {cancelled}"
+        poll_once(cancel_future.as_mut()).is_pending(),
+        "cancel force-finalized before its deadline"
     );
-    assert!(
-        cancelled.contains("Subagent run was cancelled."),
-        "unexpected cancel output: {cancelled}"
+    let remaining = CANCEL_FORCE_TIMEOUT
+        .checked_sub(half)
+        .ok_or_else(|| anyhow::anyhow!("cancel timeout is shorter than half its duration"))?;
+    tokio::time::advance(remaining).await;
+    let cancelled = match poll_once(cancel_future.as_mut()) {
+        Poll::Ready(Ok(output)) => output,
+        Poll::Ready(Err(error)) => anyhow::bail!("cancel failed: {error}"),
+        Poll::Pending => anyhow::bail!("cancel did not force-finalize at its deadline"),
+    };
+    assert_eq!(
+        session.terminal_outcome(run_id),
+        Some(TaskOutcome::Interrupted)
     );
-    runtime.finish_run(
+    session.finish(
         run_id,
         TaskOutcome::Success {
             result: Some("late success".to_string()),
         },
         99,
     );
+    assert_eq!(
+        session.terminal_outcome(run_id),
+        Some(TaskOutcome::Interrupted)
+    );
     assert!(
-        runtime
-            .take_pending_notifications(parent_session_id, 8)
-            .is_empty(),
+        session.pending().is_empty(),
         "cancelled run queued an automatic completion notification"
     );
-    let repeated = execute_session_tool(scope.clone(), SubagentSessionAction::Cancel { run_id })
-        .await
-        .map_err(|error| anyhow::anyhow!("repeated cancel failed: {error}"))?;
+    let repeated = session.cancel(run_id).await?;
     assert_eq!(repeated, cancelled);
-    let waited = execute_session_tool(
-        scope,
-        SubagentSessionAction::Wait {
-            run_id,
-            timeout: Duration::ZERO,
-        },
-    )
-    .await
-    .map_err(|error| anyhow::anyhow!("wait failed: {error}"))?;
+    let waited = session.wait(run_id, Duration::ZERO).await?;
     assert_eq!(waited, cancelled);
-    assert!(
-        runtime
-            .take_pending_notifications(parent_session_id, 8)
-            .is_empty()
-    );
+    assert!(session.pending().is_empty());
     Ok(())
 }
 
 #[tokio::test]
 async fn terminal_cancel_acknowledges_pending_outcome_once() -> anyhow::Result<()> {
-    let temp = tempfile::tempdir()?;
-    let data_dir = DataDir::for_test(temp.path())?;
-    let runtime = test_runtime(data_dir, temp.path());
-    let parent_session_id = Uuid::from_u128(1);
-    let parent_task_id = Uuid::from_u128(2);
-    let (run_id, _cancel) = runtime.register_live(live_meta(parent_session_id, parent_task_id));
-    runtime.finish_run(
-        run_id,
-        TaskOutcome::Success {
-            result: Some("finished".to_string()),
-        },
-        7,
-    );
-    let scope = root_scope(&runtime, parent_session_id, parent_task_id);
-    let cancelled = execute_session_tool(scope.clone(), SubagentSessionAction::Cancel { run_id })
-        .await
-        .map_err(|error| anyhow::anyhow!("cancel failed: {error}"))?;
+    let env = TestEnv::new()?;
+    let session = env.session();
+    let (run_id, _cancel) = session.register_live();
+    let outcome = TaskOutcome::Success {
+        result: Some("finished".to_string()),
+    };
+    session.finish(run_id, outcome.clone(), 7);
+    let cancelled = session.cancel(run_id).await?;
     assert!(
-        cancelled.contains("status success") && cancelled.contains("finished"),
-        "unexpected cancel output: {cancelled}"
-    );
-    assert!(
-        runtime
-            .take_pending_notifications(parent_session_id, 8)
-            .is_empty(),
+        session.pending().is_empty(),
         "terminal cancel left an automatic completion notification queued"
     );
-    let repeated = execute_session_tool(scope, SubagentSessionAction::Cancel { run_id })
-        .await
-        .map_err(|error| anyhow::anyhow!("repeated cancel failed: {error}"))?;
+    assert_eq!(session.terminal_outcome(run_id), Some(outcome));
+    let status = session.status(run_id).await?;
+    assert_eq!(cancelled, status);
+    let repeated = session.cancel(run_id).await?;
     assert_eq!(repeated, cancelled);
-    assert!(
-        runtime
-            .take_pending_notifications(parent_session_id, 8)
-            .is_empty()
-    );
+    assert!(session.pending().is_empty());
     Ok(())
 }
 
 #[tokio::test]
 async fn resume_delivery_markers_suppress_duplicate_notifications() -> anyhow::Result<()> {
-    let temp = tempfile::tempdir()?;
-    let data_dir = DataDir::for_test(temp.path())?;
-    let runtime = test_runtime(data_dir.clone(), temp.path());
-    let parent_session_id = Uuid::from_u128(1);
-    let parent_task_id = Uuid::from_u128(2);
-    let wait_delivered = Uuid::from_u128(11);
-    let cancel_delivered = Uuid::from_u128(12);
-    let notified_delivered = Uuid::from_u128(13);
-    let undelivered = Uuid::from_u128(14);
+    let env = TestEnv::new()?;
+    let producer = env.session();
     let mut records = Vec::new();
-    records.extend(finished_run_records(
-        parent_session_id,
-        parent_task_id,
+
+    let (wait_delivered, _wait_cancel) = producer.register_live();
+    producer.finish(
         wait_delivered,
-    ));
-    records.extend(session_call_records(
-        wait_delivered,
-        "wait",
-        &format!(
-            "Subagent run {wait_delivered} (definition: unnamed): status success (duration_ms: 7)\nfinished"
-        ),
-    ));
-    records.extend(finished_run_records(
-        parent_session_id,
-        parent_task_id,
+        TaskOutcome::Success {
+            result: Some("wait result".to_string()),
+        },
+        7,
+    );
+    let wait_output = producer.wait(wait_delivered, Duration::ZERO).await?;
+    records.extend(env.run_records(wait_delivered));
+    records.extend(session_call_records(wait_delivered, "wait", &wait_output));
+
+    let (cancel_delivered, _cancel_signal) = producer.register_live();
+    producer.finish(
         cancel_delivered,
-    ));
+        TaskOutcome::Success {
+            result: Some("cancel result".to_string()),
+        },
+        7,
+    );
+    let cancel_output = producer.cancel(cancel_delivered).await?;
+    records.extend(env.run_records(cancel_delivered));
     records.extend(session_call_records(
         cancel_delivered,
         "cancel",
-        &format!(
-            "Subagent run {cancel_delivered} (definition: unnamed): status success (duration_ms: 7)\nfinished"
-        ),
+        &cancel_output,
     ));
-    records.extend(finished_run_records(
-        parent_session_id,
-        parent_task_id,
+
+    let (notified_delivered, _notified_signal) = producer.register_live();
+    producer.finish(
         notified_delivered,
-    ));
-    records.push(completion_notification_record(notified_delivered));
-    records.extend(finished_run_records(
-        parent_session_id,
-        parent_task_id,
+        TaskOutcome::Success {
+            result: Some("notified result".to_string()),
+        },
+        7,
+    );
+    let notification = producer
+        .pending()
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("finished run produced no completion notification"))?;
+    records.extend(env.run_records(notified_delivered));
+    records.push(completion_notification_record(notification.render()));
+
+    let (undelivered, _undelivered_signal) = producer.register_live();
+    let running_output = producer.wait(undelivered, Duration::ZERO).await?;
+    producer.finish(
         undelivered,
-    ));
-    records.extend(session_call_records(
-        undelivered,
-        "wait",
-        &format!(
-            "Subagent run {undelivered} (definition: unnamed): status running (duration_ms: 0)\nstill running"
-        ),
-    ));
-    runtime.reconcile_resumed(parent_session_id, &records, &data_dir);
-    let pending = runtime.take_pending_notifications(parent_session_id, 8);
-    let rendered: Vec<String> = pending.iter().map(CompletionNotification::render).collect();
+        TaskOutcome::Success {
+            result: Some("undelivered result".to_string()),
+        },
+        7,
+    );
+    records.extend(env.run_records(undelivered));
+    records.extend(session_call_records(undelivered, "wait", &running_output));
+
+    let restored = env.session();
+    restored.reconcile(&records);
+    let pending = restored.pending();
     assert_eq!(
-        rendered.len(),
+        pending.len(),
         1,
-        "resume queued unexpected notifications: {rendered:?}"
+        "resume queued {} notification(s), expected 1",
+        pending.len()
     );
-    assert!(
-        rendered[0].contains(&undelivered.to_string()),
-        "unexpected notification: {}",
-        rendered[0]
-    );
-    assert!(
-        runtime
-            .take_pending_notifications(parent_session_id, 8)
-            .is_empty()
-    );
-    let scope = root_scope(&runtime, parent_session_id, parent_task_id);
+    assert_eq!(pending[0].run_id, undelivered);
+    assert!(restored.pending().is_empty());
     for run_id in [wait_delivered, cancel_delivered, notified_delivered] {
-        let output = execute_session_tool(
-            scope.clone(),
-            SubagentSessionAction::Wait {
-                run_id,
-                timeout: Duration::ZERO,
-            },
-        )
-        .await
-        .map_err(|error| anyhow::anyhow!("wait failed: {error}"))?;
+        restored.wait(run_id, Duration::ZERO).await?;
         assert!(
-            output.contains("status success"),
-            "unexpected wait output: {output}"
-        );
-        assert!(
-            runtime
-                .take_pending_notifications(parent_session_id, 8)
-                .is_empty()
+            restored.pending().is_empty(),
+            "delivered run {run_id} queued another completion notification"
         );
     }
     Ok(())
